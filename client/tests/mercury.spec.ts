@@ -31,8 +31,13 @@ for (const android of [false, true]) {
     await launch(page, { android, name })
     const rename = page.getByRole('button', { name: '修改本机名称 ' + name })
     const settings = page.getByRole('button', { name: '应用设置' })
+    const controls = page.getByRole('group', { name: '窗口控制' })
     await expect(rename).toBeVisible()
-    for (const [width, height] of [[950,692], [600,760], [390,844], [320,568], [480,320], [601,440], [340,380]]) {
+    await expect(page.locator('.word')).toHaveText('Mercury')
+    await expect(page.locator('header img')).toHaveCount(0)
+    await expect(controls).toHaveCount(android ? 0 : 1)
+    await expect(page.locator('header[data-tauri-drag-region]')).toHaveCount(android ? 0 : 1)
+    for (const [width, height] of [[950,692], [600,760], [411,600], [390,844], [320,568], [480,320], [601,440], [340,380]]) {
       await page.setViewportSize({ width, height })
       const word = (await page.locator('.word').boundingBox())!
       const edit = (await rename.boundingBox())!
@@ -40,8 +45,25 @@ for (const android of [false, true]) {
       const prefs = (await settings.boundingBox())!
       const nav = (await page.getByRole('navigation').boundingBox())!
       expect(prefs.x).toBeGreaterThan(word.x + word.width)
-      expect(prefs.y).toBeLessThan(word.y + word.height)
+      if (!android && width <= 410) expect(prefs.y).toBeCloseTo(edit.y)
+      else expect(prefs.y).toBeLessThan(word.y + word.height)
       expect(pencil.x + pencil.width).toBeLessThanOrEqual(prefs.x)
+      if (!android) {
+        const caption = (await controls.boundingBox())!
+        expect(caption.x).toBeGreaterThan(word.x + word.width)
+        if (width === 950) await expect(page.locator('.word')).toHaveCSS('font-size', '45px')
+        if (width > 410) {
+          expect(caption.x).toBeGreaterThanOrEqual(prefs.x + prefs.width)
+          expect(prefs.y + prefs.height / 2).toBeCloseTo(caption.height / 2)
+        } else {
+          expect(prefs.y).toBeGreaterThanOrEqual(caption.height)
+        }
+        expect(caption.x + caption.width).toBeCloseTo(width)
+        expect(caption.y).toBe(0)
+        expect(await page.evaluate(({ x, y, width, height }) =>
+          document.elementFromPoint(x + width / 2, y + height / 2)
+            ?.hasAttribute('data-tauri-drag-region'), word)).toBe(true)
+      }
       expect(edit.height).toBeGreaterThanOrEqual(44)
       if (width <= 600) {
         expect(edit.x).toBeCloseTo(word.x)
@@ -64,6 +86,34 @@ for (const android of [false, true]) {
     await expect(page.getByRole('heading', { name: '应用设置' })).toBeVisible()
   })
 }
+
+test('Windows caption stays usable in a modal and follows external resize', async ({ page }, info) => {
+  await launch(page, { android: false, name: '书桌电脑', files })
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.screenshot({ path: info.outputPath('windows.png') })
+  await button('最大化').click()
+  await button('还原').click()
+  await page.evaluate(() => {
+    window.driver.maximized = true
+    window.dispatchEvent(new Event('resize'))
+  })
+  await expect(button('还原')).toBeVisible()
+  await page.setViewportSize({ width: 340, height: 380 })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(button('发送至 Kindle Scribe')).toBeInViewport({ ratio: 1 })
+  await page.screenshot({ path: info.outputPath('compact.png') })
+  await button('修改本机名称 书桌电脑').click()
+  await page.screenshot({ path: info.outputPath('modal.png') })
+  await button('还原').click()
+  await button('最小化').click()
+  await button('关闭窗口').click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(button('最大化')).toBeVisible()
+  expect(await page.evaluate(() => window.driver.windowActions)).toEqual([
+    'toggle_maximize', 'toggle_maximize', 'toggle_maximize', 'minimize', 'close',
+  ])
+})
 
 test('narrow notices clear the editable name', async ({page}) => {
   await page.setViewportSize({width:390,height:844})

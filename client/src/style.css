@@ -445,6 +445,80 @@ input:focus { border-bottom-color: var(--accent); }
   .primary:hover:not(:disabled) { color: var(--paper); opacity: .88; }
   .option:hover span { outline: 1px solid var(--accent); }
 }
+
+/* On Windows the app header also serves as the draggable window caption. */
+.surface.windows {
+  --caption-height: 58px;
+  --caption-button: clamp(38px, 11.5vw, 46px);
+  padding-top: 0;
+}
+/* Let WebView2 handle mouse and touch directly. Tauri handles older runtimes. */
+.windows [data-tauri-drag-region] { app-region: drag; }
+.windows [data-tauri-drag-region] button { app-region: no-drag; }
+.windows header {
+  min-height: var(--caption-height);
+  padding-inline: var(--dock-gap) calc(3 * var(--caption-button) + 10px);
+  gap: 0 10px;
+  user-select: none;
+}
+.windows .word {
+  flex: none;
+  position: relative;
+  bottom: .13em;
+  pointer-events: none;
+  padding-top: 0;
+  font-size: clamp(37.5px, 6.6vmin, 45px);
+}
+.windows .word em { line-height: 1; }
+.windows .self, .windows .preferences-toggle { min-height: 44px; }
+.windows .preferences-toggle {
+  width: 44px;
+  align-self: center;
+  box-shadow: none;
+}
+.windows .preferences-toggle[aria-pressed=false] { background: none; }
+.window-controls {
+  display: flex;
+  position: fixed;
+  top: 0;
+  right: 0;
+  height: var(--caption-height);
+}
+.window-controls::before {
+  content: "";
+  position: absolute;
+  top: 30%;
+  height: 40%;
+  border-left: 1px solid var(--line);
+  pointer-events: none;
+}
+.window-controls button {
+  width: var(--caption-button);
+  min-height: 0;
+  cursor: default;
+}
+.window-controls svg { width: 12px; height: 12px; stroke-width: 1; stroke-linecap: square; }
+.window-controls button:hover { background: var(--neutral); color: var(--ink); }
+.window-controls .window-close:hover { background: #c42b1c; color: #fff; }
+.windows dialog { top: var(--caption-height); max-height: calc(100% - var(--caption-height) - 34px); }
+.dialog-titlebar { position: fixed; inset: 0 0 auto; height: var(--caption-height); }
+
+@media (max-width: 600px) {
+  .windows header {
+    grid-template-areas: "word settings" "name .";
+    grid-template-rows: var(--caption-height) auto;
+  }
+}
+@media (max-width: 410px) {
+  .windows header {
+    grid-template-areas: "word word" "name settings";
+    padding-right: 0;
+  }
+}
+@media (max-height: 500px) {
+  .surface.windows { --caption-height: 48px; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .bundle .heading svg { transition: transform .16s ease; }
   .signature { stroke-dasharray: 65; animation: ink .55s ease-out; }

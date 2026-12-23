@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { isTauri } from '@tauri-apps/api/core'
 import { useMercury } from './client'
 import { bundleName, visiblePeers } from './model'
 import type { Page, Snapshot } from './model'
@@ -8,6 +9,7 @@ import { Devices, Draft, Progress, Receipt } from './Transfer'
 import { Preferences } from './Preferences'
 import { History } from './History'
 import { FileMark, Icon } from './Icons'
+import { WindowControls } from './WindowControls'
 import './style.css'
 
 const pages = { send: '传输', devices: '设备', history: '记录' } as const
@@ -72,7 +74,10 @@ function App() {
   const prompt = snapshot?.prompt
   const busy = !!snapshot?.active || !!snapshot?.busy
   const overlay = !!prompt || !!selected || typeof editor === 'string'
-  const layer = { dispatch, error, dismiss, close: () => setEditor(null) }
+  // Leave the frameless window operable even while the first snapshot is pending.
+  const windows = snapshot ? !snapshot.android : isTauri() && navigator.userAgent.includes('Windows')
+  const windowControls = windows && <WindowControls />
+  const layer = { dispatch, error, dismiss, close: () => setEditor(null), windowControls }
   const mode = settings ? 'settings' : page === 'send' ? busy ? 'busy' : receipt ? 'done' : 'draft' : page
 
   useEffect(() => {
@@ -127,8 +132,8 @@ function App() {
   }
 
   return (
-    <div className="surface">
-      <header>
+    <div className={windows ? 'surface windows' : 'surface'}>
+      <header data-tauri-drag-region={windows ? '' : undefined}>
         <div className="word" aria-label="Mercury">Merc<em>ury</em></div>
         {snapshot && (
           <button className="self" onClick={() => setEditor('rename')}
@@ -138,6 +143,7 @@ function App() {
         )}
         {snapshot && <button className="round preferences-toggle" onClick={() => setSettings(!settings)}
           aria-label="应用设置" aria-pressed={settings}><Icon name="settings" /></button>}
+        {!overlay && windowControls}
       </header>
       <main ref={work} aria-label={settings ? "应用设置" : pages[page]}>{display()}</main>
       <nav aria-label="Mercury">

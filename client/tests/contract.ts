@@ -26,6 +26,8 @@ interface Driver {
   customFolder?: string
   snapshot: Snapshot
   requests: Action[]
+  windowActions: string[]
+  maximized: boolean
   drag: (action: string, paths: string[]) => void
 }
 
@@ -51,6 +53,8 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
     const listeners = new Map<string, number>()
     window.driver = {
       requests: [],
+      windowActions: [],
+      maximized: false,
       snapshot: initial,
       drag(action, paths) {
         const event = 'tauri://drag-' + action
@@ -66,6 +70,17 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
           if (command === 'plugin:event|listen') {
             listeners.set(args.event, args.handler)
             return args.handler
+          }
+          if (command.startsWith('plugin:window|')) {
+            const action = command.slice('plugin:window|'.length)
+            const driver = window.driver
+            if (action === 'is_maximized') return driver.maximized
+            driver.windowActions.push(action)
+            if (action === 'toggle_maximize') {
+              driver.maximized = !driver.maximized
+              window.dispatchEvent(new Event('resize'))
+            }
+            return
           }
           if (command === 'preferences') {
             if (args.action === 'grant') window.driver.permissions = true

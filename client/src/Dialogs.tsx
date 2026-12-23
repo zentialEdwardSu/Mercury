@@ -9,6 +9,7 @@ interface LayerProps {
   dispatch: Dispatch
   error?: string | null
   dismiss: () => void
+  windowControls?: ReactNode
 }
 
 export function Alert({ error, dismiss }: Pick<LayerProps, 'error' | 'dismiss'>) {
@@ -22,9 +23,9 @@ export function Alert({ error, dismiss }: Pick<LayerProps, 'error' | 'dismiss'>)
   )
 }
 
-function Modal({ title, close, children, error, dismiss }: {
+function Modal({ title, close, children, error, dismiss, windowControls }: {
   title: string; close: () => void; children: ReactNode
-} & Pick<LayerProps, 'error' | 'dismiss'>) {
+} & Pick<LayerProps, 'error' | 'dismiss' | 'windowControls'>) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
@@ -45,6 +46,8 @@ function Modal({ title, close, children, error, dismiss }: {
         {children}
         <Alert error={error} dismiss={dismiss} />
       </div>
+      {/* showModal makes the rest of the document inert, including the header. */}
+      {windowControls && <div className="dialog-titlebar" data-tauri-drag-region="">{windowControls}</div>}
     </dialog>
   )
 }
