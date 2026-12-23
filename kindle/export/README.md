@@ -1,156 +1,83 @@
 # mercury-kfx
 
-Rust command-line conversion engine for locally available Scribe content. The
-engine opens source files read-only, performs offline decoding, and publishes
-a PDF after conversion. Protected KFX containers, entity DRM declarations, and
-encrypted PDFs are rejected before export.
+`mercury-kfx` turns Kindle Scribe notebooks, annotated PDFs and reflowable KFX books into PDFs. This Rust command-line tool runs offline and opens the original documents read-only. Protected KFX containers (`DRMION`), DRM entity declarations, and encrypted PDFs are rejected before export.
 
-## Build and test
+## Build and Test
 
-For the target device, install the nightly ARMv7 hard-float musl Rust target.
-The Rust crate links statically with its pure Rust Flate implementation.
+Requires Rust nightly with target `armv7-unknown-linux-musleabihf` and `rust-lld`. The crate links statically using `flate2` with its pure-Rust backend.
+
+Run these commands from `kindle/export/` in Windows PowerShell. The fixture script expects a Windows debug executable and cached Cargo dependencies.
 
 ```powershell
 $env:CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = 'rust-lld'
-cargo +nightly build --release --target armv7-unknown-linux-musleabihf --offline
-cargo +nightly test --offline
+cargo +nightly build --release --target armv7-unknown-linux-musleabihf --locked
+cargo +nightly test --locked
 python tests/notebook.py
 ```
 
-The Python test constructs synthetic SQLite KDF, binary Ion, KFX containers, PDF
-originals and local mappings. No device or personal document is needed.
-PyMuPDF is optional for additional rendering and searchable-text assertions.
+`tests/notebook.py` synthesizes SQLite KDF notebooks, binary Ion fragments, KFX containers, PDF originals, and mapping TSVs; no device or personal documents are required. PyMuPDF is optional for additional rendering and searchable-text assertions.
 
-## Command contract
+## Command Contract
 
-| Command | Inputs | Output |
+See the [command-line parser](src/main.rs) for argument handling.
+
+| Subcommand | Arguments | Output |
 | --- | --- | --- |
-| `inspect` | `<nbk>` | JSON including `pages` and `trailing_blank` |
-| `notebook` | `<nbk> <output.pdf>` | All notebook pages in reading order |
-| `annotated` | `<file.kfx-or-pdf> <ink.nbk> <mapping.tsv> <output.pdf>` | Original PDF with vector, printable ink annotations |
-| `book` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Reflowed original text and images, with inline ink and text annotations |
-| `summary` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Marked ranges and the context of located inline ink |
-| `inspect-position-map` | `<file.kfx>` | JSON including `pages` and `contiguous` |
-| `inspect-kfx`, `inspect-book` | `<file.kfx>` | Container counts and structural diagnostics |
+| `inspect` | `<nbk>` | JSON with `pages` and `trailing_blank` |
+| `notebook` | `<nbk> <output.pdf>` | Exports all notebook pages in section reading order |
+| `annotated` | `<file.kfx-or-pdf> <ink.nbk> <mapping.tsv> <output.pdf>` | Original PDF with printable vector ink overlays |
+| `book` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Reflowed text and images with inline ink and text annotations |
+| `summary` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Marked text ranges and context around located inline ink |
+| `inspect-position-map` | `<file.kfx>` | JSON with `pages` and `contiguous` |
+| `inspect-kfx` | `<file.kfx>` | JSON with `entities` and `pdf_resources` |
+| `inspect-book` | `<file.kfx>` | Structural book diagnostics JSON |
 | `diagnose`, `diagnose-layout`, `diagnose-render`, `diagnose-overlay` | `<nbk>` | Structural diagnostics without note IDs or text |
-| `original-pdf` | `<file.kfx> <output.pdf>` | Unique embedded original PDF bytes |
+| `original-pdf` | `<file.kfx> <output.pdf>` | Extracts embedded original PDF (`{"bytes": N}`) |
 
-Export commands emit one JSON object on success, for example:
+Export commands (`notebook`, `annotated`, `book`, `summary`) print a single JSON object to stdout on success:
 
 ```json
 {"pages":16,"damaged":[],"unlocated":0}
 ```
 
-`damaged` contains one-based output page indices. A corrupt, independently
-identifiable stroke is dropped while other valid ink and all original pages are
-preserved. `unlocated` is the number of meaningful canvases or text marks whose
-location could not be established from the supplied mapping and KFX position
-index. The client must withhold any output with either of these warnings until
-the sender explicitly accepts the partial conversion. Page-identity failures,
-missing originals, structural failures, and incompatible templates are fatal.
+- `damaged`: 1-based output page numbers where one or more corrupt, independently identifiable strokes were dropped while preserving valid ink and all original pages.
+- `unlocated`: count of meaningful canvases or text marks whose target position could not be resolved from the mapping and KFX position index.
+- Callers must withhold output whenever `damaged` is non-empty or `unlocated > 0` until the sender explicitly approves the partial export. Page-identity mismatches, missing originals, structural errors, and unsupported templates are fatal.
 
-An error returns nonzero with a diagnostic beginning with `ERROR:` on stderr.
-An existing output path is refused. Temporary output files are cleaned on
-ordinary errors. An interrupted process can leave its task-specific
-`.partial` or `.images` file or directory, which the task owner should clean
-when restarting. A 1 GiB maximum is applied to generated PDFs. A notebook with
-pending WAL, journal, or action records is refused until device writes settle.
+Failures exit with code `1` and print `ERROR:<CODE>` on stderr. Existing output paths are refused (`OUTPUT_EXISTS`). Generated PDFs are capped at `1 GiB`. Notebooks with non-empty `-wal` / `-journal` sidecars or pending `local_action_fragments` are refused until device writes settle. Ordinary failures clean up temporary files; an interrupted process may leave task-specific `.partial` or `.images` files for the caller to remove on restart.
 
-### Fixed-layout annotation mapping
+### Fixed-Layout Annotation Mapping (`annotated`)
 
-A UTF-8 TSV contains one entry for each note. Accepted forms are:
+UTF-8 TSV with one record per note:
 
 ```text
-page<TAB>one-based verified original PDF page index<TAB>note-id
-pid<TAB>zero-based original KFX position ID<TAB>note-id
+page<TAB><1-based-original-pdf-page><TAB><note-id>
+pid<TAB><0-based-kfx-position-id><TAB><note-id>
 ```
 
-When using `pid`, the source must include the modern section position map
-(`$265` and `$609`). The converter validates its continuous section boundaries
-and checks the section count against the underlying PDF page count. A caller
-providing `page` must obtain that page index from its verified document record.
+Using `pid` requires a modern section position map (`$265` / `$609`) with continuous section boundaries matching the underlying PDF page count. Using `page` requires a verified page index from the device annotation database.
 
-### Reflowable-book annotation mapping
+### Reflowable Book Annotation Mapping (`book`, `summary`)
 
-A UTF-8 TSV contains four tab-separated fields, sorted by ascending start
-position:
+UTF-8 TSV with four tab-separated fields sorted by ascending start PID (start inclusive, end exclusive; equal start/end denotes a single position):
 
 ```text
-HIGHLIGHT<TAB>start-PID<TAB>end-PID<TAB>-
-UNDERLINE<TAB>start-PID<TAB>end-PID<TAB>-
-CIRCLE<TAB>start-PID<TAB>end-PID<TAB>-
-HANDWRITTENINLINENOTE<TAB>start-PID<TAB>end-PID<TAB>note-id
+HIGHLIGHT<TAB><start-pid><TAB><end-pid><TAB>-
+UNDERLINE<TAB><start-pid><TAB><end-pid><TAB>-
+CIRCLE<TAB><start-pid><TAB><end-pid><TAB>-
+HANDWRITTENINLINENOTE<TAB><start-pid><TAB><end-pid><TAB><note-id>
 ```
 
-Start positions are inclusive and end positions are exclusive. Identical start
-and end positions represent a single position. The device's annotation-source
-layer supplies the actual note IDs and original KFX positions. The converter
-does not infer note IDs or page numbers from string proximity.
+The device annotation layer supplies exact note IDs and source KFX PIDs; `mercury-kfx` never infers IDs or page numbers by string proximity.
 
-## Format subset and limitations
+## Format Subset and Limitations
 
-- Notebook KDF: SQLite b-tree records, overflow pages and index pages, KDF
-  metadata framing, fragment deltas, binary Ion, local symbols and EID
-  translations. Page order is read from the notebook's section reading order.
-  Blank pages survive export. Basic vector NMDL brushes retain thickness,
-  grayscale density and highlighter opacity. Pencil grain is approximated.
-  Blank templates are supported. Other template backgrounds, unusual layout
-  types and unsupported strokes report errors or damaged-page warnings.
-- Fixed-layout PDF: unprotected original PDF in a KFX raw resource, classic
-  cross-reference tables and supported Flate xref/object streams. Existing
-  original text and objects are preserved using incremental PDF updates. Ink
-  is written as a printable vector Stamp appearance. PDF page rotation is
-  accounted for. If a mapped stroke would cross the visible page boundary,
-  conversion stops with `PDF_INK_OUTSIDE_PAGE`. Hybrid xref files, uncommon
-  xref filters and escaped dictionary names are currently unsupported.
-- Reflowable KFX: modern section-position maps, text story fragments and
-  referenced JPEG/JPEG-XR images. Text is reflowed into readable pages. Exact
-  element offsets map the four annotation types to their source text positions.
-  Inline canvases occur before the glyph at their anchor PID. Overlapping
-  summary selections are emitted once in original reading order. Unmapped
-  source characters are preserved as text without assigning fabricated PIDs.
-  Legacy maps, conditional layouts, missing resources, unsupported image formats
-  and non-BMP characters fail explicitly. Full CSS/typography reproduction,
-  complex graphical layouts and original chapter pagination are outside this
-  subset. Reader page numbers differ from source Kindle positions.
-- Reflowable PDF uses the standard nonembedded STSong-Light CJK font with a
-  Unicode CMap. The exported text was extracted and rendered correctly with
-  PyMuPDF. Support for that standard CJK font still depends on the target PDF
-  viewer. Windows and Android viewer verification remains important because
-  glyph substitution and standard-font availability vary. If a viewer fails to
-  render Chinese text, the client should report an unreadable result.
-- JPEG data is embedded directly. JPEG-XR uses a local decoder executable
-  supporting `-i <input.jxr> -o <output.bmp> -c 0` (24-bit BGR output). On
-  Kindle, place the packaged `mercury-jxr` beside the Rust executable or set
-  `MERCURY_JXR_DECODER`. On Windows, JxrDecApp.exe can be used through the
-  same environment variable or PATH. The converter checks source size and
-  image dimensions, enforces a 60-second process timeout and output bound, and
-  streams BMP scanlines into compressed PDF image data. It invokes the decoder
-  directly with local temporary paths and no network calls. A missing decoder
-  yields `KFX_JXR_DECODER_MISSING`.
+- **Notebook KDF:** Supports SQLite b-tree records, overflow and index pages, KDF framing, `local_delta_fragments`, binary Ion, local symbols, and EID translation. Preserves section reading order and blank pages. Vector NMDL brushes (`0`, `1`, `5`, `6`, `7`) preserve thickness, grayscale density, and highlighter opacity (pencil grain is approximated). Only blank templates are supported; other templates, unrecognized layout types, and unsupported strokes raise fatal errors or damaged-page warnings.
+- **Fixed-layout PDF (`annotated`):** Supports unprotected embedded PDFs in KFX raw resources, classic xref tables, and supported Flate xref/object streams. Preserves original text and objects via incremental PDF updates, writes ink as printable vector Stamp appearances, and accounts for page rotation. Any mapped stroke crossing visible page bounds fails with `PDF_INK_OUTSIDE_PAGE`. Hybrid xref tables, uncommon xref filters, and escaped dictionary names are unsupported.
+- **Reflowable KFX (`book`, `summary`):** Supports modern section position maps, text story fragments, and JPEG / JPEG XR image resources. Maps all four annotation types via exact element offsets, places inline canvases before their anchor glyph, emits overlapping summary selections once in reading order, and preserves unmapped characters without fabricating PIDs. Legacy maps, conditional layouts, missing resources, unsupported image formats, and non-BMP characters fail explicitly. Full CSS/typography fidelity, complex graphical layouts, and original Kindle pagination are outside scope.
+- **CJK font caveat:** Reflowable PDFs reference the standard non-embedded `STSong-Light` CJK font with a Unicode CMap. Text extraction and rendering succeeded in PyMuPDF, but actual display depends on target viewer font substitution on Windows and Android; if a viewer cannot render CJK glyphs, treat the export as unreadable.
+- **JPEG and JPEG XR decoding:** JPEG streams embed directly. JPEG XR images invoke an external decoder supporting `-i <input.jxr> -o <output.bmp> -c 0` (24-bit BGR BMP). Lookup order: `MERCURY_JXR_DECODER`, sibling `mercury-jxr` (`mercury-jxr.exe` on Windows), or `JxrDecApp.exe` on Windows (`PATH`). Limits enforced in `src/raster.rs`: max `16,384 × 16,384` px and `32,000,000` total pixels, max `32 MiB` JXR input, max `100 MiB` BMP output, `60 s` process timeout, local temporary paths only, no network calls. Missing decoders return `KFX_JXR_DECODER_MISSING`.
 
-The format implementation was informed by the upstream
-Jenyk/scribe-local-export [kfxlib](https://github.com/Jenyk/scribe-local-export/tree/28bc8d6c47522738e776b62db9cc51e57355d9bc/kfxlib) KDF/KFX
-readers and notebook rendering code. No protected content is decrypted.
+## Attribution
 
-## Validation
-
-Native Rust unit tests and synthetic integration tests pass. Synthetic cases
-exercise KDF framing, overflow, delta replacement, blank-page retention,
-partial stroke recovery, pending-action refusal, output-path collision,
-protected entities and encrypted PDF refusal, classic PDF annotation overlay,
-90-degree page rotation, searchable CJK reflow, and all four annotation types.
-
-The following local device-origin fixtures were converted successfully. This
-table contains only structural counts and no document identifiers.
-
-| Export | Pages | Damaged / unlocated | Verification |
-| --- | ---: | --- | --- |
-| Notebook | 16 | 0 / 0 | 15 vector-ink pages; final page blank |
-| Annotated PDF | 15 | 0 / 0 | Original text on all pages; mapped ink visible on one page |
-| Whole reflowable book | 92 | 0 / 0 | 27 image resources, searchable CJK text, 23 mapped annotations |
-| Annotation summary | 3 | 0 / 0 | Searchable CJK excerpts and vector annotations |
-
-The packaged ARMv7 musl binary and JPEG XR helper produced byte-identical PDFs
-on the Scribe and Windows for the four fixtures above. Visual checks in each
-target PDF viewer remain a separate acceptance step.
+The KDF/KFX container readers and notebook rendering logic were informed by [kfxlib](https://github.com/Jenyk/scribe-local-export/tree/28bc8d6c47522738e776b62db9cc51e57355d9bc/kfxlib) in `Jenyk/scribe-local-export`. No DRM or protected content is decrypted, and no Python library is required at runtime.

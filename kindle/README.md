@@ -1,31 +1,56 @@
-# Mercury · Kindle Scribe
+# Mercury for Kindle Scribe
 
-目标为 Scribe 2024 和 5.20.3。书库中保留一个 Mercury 入口。GTK 2 界面采用设置式侧栏。配对、接收、导出和错误确认在右栏内操作。下滑刷新，向左滑动到下一页，向右滑动返回上一页。多页列表底部显示页码。文件列表和已配对设备每页 16 行，传输历史每页 15 行。配对时原厂数字键盘自动弹出，六位数字可见。编辑本机名时自动打开文字键盘。键盘收起后可点输入框恢复。
+Mercury lets you exchange reading documents with a phone or PC and send handwritten notes as PDFs directly from the Scribe share sheet. The Kindle Package Manager (KPM) package targets Kindle Scribe 2024 running firmware 5.20.3.
 
-版本号在左侧栏下方。展开「已配对设备」中的一行，可连接、切换自动接收或忘记设备。复选框紧靠「自动接收」左侧。离线时「连接设备」置灰，其余按钮留在原位。点「忘记设备」后需要在 8 秒内再点「确认忘记」，已收文件保留。
+[Transfer screen](../docs/kindle-transfer.png) · [Document browser](../docs/kindle-files.png) · [Pairing keypad](../docs/kindle-keyboard.png)
 
-「已收文件」列出 `/mnt/us/documents/Mercury` 顶层的阅读文档，也包括手动放入该目录的文档。点选文件后，点击顶部「删除文件」和「确认删除」。清空传输历史不影响这里的文件。文件被替换、已变更或页面已刷新时需重新选择。隐藏文件、子目录、符号链接和临时文件不会列出。
+## Send and receive documents
 
-右上角关闭窗口时，Mercury 保持后台服务。侧栏的 Wi‑Fi 待命和蓝牙待命分别控制关窗后对已配对设备的局域网与蓝牙发现。前台自动选择连接方式。关掉两个待命开关，已批准的传输结束后会释放发现资源，控制进程保留。系统的 Wi‑Fi 和蓝牙总开关不变。未配对的设备只能在前台发现本机。
+Open Mercury from the library and pair with a phone or PC using the six-digit code. Tap the input field to reopen the system keyboard. Swipe left or right to turn pages and pull down to refresh.
 
-关闭笔记导出会停止悬浮入口和转换任务，重新开启后沿用原有悬浮按钮偏好。正在转换时，需再次点击确认。已经进入传输的 PDF 会继续发送。
+Choose documents from `/mnt/us/documents`, tap the queued count to review up to 64 items, then select an online paired device. **Received Files** shows reading documents at the top level of `/mnt/us/documents/Mercury`, including files copied there manually. Select a document and confirm deletion to remove it. Clearing history leaves the documents in place.
 
-可以先从 documents 选择阅读文档。点待发数量可查看和移除，返回后点击已配对的在线设备直接发送。系统分享入口提供整份笔记本、批注 PDF、标注电子书全文或摘录的 PDF 导出。悬浮入口不修改原厂固件，不接管原厂页码选择。损坏笔迹会提示页码，定位失败的画布以数量提示，不追加到文末。无法安全读取的原件或不支持的格式会停止转换。具体能力与输入限制见 [转换器](export/README.md)。
+Expand a paired device to connect, allow automatic receipt or forget it. Confirm forgetting within eight seconds. Previously received documents stay on the Kindle.
 
-选择接收设备后，Kindle 会先在本地生成并校验 PDF。若有受损页或无法定位的标注，等你确认后才连接。PDF 准备好后最多查找原设备 30 秒。设备离线、取消发送或文档发生变化时，临时 PDF 会自动清理。
+## Export a notebook or annotations
 
-## 构建
+Open the Kindle share sheet and tap the floating Mercury button. Choose a paired device. The [PDF exporter](export/README.md) can send a whole notebook, a PDF with ink overlays, or a reflowable book with annotations as a full document or excerpts.
 
-需要 Rust nightly、armv7-unknown-linux-musleabihf 目标、LLVM/Clang、Zig、Python 3。Cargo 会从 GitHub 获取 peer-connection SDK。使用 Windows PowerShell 在项目根目录运行以下命令。依赖已缓存时可追加 --offline。
+Mercury prepares the PDF locally. If it encounters damaged strokes or cannot place annotations, review the warning before sending. It then looks for the selected device for up to 30 seconds. Cancellation, a changed source or an unavailable recipient causes Mercury to discard the temporary PDF.
+
+Turning off **Note export** hides the button and stops conversion after confirmation. A PDF already being sent continues. Re-enabling export restores the prior button preference.
+
+## Background discovery
+
+Closing the window leaves the agent running. The sidebar controls Wi-Fi and Bluetooth standby independently for paired devices. Switching both off releases discovery resources once approved transfers finish. These settings leave the system radios unchanged. New devices can discover your Scribe only while Mercury is open.
+
+## Components and On-Device Layout
+
+- **Executables and assets (`/pdata/.mercury/`):** `mercury-agent` (persistent Rust daemon), `mercury-ui` (GTK 2 C client), `mercury-ble` (BLE helper built from `peer-connection`), `mercury-kfx` (offline PDF exporter), `mercury-jxr` (static JPEG XR decoder), `mercury-share` (floating X11/GTK 2 share overlay), `icon.png`, and third-party notices (`LICENSE.jxrlib`, `LICENSE.musl`, `LICENSE.zig`).
+- **Private state (`/pdata/mercury/`, mode `0700`):** `runtime/` (peer keys), `mercury.sock` (`AF_UNIX`/`SOCK_SEQPACKET` IPC), `mercury.sqlite` (preferences, auto-receive, history, saved-file metadata), `outbox.json`, `remote-names.json`, `local-name`, and transient `share.json` handoffs.
+- **Library entry and inbox:** `/mnt/us/documents/Mercury.sh` launches `/var/local/kmc/bin/kpm launch mercury`. Received files are stored in `/mnt/us/documents/Mercury`, and temporary export files stage under `/mnt/us/.mercury/`.
+
+## Building on Windows
+
+Prerequisites: Rust nightly with target `armv7-unknown-linux-musleabihf`, LLVM/Clang (`clang`, `llvm-ar`, `rust-lld`), Zig `0.15.2`, `readelf` or `llvm-readelf`, and Python 3. Cargo fetches the pinned `peer-connection` SDK from GitHub on first build.
+
+From the repository root in PowerShell (append `--offline` when Cargo dependencies are already cached):
 
 ```powershell
 python kindle/build-windows.py --zig zig
 ```
 
-输出在 `target/mercury`。从 KPM 安装 [Mercury 1.1.9](../dist/mercury_1.1.9_kindlehf.kpkg) 后，可以从书库的 Mercury 图标启动，或执行 `kpm launch mercury`。包中包含 specturebot 原图，书库通过启动脚本的 Icon 字段读取 [477 × 729 的 16 级灰度封面](package/launcher.png)。[封面原稿和生成提示词](../docs/Mercury-cover-prompt.md) 已归档。Scribe 5.20.3 对过大的内嵌封面只提取了前 49,152 字节。打包时会自动检查封面尺寸和编码长度。
+The script builds the client and bundles the prebuilt JPEG XR helper, verifies ELF32 ARMv7 hard-float ABI and GLIBC/static constraints, checks the cover image and shell scripts, and writes a deterministic `mercury_1.1.9_kindlehf.kpkg` archive to `target/mercury/`.
 
-在 KPM 0.2.4 上，本地文件覆盖安装可能报依赖解析失败。可先结束传输并备份 `/pdata/mercury`，再通过 KPM 卸载 Mercury 并安装新包。卸载脚本保留私有状态和文档。
+## Installation, Upgrades, and Migration
 
-仅从旧版 `peer-transfer-demo` 首次迁移时，等待传输、导出结束并关闭窗口，备份私有数据，再用 KPM 卸载旧包并安装新版。旧包卸载脚本保留私有数据。若尚无 Mercury 配置，新版安装脚本会检查旧服务已停止并将 `/pdata/peer-transfer-demo` 整体迁移到 `/pdata/mercury`。不会合并或覆盖已存在的 Mercury 配置。应用程序在 `/pdata/.mercury`，书籍和收到的文件继续保存在原处。
+Install the built `.kpkg` via KPM, then launch Mercury from the Kindle library cover or run `kpm launch mercury`.
 
-[本机 IPC](agent/IPC.md) · [JPEG XR 组件与许可证](jxr/README.md)
+- **KPM 0.2.4 upgrade workaround:** Installing a local `.kpkg` over an existing install on KPM 0.2.4 may fail dependency resolution. Wait for active transfers to finish, back up `/pdata/mercury`, uninstall `mercury` via KPM, and install the new package. The uninstall script removes only executables and preserves `/pdata/mercury` and `/mnt/us/documents/Mercury`. On upgrades, `install.sh` retains previous executables in `/pdata/.mercury.previous.*`.
+- **First-time migration from `peer-transfer-demo`:** Wait for transfers and exports to finish, close Mercury, back up `/pdata/peer-transfer-demo`, uninstall `peer-transfer-demo` via KPM, and install `mercury`. If `/pdata/mercury` does not yet exist, `install.sh` verifies the old daemon is stopped and moves `/pdata/peer-transfer-demo` intact to `/pdata/mercury` without merging or overwriting an existing Mercury profile. Legacy shortcuts and owned `ks-share` overlays are cleaned up safely while leaving stock firmware and books untouched.
+
+## Related Documentation
+
+- [Local IPC v1 specification](agent/IPC.md)
+- [KDF/KFX PDF exporter (`mercury-kfx`)](export/README.md)
+- [JPEG XR static ARMv7 decoder (`mercury-jxr`) and third-party licenses](jxr/README.md)

@@ -33,3 +33,11 @@ test-results/
 coverage/
 client/android-support/libs/peer-android-release.aar
 client/android-support/libs/*.sdk-version
+
+# Private project notes and historical reports
+/docs/local/
+/docs/direct-diagnosis.md
+/docs/Mercury-cover-prompt.md
+/docs/validation.md
+/TEST-*.md
+/验收记录.md

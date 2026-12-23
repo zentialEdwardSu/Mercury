@@ -1,14 +1,40 @@
-# Mercury 1.1.8
+# Mercury for Windows and Android
 
-解压后保持两个 DLL 与 Mercury.exe 在同一目录，双击 Mercury.exe。需要 Windows x64、WebView2 运行时和可用的本地连接。
+Mercury lets you send a batch of files to a nearby device and decide which paired devices may deliver files automatically. Both clients use a React interface inside Tauri 2. Windows keeps a tray process available for incoming offers. Android integrates with the system share sheet and a native background service.
 
-如需安装到当前用户并创建开始菜单入口，可运行 Install.ps1。升级前请从系统托盘退出 Mercury。安装脚本备份旧程序，使用 Install.ps1 -Rollback 可恢复上一份完整备份。便携运行和安装运行共用同一用户的身份、配对、历史和待发列表，请一次仅运行一个实例。
+## Windows quick start
 
-- 点击关闭按钮会收起到托盘，继续传输并等待已配对设备。需要确认收件时窗口会重新显示。点击托盘图标或再次启动即可打开窗口，右键选择「退出 Mercury」完全退出。
-- 点右上角名称修改本机广播名。两端打开 Mercury，进入「设备」，配对并核对对方名称。
-- 点「添加文件」或拖入文件。点数量可展开和逐项移除。待发文件只记录原路径，移动或修改后需重新选择。
-- 在「传输」中点击在线设备会直接发送。对方整批接受或拒绝。接收默认询问，可在设备详情中单独允许自动接收。
-- 默认保存到系统下载目录下的 Mercury。在「应用设置 → 保存位置」可以选择其他文件夹，点「恢复默认」可切回。更改只影响之后接收的文件。「记录」中清空历史不会删除文件。
-- 接收记录中的文件夹按钮可以打开该次保存位置。设置中的「接收后打开文件夹」默认关闭。可从记录中单独删除支持核验的接收文件，删除前会再次确认。
-- 在输入框中可用 Ctrl+C、Ctrl+V 编辑文字。右键点击托盘图标可打开或退出 Mercury。
-- 涉及 Kindle 的文件必须是支持的阅读文档，单文件上限 1 GiB，暂不支持 EPUB。三端请同步升级。
+Extract the ZIP on a Windows x64 machine with WebView2. Keep `Mercury.exe`, `peer_connection_windows.dll` and `vcruntime140.dll` together. Launch the executable directly or run the installer from PowerShell in the extracted directory.
+
+```powershell
+.\Install.ps1
+```
+
+The installer puts the app in `%LOCALAPPDATA%\Programs\Mercury` and adds a Start menu shortcut. Portable and installed copies share the same user data. Run only one at a time.
+
+Closing the window leaves Mercury in the tray. Click its icon to reopen it. Before updating, exit Mercury from the tray menu. The installer backs up the previous executable and libraries. To restore them from the latest backup, run `.\Install.ps1 -Rollback`. An incomplete backup stops the rollback.
+
+## Send and receive
+
+1. Open Mercury on both devices. Select the other device in the device list and enter the six digits it displays.
+2. Drag files into the Windows window or share them to Mercury on Android. Review the queue by selecting the file count. Windows keeps paths, so reselect any file you move or change. Android stages copies and may need time to calculate checksums.
+3. Select an online paired device to send. The recipient accepts or rejects the batch. If interrupted, check the remaining queue before retrying.
+
+Windows saves to `Downloads\Mercury` by default. Change the destination in settings for future transfers. You can open a file's folder from history or have Mercury open it once per received batch. Android saves to `Download/Mercury` and can share received files from history. Clearing history leaves the files in place.
+
+## Build from source
+
+Run these commands from the repository's `client` directory. Install Node.js and Rust nightly first. The scripts resolve the pinned peer-connection SDK through Cargo. Use `-RefreshPeerSdk` to rebuild native dependencies.
+
+| Target | Additional tools | PowerShell command |
+| --- | --- | --- |
+| Windows x64 | Visual Studio C++ x64 tools, CMake, WebView2 | `.\Build-Windows.ps1 -RefreshPeerSdk` |
+| Android | JDK, cargo-ndk, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `.\Build-Android.ps1 -AndroidSdk $env:ANDROID_HOME` |
+
+The Windows ZIP is created under the repository's `target` directory. Android builds a dual-ABI debug APK by default and prints its path. Use `-LocalArm64` for an optimized ARM64 build signed with the local debug key. Keep the same key for upgrades. Uninstalling to resolve a signature mismatch can erase your data.
+
+Run `npm ci` and `npm test` with Chrome installed to exercise the UI against the simulated backend. To test the Windows backend, run the following from `client`.
+
+```powershell
+cargo +nightly test --manifest-path src-tauri/Cargo.toml --lib --release --features custom-protocol
+```

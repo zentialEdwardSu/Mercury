@@ -1,72 +1,101 @@
-# Kindle local IPC v1
+# Kindle Local IPC v1
 
-The KPM launcher starts one persistent agent with --service. The UI connects to /pdata/mercury/mercury.sock, a mode 0600 AF_UNIX/SOCK_SEQPACKET socket inside the private state directory. The service holds an exclusive lock and checks the client's effective UID. Each packet is a flat UTF-8 JSON object of at most 32,768 bytes. This local protocol remains version 1. Network transfers use [Mercury v2](../../protocol/README.md).
+The KPM launcher starts a single persistent daemon (`mercury-agent --service`) with `umask 077`. The GTK 2 UI (`mercury-ui`) connects to `/pdata/mercury/mercury.sock`, a mode `0600` `AF_UNIX` / `SOCK_SEQPACKET` socket inside `/pdata/mercury` (mode `0700`, owned by the service UID). The agent holds an exclusive non-blocking `flock` on `service.lock` and verifies the client's effective UID via `SO_PEERCRED`.
 
-The UI starts with `{"v":1,"gen":0,"id":1,"op":"hello"}`. Each later request uses the latest `gen` received from the agent and a strictly increasing positive `id`. The agent confirms valid requests with `event:"ack"` and that `id`, then publishes state events without `id`. An accepted request can subsequently fail with an `error` event. The agent advances `gen` on a new scan and clears the previous state's handles. Unsolicited events always carry `v:1` and the generation that produced them. Ignore earlier generations. On every new `scanning`, `files` or `peers` event replace that page's previous rows. Candidate events within a scan update their stable row rather than append duplicates.
+Each datagram is a single flat UTF-8 JSON object of at most `32,768` bytes. Outbound event writes time out after `300 ms` so a stalled UI cannot hold radio ownership. This local IPC remains protocol version `1`; network transfers use [Mercury File Protocol v2](../../protocol/README.md).
 
-| Request `op` | Additional fields |
-| --- | --- |
-| `hello` | First request only |
-| `services` | `service` is `wifi`, `bluetooth` or `export`. Boolean `enabled` sets the local preference. These and overlay settings do not depend on a scan generation. |
-| `overlay` | Boolean `enabled` controls the share button and saves the preference locally. |
-| `discover` | None. Start or refresh the automatic nearby picker. |
-| `select` | `row` is a current candidate handle |
-| `pin` | `code` is exactly six ASCII digits, preserving leading zeros |
-| history | Zero-based page of 15 local transfers |
-| clear_history | Erase only local transfer rows |
-| auto_receive | Verified peer ID in peer and boolean enabled |
-| send_export | No paths. For a reflowable publication, mode must be book or summary |
-| confirm_export | Boolean allow for the current warning and authenticated recipient |
-| `browse` | `page` is a zero-based index for the current document directory |
-| `open_dir` | `row` is a directory handle from the current page |
-| `up` | Go to the containing directory |
-| `toggle_book` | `row` toggles one file on the current browse page |
-| `outbox` | `page` returns a page of the saved draft |
-| `remove_selected` | `row`, `revision` remove an entry from the saved draft only |
-| `send_selected` | `peer`, `revision` send the selected batch through the current trusted session |
-| `send_to` | `row`, `peer`, `revision` select a trusted device and send after identity verification |
-| `send_book` | `row` is a book handle from the current page |
-| `accept`, `reject` | `transfer` is the string supplied by `file_offer` |
-| `cancel` | Cancel pairing, discovery, or the active transfer |
-| `disconnect` | Close the live connection and return to nearby devices |
-| `paired` | `page` is a zero-based paired-device page |
-| `rename` | `name` changes the local device's advertised name only |
-| `forget` | `peer` is the full peer ID |
-| `shutdown` | Stop work, release resources, and exit |
+## Envelope and Lifecycle
 
-| Agent `event` | Additional fields |
-| --- | --- |
-| `hello`, `idle`, `closed` | None |
-| `export_target` | `peer` and `name` selected for a share. This opens the share view without starting a transfer session. |
-| `exporting` | `name` of the document, also supplied on UI reconnect. `connecting: true` indicates that the checked PDF is waiting for the selected device. |
-| `export_queued` | `name` of the PDF. Clear the selection. Transfer outcome still requires a saved receipt. |
-| `ack` | `id` echoes the accepted request |
-| `services` | `wifi` and `bluetooth` control trusted standby discovery when detached. `export` gates the watcher and PDF converter. `wifi_active` and `bluetooth_active` report the current discovery round. `exporting` reflects a running conversion. |
-| `overlay` | `enabled` is true only after the watcher is ready. `starting` marks startup. `message` is null or a displayable failure. |
-| `scanning` | None. Clear stale device rows while retaining the current tab. |
-| `candidate` | `row`, `mark` (public short code), `name`, `rssi`, `paired`, `peer` (pinned hint or null), `incoming`, `enabled` |
-| `candidate_lost` | `row` |
-| `pin` | `seconds` (remaining entry time) |
-| `display_pin` | `code`, `seconds`. Display without enabling entry. Clear on cancel, expiry or exit. |
-| `recent` | `total`, `free` (document volume bytes), `available` (history read succeeded). Reset recent rows. |
-| `recent_row` | Same fields as `history_row`. Up to six on UI attach, clear or terminal result. |
-| `stage` | `name` (stable stage name) |
-| `session` | `peer`, `name`, `network`, `carrier` (`tcp` or `quic`), `frequency` (actual group MHz or null), `peer_uplink_mhz` (unverified D3 station hint in MHz or null) |
-| `file_offer` | `transfer`, `name`, `size` (bytes) |
-| `file_progress` | `name`, `bytes`, `size`, plus `transfer` on live updates |
-| `file_saved` | `name` (the published basename) |
-| `file_sent` | `name` (transmitted basename) |
-| `file_error` | `message` (the file operation ended unsuccessfully) |
-| `files` | `name` (current directory basename), `page`, `pages`, `more` (16 rows per page) |
-| `file_row` | `row`, `name`, `directory` |
-| `peers` | `page`, `pages`, `more` (16 rows per page) |
-| `peer` | `peer`, `name`, `resume` |
-| `error` | `message` (local display text) |
+1. The UI opens a session with `{"v":1,"gen":0,"id":1,"op":"hello"}`.
+2. Every subsequent request carries `"v": 1`, a strictly increasing positive `"id"`, and the latest `"gen"` received from the agent (`services`, `overlay`, and `shutdown` do not require a matching `"gen"`). Unknown fields are rejected.
+3. The agent confirms each accepted request with `event: "ack"` echoing `"id"`, then publishes asynchronous state events without `"id"`. An accepted request may later fail with an `error` event.
+4. Starting a new discovery scan advances `"gen"` and invalidates prior candidate handles. Unsolicited events always carry `"v": 1` and their producing `"gen"`; clients ignore events from earlier generations.
+5. Every `scanning`, `files`, `peers`, `history`, or `recent` event replaces the corresponding page rows. Repeated `candidate` events within a scan update their existing row rather than appending duplicates.
 
-The UI passes only current page handles and never supplies a filesystem path. Agent opens the selected file relative to its own document directory FD. The `pin` request is for the current pairing only. Neither side logs or persists the PIN. Closing a window drops the socket and stops public discovery. Approved transfers and pending export decisions survive UI closure. With either standby transport disabled, Mercury releases idle foreground sessions and resumes only the permitted discovery paths, limited to trusted identities. With both disabled it keeps only the local controller and any enabled share watcher. The next hello returns a fresh snapshot. A service shutdown or termination signal releases radio resources.
+## UI Requests (`op`)
 
-On each UI attachment the agent restores the saved share button preference (default on) and publishes its actual state. The watcher signals readiness only after subscribing to X11. Startup has a four-second timeout and runs independently of discovery. Detaching the UI leaves the watcher active. Disabling the button or shutting down the service stops the child.
+The [request parser](src/ipc.rs) validates the following fields.
 
-The history event includes page, pages and more, followed by history_row events with name, size, peer, time (Unix seconds), received and result. A peer row includes auto. Export events carry name, pages and mode. A book supplies the final page count only after reflow. An export_warning includes the damaged pages and unlocated canvas count. A request remains unsent until an explicit confirmation. A reset flag on export_error invalidates the previous selection.
+| `op` | Additional Fields | Behavior |
+| --- | --- | --- |
+| `hello` | *(none; `gen: 0`)* | Initial handshake; triggers a full state snapshot and overlay sync. |
+| `services` | `service` (`"wifi"`, `"bluetooth"`, or `"export"`), `enabled` (bool) | Updates persisted standby/export preference. |
+| `overlay` | `enabled` (bool) | Enables or disables `mercury-share` and saves the preference. |
+| `discover` | *(none)* | Starts or refreshes automatic nearby discovery. |
+| `select` | `row` (u64) | Selects a discovery candidate for pairing/connect or as a pending export recipient. |
+| `pin` | `code` (6 ASCII digits, preserving leading zeros) | Submits the pairing PIN for the active connection (zeroized in memory; never logged or persisted). |
+| `history` | `page` (0-based) | Requests a 15-row page of local transfer history. |
+| `clear_history` | *(none)* | Clears local transfer history records only (does not delete files). |
+| `delete_received` | `receipt` (u64), `page` (0-based) | Deletes a verified received file referenced by a history receipt and refreshes `page`. |
+| `inbox` | `page` (0-based) | Requests a 15-row page of top-level reading documents in `/mnt/us/documents/Mercury`. |
+| `delete_inbox` | `row` (u64), `page` (0-based) | Deletes a selected file from the current `inbox` page and refreshes `page`. |
+| `auto_receive` | `peer` (64-hex peer ID), `enabled` (bool) | Toggles auto-receive for a pinned peer and refreshes paired page `0`. |
+| `send_export` | `mode` (optional `"book"` or `"summary"` for reflowable books) | Starts local PDF conversion for the pending share handoff and selected recipient. |
+| `confirm_export` | `allow` (bool) | Confirms or cancels sending an exported PDF that reported damaged pages or unlocated canvases. |
+| `browse` | `page` (0-based) | Requests a 16-row page of the current directory under `/mnt/us/documents`. |
+| `open_dir` | `row` (u64) | Enters a directory handle from the current browse page and returns page `0`. |
+| `up` | *(none)* | Navigates to the parent directory under `/mnt/us/documents`. |
+| `toggle_book` | `row` (u64) | Adds or removes a file handle from the persistent outbox draft (max 64 items, `<= 1 GiB`). |
+| `outbox` | `page` (0-based) | Returns a 16-row page of the saved outbox draft. |
+| `remove_selected` | `row` (usize), `revision` (u64) | Removes one item from the outbox draft only (requires matching `revision`). |
+| `send_selected` | `peer` (peer ID), `revision` (u64) | Sends the outbox batch over the active trusted session. |
+| `send_to` | `row` (u64), `peer` (peer ID), `revision` (u64) | Connects to a trusted discovery row and sends the outbox batch after identity verification. |
+| `send_book` | `row` (u64) | Sends a single file handle from the current browse page on the active session. |
+| `accept`, `reject` | `transfer` (string from `file_offer`) | Accepts or rejects a pending incoming transfer or batch offer. |
+| `cancel` | *(none)* | Cancels active pairing, discovery, export, or file transfer. |
+| `disconnect` | *(none)* | Closes the active session and returns to nearby discovery. |
+| `paired` | `page` (0-based) | Requests a 16-row page of paired peers. |
+| `rename` | `name` (string) | Updates the local device's advertised display name only. |
+| `forget` | `peer` (64-hex peer ID) | Removes a paired peer's trust record (retains received files). |
+| `shutdown` | *(none)* | Stops services, releases radio/overlay resources, and exits the daemon. |
 
-For a paired recipient, selection retains the pinned identity while discovery continues. First pairing completes separately. Conversion, file validation, hashing and any warning decision happen locally before opening the transfer session. Only then does the agent allow up to 30 seconds to find that same paired identity in the current scan. The connector has its own deadline. A new scan does not dismiss the share view. Cancellation, a changed source, or a different authenticated peer prevents release of the PDF.
+## Agent Events (`event`)
+
+The [agent](src/app.rs) and its [background tasks](src/app/tasks.rs) emit these events.
+
+| `event` | Additional Fields | Meaning |
+| --- | --- | --- |
+| `hello` | `version`, `name`, `count`, `revision` | Initial attach snapshot header (agent version, local name, outbox count and revision). |
+| `ack` | `id` | Confirms acceptance of request `id`. |
+| `local_name` | `name` | Updated local display name. |
+| `idle`, `closed` | *(none)* | Agent is idle (no active session/connect/export) or shutting down. |
+| `services` | `wifi`, `bluetooth`, `export`, `wifi_active`, `bluetooth_active`, `exporting` | Persisted toggles plus current discovery and conversion activity. |
+| `overlay` | `enabled`, `starting`, `message` (`null` or string) | Floating share button state (`enabled: true` only after X11 readiness). |
+| `scanning` | *(none)* | New scan started; clear stale candidate rows while keeping the active tab. |
+| `candidate` | `row`, `name`, `mark` (short code), `peer` (pinned hint or `null`), `paired`, `incoming`, `enabled`, `rssi` | Discovered nearby device row. |
+| `candidate_lost` | `row` | Candidate no longer visible in the active scan. |
+| `stage` | `name` (`"connecting"` or `"cleaning_up"`) | Connection lifecycle stage. |
+| `pin` | `seconds` | Prompt for 6-digit PIN entry with remaining time. |
+| `display_pin` | `code`, `seconds` | Display 6-digit PIN without input; clear on cancel, expiry, or exit. |
+| `session` | `peer`, `name`, `network`, plus on live connect: `carrier` (`"tcp"` or `"quic"`), `frequency` (MHz or `null`), `peer_uplink_mhz` (MHz or `null`) | Active authenticated session details. |
+| `waiting` | *(none)* | Outgoing offer is awaiting remote decision. |
+| `sending` | `count` | Outbox batch transfer started for `count` files. |
+| `draft` | `count`, `revision` | Outbox draft count/revision update. |
+| `selection` | `row`, `selected`, `count`, `revision` | Result of `toggle_book`. |
+| `file_offer` | `transfer`, `name`, `size` | Incoming transfer or batch awaiting `accept` / `reject`. |
+| `file_progress` | `name`, `bytes`, `size`, plus `transfer` on live updates | Byte progress for active send or receive. |
+| `file_saved` | `name` | Incoming file committed to `/mnt/us/documents/Mercury`. |
+| `file_sent` | `name` | Outgoing file confirmed saved by recipient. |
+| `file_error` | `message` | Active file transfer ended unsuccessfully. |
+| `files` | Browse: `name`, `page`, `pages`, `more`, `count`, `revision`; Outbox: `outbox: true`, `page`, `pages`, `more`, `count`, `revision` | Header for 16-row file browser or outbox page. |
+| `file_row` | Browse: `row`, `name`, `directory`, `selected`; Outbox: `row`, `name`, `missing` | Row within the current `files` page. |
+| `peers` | `page`, `pages`, `more` | Header for 16-row paired devices page. |
+| `peer` | `peer`, `name`, `resume`, `auto` | Paired device entry. |
+| `recent` | `total`, `free` (document volume bytes), `available` (bool) | Header resetting up to 6 recent transfer rows. |
+| `recent_row` | Same fields as `history_row` | Recent transfer summary row. |
+| `history` | `page`, `pages`, `more`, plus `inbox: true` for received-files listing | Header for 15-row history or inbox page. |
+| `history_row` | `receipt`, `name`, `size`, `time` (Unix seconds), `received`, `result`, plus `peer` (history only) | History or received-file row. |
+| `export` | `name`, `pages`, `mode` | Pending share handoff ready for recipient selection (reflowable books report final pages after conversion). |
+| `export_target` | `peer`, `name` | Pinned recipient selected for share export (does not start a transfer session yet). |
+| `exporting` | `name`, optional `connecting: true` | Conversion in progress, or verified PDF waiting for the selected peer (`connecting: true`). |
+| `export_warning` | `name`, `pages` (1-based damaged list), `unlocated` (count) | Partial conversion warning awaiting `confirm_export`. |
+| `export_queued` | `name` | Checked PDF handed off to the transfer session; final outcome still requires a saved receipt. |
+| `export_error` | `message`, `reset` (bool) | Export failed or stopped (`reset: true` clears the share selection). |
+| `error` | `message` | General local display error. |
+
+## Security, Detach, and Export Rules
+
+- **No UI filesystem paths:** The UI passes only page-local integer handles; `mercury-agent` opens files relative to its own `/mnt/us/documents` directory descriptor.
+- **Window close and standby:** Disconnecting the UI socket stops unpaired discovery and cancels in-progress pairing, while approved transfers and pending export decisions survive. When either standby transport is disabled, idle foreground sessions are released and only enabled trusted standby transports resume; with both disabled, only the local daemon and any enabled share watcher remain active. Reattaching with `hello` receives a fresh snapshot.
+- **Share overlay (`mercury-share`):** On UI attach, the agent restores the saved share-button preference (default on) and spawns `mercury-share --managed` if needed. The child signals readiness only after subscribing to X11 (4-second timeout, independent of discovery). Detaching the UI leaves the watcher running; disabling the toggle, disabling `export`, or shutting down stops it.
+- **Export recipient binding:** Selecting a paired peer pins its identity while conversion, validation, SHA-256 hashing, and any warning confirmation run locally without holding a wireless session open. After confirmation, the agent allows up to `30 seconds` to rediscover that exact paired identity. Cancellation, a modified source file, or an identity mismatch aborts release of the PDF.
