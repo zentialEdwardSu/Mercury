@@ -1,6 +1,6 @@
 # Mercury File Protocol v2
 
-Mercury v2 runs over an authenticated [peer-connection V5 session](https://github.com/zentialEdwardSu/peer-connection/blob/ae091e16913c55fb1233d4cbdd0869b5f480b8f7/docs/protocol-v5.md) returned by a live handoff. Discovery metadata is provisional; transfer authorization derives solely from the authenticated peer identity, the `mercury.hello` handshake, and recipient approval or per-peer auto-receive permission.
+Mercury v2 runs over an authenticated [peer-connection V5 session](https://github.com/zentialEdwardSu/peer-connection/blob/0301c32e000d96bbecdaa65e33b8c8d25496f823/docs/protocol-v5.md) returned by a live handoff. Discovery metadata is provisional; transfer authorization derives solely from the authenticated peer identity, the `mercury.hello` handshake, and recipient approval or per-peer auto-receive permission.
 
 ## Control Messages
 
@@ -41,9 +41,9 @@ Three malformed control frames or notifications terminate the session.
 
 Single-file transfers send `file.offer` directly. For multiple files, the sender validates and opens all file handles first, then sends `batch.offer` with a fresh batch `id` and a `manifest` JSON string listing `{id, name, kind, size, sha256}` objects in transfer order. Every item `id` must be unique within the manifest, distinct from the batch `id`, and unused in the session ledger.
 
-The receiver validates every entry against the route file policy and checks aggregate storage space before prompting once for the batch. Rejecting `batch.offer` releases the slot without transferring file bytes.
+The receiver validates every entry against the route file policy before prompting once for the batch. After approval it checks aggregate storage space before granting the batch. Rejecting `batch.offer` releases the slot without transferring file bytes.
 
-Approval creates a single-use, session-scoped grant for that exact sequence. Each subsequent `file.offer` must match all five fields of the next expected entry. Any mismatch, transfer error, cancellation, disconnect, or inter-item timeout (`90 s` in Rust `demo-core`; `30 s` in Android `DemoSession.kt`) invalidates the remaining grant. Each file still completes with its own `saved` receipt; senders remove only confirmed items from their persistent outbox so already-saved files survive interruption.
+Approval creates a single-use, session-scoped grant for that exact sequence. Each subsequent `file.offer` must match all five fields of the next expected entry. Any mismatch, transfer error, cancellation, disconnect, or inter-item timeout (`90 s`) invalidates the remaining grant. Each file still completes with its own `saved` receipt. Senders remove only confirmed items from their persistent outbox so already-saved files survive interruption.
 
 ## Route File Policy
 
@@ -60,17 +60,17 @@ Approval creates a single-use, session-scoped grant for that exact sequence. Eac
 
 ### Operational Limits
 
-- Handshake (`mercury.hello`): `5 s` (Rust) / `8 s` (Android)
+- Handshake (`mercury.hello`): `5 s`
 - User approval decision: `60 s` (sender offer/batch RPC timeout: `70 s`)
 - Data pipe open / accept: `15 s`
 - Per-I/O read, write, or finish step: `30 s` (no fixed 15-minute total transfer cap)
-- Reverse-EOF verification wait: `30 + min(size / 2 MiB, 3600)` seconds in Rust `demo-core` (`30 s` in Android `SessionFiles.kt`)
+- Reverse-EOF verification wait: `30 + min(size / 2 MiB, 3600)` seconds
 - Post-EOF `file.status` polling budget: `30 s` (`1 s` interval)
 - Keepalive (`idle`): every `10 s`
 - Idle session expiry (Rust): `300 s` normally, `120 s` when the uplink was disrupted; undisturbed Kindle routes stay open after the UI closes. Always close the session and release the handoff so the platform can restore its network.
 
 ## Vectors and Verification
 
-Run `python protocol/generate.py` from the repository root to regenerate [messages.json](messages.json) and the [book-v1](book-v1/README.md) fixture corpus consumed by both Rust and Kotlin tests.
+Run `python protocol/generate.py` from the repository root to regenerate [messages.json](messages.json) and the [book-v1](book-v1/README.md) fixture corpus used by the shared Rust tests.
 
 The TCP and QUIC loopback suite in [core/tests/loopback.rs](../core/tests/loopback.rs) starts two real runtime instances to verify acceptance, rejection, cancellation, duplicate IDs, filename collisions, malformed frames, and 1 GiB Kindle boundaries.

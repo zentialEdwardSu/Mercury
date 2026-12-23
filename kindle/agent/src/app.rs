@@ -893,7 +893,7 @@ impl App {
                 });
                 Ok(())
             }
-            Some(Update::Offer(offer)) => {
+            Some(Update::Offer(offer) | Update::BatchOffer { summary: offer, .. }) => {
                 // Core gives its single file slot to this offer. A locally queued send
                 // may hold a power guard while its busy response is still pending.
                 self.transfer = None;
@@ -953,6 +953,7 @@ impl App {
                 self.record("saved");
                 self.event("file_saved", json!({"name":name})).await
             }
+            Some(Update::Published(_)) => unreachable!("Kindle uses filesystem publication"),
             Some(Update::Sent(name)) => {
                 self.record("sent");
                 if self.tasks.sending_draft {

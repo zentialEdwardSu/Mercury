@@ -1,0 +1,132 @@
+//! Android lifetime and consent policy. The SDK owns all radio and route callbacks.
+use super::{HOST, media};
+use crate::host::{
+    Result, Shared, err,
+    worker::{self, Inbox, Round},
+};
+use jni::{JNIEnv, objects::JObject, sys::jboolean};
+use peer_platform::WifiRole;
+use peer_platform_android::{AndroidContext, AndroidSdk};
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager};
+
+static VISIBLE: AtomicBool = AtomicBool::new(true);
+static SERVICE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn visible() -> bool {
+    VISIBLE.load(Ordering::Acquire)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_peerconnection_transferdemo_MercuryPlugin_visibility(
+    _: JNIEnv,
+    _: JObject,
+    flag: jboolean,
+) {
+    VISIBLE.store(flag != 0, Ordering::Release);
+    if let Some(host) = HOST.get()
+        && let Ok(mut m) = host.shared.lock()
+    {
+        m.set_foreground(flag != 0);
+    }
+}
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_peerconnection_transferdemo_MercuryService_running(
+    _: JNIEnv,
+    _: JObject,
+    flag: jboolean,
+) {
+    SERVICE.store(flag != 0, Ordering::Release);
+    if let Some(host) = HOST.get()
+        && let Ok(mut m) = host.shared.lock()
+    {
+        // The activity also starts the service after a permission grant.
+        if !m.busy && m.prompt.is_none() {
+            m.restart = true;
+        }
+        if flag == 0 && !m.foreground {
+            m.cancel = true;
+        }
+    }
+}
+
+pub(super) fn open(app: &AppHandle, ui: Shared) -> Result<AndroidSdk> {
+    // Only capture the application context on the WebView thread. Keystore
+    // access, identity I/O and adapter setup stay on the calling worker.
+    let (tx, rx) = mpsc::sync_channel(1);
+    app.get_webview_window("main")
+        .ok_or("主窗口缺失")?
+        .with_webview(move |view| {
+            view.jni_handle().exec(move |env, activity, _| {
+                let _ = tx.send(AndroidContext::from_activity(env, activity));
+            });
+        })
+        .map_err(err)?;
+    let context = rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(err)?
+        .map_err(err)?;
+    AndroidSdk::open(
+        &context,
+        "mercury_lib",
+        "peer-demo-v1",
+        &[WifiRole::P2pGo, WifiRole::P2pClient],
+        move |attempt, _| {
+            if !visible() || attempt.check().is_err() {
+                return false;
+            }
+            let answer = worker::question(
+                &ui,
+                json!({"kind":"confirm","message":"需要允许系统调整无线连接以传输文件"}),
+                attempt
+                    .deadline()
+                    .min(Instant::now() + Duration::from_secs(60)),
+                &|| !visible() || attempt.check().is_err(),
+            );
+            matches!(answer.as_deref(), Ok("yes"))
+        },
+    )
+    .map_err(err)
+}
+
+pub(in crate::host) struct Transport {
+    pub(super) sdk: AndroidSdk,
+    pub(super) app: AppHandle,
+    pub(super) staging: PathBuf,
+}
+impl Transport {
+    pub(in crate::host) async fn round(&self, round: &mut Round<'_>) -> Result<()> {
+        if !round.foreground
+            && (!SERVICE.load(Ordering::Acquire) || round.runtime.paired_peers().is_empty())
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return Ok(());
+        }
+        let routes = self.sdk.routes().map_err(err)?;
+        let (lan, direct, ble) = (routes.lan(), routes.wifi_direct(), routes.ble());
+        if lan.is_none() && (ble.is_none() || direct.is_none()) {
+            drop(routes);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return Ok(());
+        }
+        let (sdk, options) = round.sdk(lan, direct, ble)?;
+        round
+            .serve(sdk.prefer_wifi_direct_owner(), options, || {
+                Ok(Inbox {
+                    staging: self.staging.clone(),
+                    disrupted: false,
+                    destination: Some(Arc::new(media::MediaStore::new(&self.app))),
+                })
+            })
+            .await
+    }
+}

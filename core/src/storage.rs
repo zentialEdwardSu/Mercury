@@ -9,23 +9,55 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// A verified receive published outside the filesystem inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub name: String,
+    pub size: u64,
+    pub uri: String,
+}
+
+/// A platform destination that can prepare a private copy and expose it atomically.
+/// Only the final publication is serialized with cancellation.
+pub trait ReceiveDestination: Send + Sync {
+    fn check_space(&self, size: u64) -> Result<()>;
+    fn prepare(
+        &self,
+        source: &Path,
+        offer: &Offer,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn PendingPublication>>;
+}
+
+/// The prepared copy must be cleaned up on drop unless commit succeeded.
+pub trait PendingPublication: Send {
+    /// Expose the prepared copy. This must not perform long-running file I/O.
+    fn commit(&mut self) -> Result<Publication>;
+}
+
+#[derive(Debug)]
+pub(crate) enum SavedDestination {
+    File(PathBuf),
+    Published(Publication),
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Commit(Arc<Mutex<Phase>>);
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 enum Phase {
     #[default]
     Pending,
     Cancelled,
-    Saved(PathBuf),
+    Saved,
 }
 impl Commit {
-    pub fn cancel(&self) -> Option<PathBuf> {
+    pub fn cancel(&self) -> bool {
         let mut phase = self.0.lock().unwrap();
-        if let Phase::Saved(p) = &*phase {
-            return Some(p.clone());
+        if matches!(*phase, Phase::Saved) {
+            return true;
         }
         *phase = Phase::Cancelled;
-        None
+        false
     }
     pub fn check(&self) -> Result<()> {
         if matches!(*self.0.lock().unwrap(), Phase::Cancelled) {
@@ -115,8 +147,12 @@ fn available(path: &Path) -> Result<u64> {
     if ok != 0 { Ok(size) } else { Err("io") }
 }
 
-pub(crate) fn stage(c: &Config, offer: &Offer) -> Result<NamedTempFile> {
-    check_space(c, offer.size)?;
+pub(crate) fn stage(
+    c: &Config,
+    offer: &Offer,
+    destination: Option<&dyn ReceiveDestination>,
+) -> Result<NamedTempFile> {
+    check_space(c, offer.size, destination)?;
     tempfile::Builder::new()
         .prefix(".peer-")
         .rand_bytes(16)
@@ -125,7 +161,11 @@ pub(crate) fn stage(c: &Config, offer: &Offer) -> Result<NamedTempFile> {
         .map_err(|_| "io")
 }
 
-pub(crate) fn check_space(c: &Config, size: u64) -> Result<()> {
+pub(crate) fn check_space(
+    c: &Config,
+    size: u64,
+    destination: Option<&dyn ReceiveDestination>,
+) -> Result<()> {
     plain(&c.inbox)?;
     fs::create_dir_all(&c.inbox).map_err(|_| "io")?;
     plain(&c.inbox)?;
@@ -139,11 +179,18 @@ pub(crate) fn check_space(c: &Config, size: u64) -> Result<()> {
         }
     }
     let space = size
-        .checked_mul(if c.kindle { 2 } else { 1 })
+        .checked_mul(if c.kindle || destination.is_some() {
+            2
+        } else {
+            1
+        })
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
         .ok_or("no_space")?;
     if available(&c.inbox)? < space {
         return Err("no_space");
+    }
+    if let Some(destination) = destination {
+        destination.check_space(size)?;
     }
     Ok(())
 }
@@ -153,9 +200,13 @@ pub(crate) fn publish(
     c: &Config,
     offer: &Offer,
     commit: &Commit,
-) -> Result<PathBuf> {
+    destination: Option<&dyn ReceiveDestination>,
+) -> Result<SavedDestination> {
     commit.check()?;
-    let verified = book::validate_for(&offer.name, tmp.as_file_mut(), c.kindle_route())?;
+    let verified =
+        book::validate_cancellable(&offer.name, tmp.as_file_mut(), c.kindle_route(), || {
+            commit.check().is_err()
+        })?;
     if verified.size != offer.size {
         return Err("length");
     }
@@ -164,6 +215,24 @@ pub(crate) fn publish(
     }
     tmp.as_file().sync_all().map_err(|_| "io")?;
     let name = book::canonical(&offer.name, c.kindle_route())?;
+    if let Some(destination) = destination {
+        commit.check()?;
+        let offer = Offer {
+            name,
+            ..offer.clone()
+        };
+        let mut pending = destination.prepare(tmp.path(), &offer, &|| commit.check().is_err())?;
+        let result = {
+            let mut phase = commit.0.lock().unwrap();
+            if matches!(*phase, Phase::Cancelled) {
+                return Err("cancelled");
+            }
+            let publication = pending.commit()?;
+            *phase = Phase::Saved;
+            SavedDestination::Published(publication)
+        };
+        return Ok(result);
+    }
     let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
     plain(&c.inbox)?;
     for i in 0..10000 {
@@ -223,7 +292,7 @@ pub(crate) fn publish(
                 if matches!(*phase, Phase::Cancelled) {
                     return Err("cancelled");
                 }
-                *phase = Phase::Saved(dest.clone());
+                *phase = Phase::Saved;
                 Ok(())
             })();
             if let Err(e) = copied {
@@ -232,7 +301,7 @@ pub(crate) fn publish(
             }
             // Dropping the owned temporary file unlinks only its private .part.
             drop(tmp);
-            return Ok(dest);
+            return Ok(SavedDestination::File(dest));
         }
         let mut phase = commit.0.lock().unwrap();
         if matches!(*phase, Phase::Cancelled) {
@@ -240,12 +309,161 @@ pub(crate) fn publish(
         }
         match tmp.persist_noclobber(&dest) {
             Ok(_) => {
-                *phase = Phase::Saved(dest.clone());
-                return Ok(dest);
+                *phase = Phase::Saved;
+                return Ok(SavedDestination::File(dest));
             }
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => tmp = e.file,
             Err(_) => return Err("io"),
         }
     }
     Err("conflict")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Calls {
+        space: AtomicUsize,
+        prepare: AtomicUsize,
+        commit: AtomicUsize,
+        discard: AtomicUsize,
+    }
+
+    struct Destination {
+        calls: Arc<Calls>,
+        cancel_during_prepare: Option<Commit>,
+        fail_commit: bool,
+    }
+
+    struct Pending {
+        calls: Arc<Calls>,
+        fail: bool,
+        saved: bool,
+        size: u64,
+    }
+
+    impl ReceiveDestination for Destination {
+        fn check_space(&self, size: u64) -> Result<()> {
+            assert_eq!(size, 4);
+            self.calls.space.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn prepare(
+            &self,
+            source: &Path,
+            offer: &Offer,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Box<dyn PendingPublication>> {
+            assert_eq!(fs::read(source).unwrap(), b"data");
+            assert_eq!(offer.name, "caf\u{e9}.txt");
+            assert!(!cancelled());
+            self.calls.prepare.fetch_add(1, Ordering::SeqCst);
+            if let Some(commit) = &self.cancel_during_prepare {
+                assert!(!commit.cancel());
+                assert!(cancelled());
+            }
+            Ok(Box::new(Pending {
+                calls: self.calls.clone(),
+                fail: self.fail_commit,
+                saved: false,
+                size: offer.size,
+            }))
+        }
+    }
+
+    impl PendingPublication for Pending {
+        fn commit(&mut self) -> Result<Publication> {
+            self.calls.commit.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err("io");
+            }
+            self.saved = true;
+            Ok(Publication {
+                name: "caf\u{e9} (1).txt".into(),
+                size: self.size,
+                uri: "content://media/external_primary/downloads/1".into(),
+            })
+        }
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if !self.saved {
+                self.calls.discard.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn platform_publication_is_verified_committed_and_cleaned_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config {
+            platform: "android".into(),
+            network: "auto".into(),
+            central: false,
+            nonce: [0; 4],
+            remote: Some("windows".into()),
+            inbox: temp.path().join("inbox"),
+            kindle: false,
+            disrupted: false,
+        };
+
+        for (bad_hash, cancelled, fail_commit) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let calls = Arc::new(Calls::default());
+            let commit = Commit::default();
+            let destination = Destination {
+                calls: calls.clone(),
+                cancel_during_prepare: cancelled.then(|| commit.clone()),
+                fail_commit,
+            };
+            let offer = Offer {
+                id: "ab".repeat(16),
+                name: "cafe\u{301}.txt".into(),
+                size: 4,
+                kind: "file".into(),
+                sha256: if bad_hash {
+                    "00".repeat(32)
+                } else {
+                    hex::encode(Sha256::digest(b"data"))
+                },
+            };
+            let mut tmp = stage(&config, &offer, Some(&destination)).unwrap();
+            tmp.write_all(b"data").unwrap();
+            let result = publish(tmp, &config, &offer, &commit, Some(&destination));
+            match (bad_hash, cancelled, fail_commit) {
+                (true, _, _) => assert_eq!(result.unwrap_err(), "hash"),
+                (_, true, _) => assert_eq!(result.unwrap_err(), "cancelled"),
+                (_, _, true) => assert_eq!(result.unwrap_err(), "io"),
+                _ => {
+                    let SavedDestination::Published(receipt) = result.unwrap() else {
+                        panic!("expected published receipt");
+                    };
+                    assert_eq!(receipt.name, "caf\u{e9} (1).txt");
+                    assert_eq!(receipt.size, offer.size);
+                    assert_eq!(receipt.uri, "content://media/external_primary/downloads/1");
+                }
+            }
+            assert_eq!(calls.space.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.prepare.load(Ordering::SeqCst), usize::from(!bad_hash));
+            assert_eq!(
+                calls.commit.load(Ordering::SeqCst),
+                usize::from(!bad_hash && !cancelled)
+            );
+            assert_eq!(
+                calls.discard.load(Ordering::SeqCst),
+                usize::from(!bad_hash && (cancelled || fail_commit))
+            );
+            assert_eq!(commit.cancel(), !bad_hash && !cancelled && !fail_commit);
+            assert_eq!(fs::read_dir(&config.inbox).unwrap().count(), 0);
+        }
+    }
 }

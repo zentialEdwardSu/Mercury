@@ -1,0 +1,258 @@
+//! Publish verified Rust staging files into Android Downloads.
+use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination, book};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+};
+use tauri::{AppHandle, Manager, Url};
+use tauri_plugin_fs::{FsExt, OpenOptions};
+
+pub struct MediaStore {
+    app: AppHandle,
+}
+
+impl MediaStore {
+    pub fn new(app: &AppHandle) -> Self {
+        Self { app: app.clone() }
+    }
+}
+
+fn media_error(error: String) -> &'static str {
+    if error.contains("no_space") || error.contains("ENOSPC") || error.contains("No space left") {
+        "no_space"
+    } else {
+        "io"
+    }
+}
+
+fn io_error(error: io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::StorageFull {
+        "no_space"
+    } else {
+        media_error(error.to_string())
+    }
+}
+
+fn mime(kind: &str) -> &'static str {
+    match kind {
+        "pdf" => "application/pdf",
+        "mobi" => "application/x-mobipocket-ebook",
+        "azw3" => "application/vnd.amazon.ebook",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn open_content(app: &AppHandle, uri: &str, write: bool) -> io::Result<File> {
+    let url = Url::parse(uri).map_err(io::Error::other)?;
+    if url.scheme() != "content" {
+        return Err(io::Error::other("invalid MediaStore URI"));
+    }
+    let mut options = OpenOptions::new();
+    if write {
+        options.write(true).truncate(true);
+    } else {
+        options.read(true);
+    }
+    app.fs().open(url, options)
+}
+
+fn copy_checked(
+    mut input: File,
+    mut output: Option<&mut File>,
+    size: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, &'static str> {
+    let mut buffer = vec![0; 65536];
+    let mut digest = Sha256::new();
+    let mut copied = 0;
+    loop {
+        if cancelled() {
+            return Err("cancelled");
+        }
+        let length = input.read(&mut buffer).map_err(io_error)?;
+        if length == 0 {
+            break;
+        }
+        copied += length as u64;
+        if copied > size {
+            return Err("length");
+        }
+        if let Some(output) = output.as_mut() {
+            output.write_all(&buffer[..length]).map_err(io_error)?;
+        }
+        digest.update(&buffer[..length]);
+    }
+    if copied != size {
+        return Err("length");
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+struct PendingRow {
+    app: AppHandle,
+    publication: Publication,
+    committed: bool,
+}
+
+impl Drop for PendingRow {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = super::call(
+                &self.app,
+                "mediaDiscard",
+                json!({"uri":self.publication.uri}),
+            );
+        }
+    }
+}
+
+impl PendingPublication for PendingRow {
+    fn commit(&mut self) -> Result<Publication, &'static str> {
+        super::call(
+            &self.app,
+            "mediaCommit",
+            json!({"uri":self.publication.uri,"name":self.publication.name,"size":self.publication.size}),
+        )
+        .map_err(media_error)?;
+        self.committed = true;
+        Ok(self.publication.clone())
+    }
+}
+
+impl ReceiveDestination for MediaStore {
+    fn check_space(&self, size: u64) -> Result<(), &'static str> {
+        super::call(&self.app, "mediaCheckSpace", json!({"size":size})).map_err(media_error)?;
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        source: &Path,
+        offer: &Offer,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn PendingPublication>, &'static str> {
+        if cancelled() {
+            return Err("cancelled");
+        }
+        let row = super::call(
+            &self.app,
+            "mediaReserve",
+            json!({"name":offer.name,"mimeType":mime(&offer.kind)}),
+        )
+        .map_err(media_error)?;
+        let uri = row["uri"].as_str().ok_or("io")?.to_owned();
+        let pending = PendingRow {
+            app: self.app.clone(),
+            publication: Publication {
+                name: row["name"].as_str().unwrap_or_default().to_owned(),
+                size: offer.size,
+                uri,
+            },
+            committed: false,
+        };
+        let name = &pending.publication.name;
+        let kindle = offer.kind != "file";
+        book::canonical(name, kindle)?;
+        if kindle && book::kind(name)? != offer.kind {
+            return Err("unsupported_file_type");
+        }
+        if cancelled() {
+            return Err("cancelled");
+        }
+        let uri = &pending.publication.uri;
+        let mut output = open_content(&self.app, uri, true).map_err(io_error)?;
+        let input = File::open(source).map_err(io_error)?;
+        if copy_checked(input, Some(&mut output), offer.size, cancelled)? != offer.sha256 {
+            return Err("hash");
+        }
+        output.sync_all().map_err(io_error)?;
+        // Check close as well as sync, then reopen the pending row to verify its bytes.
+        use std::os::fd::IntoRawFd;
+        // SAFETY: ownership of the file descriptor is consumed exactly once.
+        if unsafe { libc::close(output.into_raw_fd()) } != 0 {
+            return Err(io_error(io::Error::last_os_error()));
+        }
+        let input = open_content(&self.app, uri, false).map_err(io_error)?;
+        if copy_checked(input, None, offer.size, cancelled)? != offer.sha256 {
+            return Err("hash");
+        }
+        Ok(Box::new(pending))
+    }
+}
+
+pub fn recover(app: &AppHandle, staging: &Path) -> Result<(), String> {
+    super::call(app, "mediaRecover", json!({}))?;
+    fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(staging).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let temporary = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".peer-"))
+            .and_then(|name| name.strip_suffix(".part"))
+            .is_some_and(|name| {
+                name.len() == 16 && name.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        if temporary && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn delete_received(app: &AppHandle, uri: &str, name: &str, size: u64) -> Result<(), String> {
+    super::call(
+        app,
+        "mediaDelete",
+        json!({"uri":uri,"name":name,"size":size}),
+    )?;
+    Ok(())
+}
+
+pub struct ShareFile {
+    pub url: String,
+    pub name: String,
+    pub mime_type: String,
+    // ShareHub copies the local file when the chooser opens. Keep it alive until then.
+    _directory: tempfile::TempDir,
+}
+
+pub fn prepare_share(
+    app: &AppHandle,
+    uri: &str,
+    name: &str,
+    size: u64,
+) -> Result<ShareFile, String> {
+    let row: Value = super::call(
+        app,
+        "mediaInspect",
+        json!({"uri":uri,"name":name,"size":size}),
+    )?;
+    let safe = book::canonical(name, false).map_err(|_| "收件文件名不可用")?;
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+    let directory = tempfile::Builder::new()
+        .prefix("mercury-share-")
+        .tempdir_in(cache)
+        .map_err(|e| e.to_string())?;
+    let path = directory.path().join(&safe);
+    let input = open_content(app, uri, false).map_err(|e| e.to_string())?;
+    let mut output = File::create_new(&path).map_err(|e| e.to_string())?;
+    copy_checked(input, Some(&mut output), size, &|| false)
+        .map_err(|_| "收件文件已变更或无法读取")?;
+    drop(output);
+    let url = Url::from_file_path(path).map_err(|_| "无法读取收件文件")?;
+    Ok(ShareFile {
+        url: url.to_string(),
+        name: safe,
+        mime_type: row["mimeType"]
+            .as_str()
+            .unwrap_or("application/octet-stream")
+            .into(),
+        _directory: directory,
+    })
+}

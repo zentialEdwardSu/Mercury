@@ -97,19 +97,35 @@ impl App {
         };
         let app = self.clone();
         let (answer, rx) = oneshot::channel();
-        self.update(Update::Offer(summary.clone()));
+        self.update(Update::BatchOffer {
+            summary: summary.clone(),
+            names: files.iter().map(|o| o.name.clone()).collect(),
+        });
         jobs.spawn(async move {
             let id = &summary.id;
             let approved = tokio::select! {
                 biased;
                 _=cancel.changed()=>Err("cancelled"),
-                result=timeout(60*SECOND,decision)=>match result {
-                    Ok(Ok(true))=>storage::check_space(&app.c,total),
-                    Ok(Ok(false))=>Err("rejected"),
-                    _=>Err("expired")
-                }
+                result=async {
+                    match timeout(60*SECOND,decision).await {
+                        Ok(Ok(true))=>{
+                            let c = app.c.clone();
+                            let destination = app.destination.clone();
+                            tokio::task::spawn_blocking(move || {
+                                storage::check_space(&c, total, destination.as_deref())
+                            }).await.unwrap_or(Err("io"))
+                        },
+                        Ok(Ok(false))=>Err("rejected"),
+                        _=>Err("expired")
+                    }
+                }=>result,
             };
             let mut l = app.ledger();
+            let approved = if *cancel.borrow() {
+                Err("cancelled")
+            } else {
+                approved
+            };
             l.active.take();
             let result = match approved {
                 Ok(()) => {

@@ -6,7 +6,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
@@ -33,7 +32,7 @@ class MercuryService : Service() {
         wakeLock.setReferenceCounted(false)
         scope.launch {
             while (isActive) {
-                val working = controller(applicationContext).working()
+                val working = working()
                 if (working && !wakeLock.isHeld) wakeLock.acquire()
                 if (!working && wakeLock.isHeld) wakeLock.release()
                 delay(1_000)
@@ -52,7 +51,7 @@ class MercuryService : Service() {
                 .setOngoing(true)
                 .build()
             startForeground(10, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-            controller(applicationContext).allowDiscovery(true)
+            running(true)
         } catch (_: RuntimeException) { stopSelf() }
         return START_NOT_STICKY
     }
@@ -60,15 +59,12 @@ class MercuryService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        controller(applicationContext).allowDiscovery(false)
+        running(false)
         scope.cancel()
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
     }
 
-    companion object {
-        private var shared: MercuryController? = null
-        @Synchronized
-        internal fun controller(context: Context) = shared ?: MercuryController(context.applicationContext).also { shared = it }
-    }
+    private external fun running(enabled: Boolean)
+    private external fun working(): Boolean
 }

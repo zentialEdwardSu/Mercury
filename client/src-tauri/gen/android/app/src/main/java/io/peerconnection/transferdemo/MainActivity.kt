@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
@@ -17,7 +18,7 @@ class MainActivity : TauriActivity() {
   override fun onNewIntent(intent: Intent) {
     normalizeShare(intent)
     try { super.onNewIntent(intent) }
-    catch (_: SecurityException) { MercuryService.controller(applicationContext).warn("分享源未授权读取文件") }
+    catch (_: SecurityException) { Toast.makeText(this, "分享源未授权读取文件", Toast.LENGTH_SHORT).show() }
   }
 
   @Suppress("DEPRECATION")
@@ -29,13 +30,18 @@ class MainActivity : TauriActivity() {
     intent.clipData?.let { clip -> for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let { streams.add(it) } }
     val readable = streams.filter { uri ->
       runCatching {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-          if (cursor.moveToFirst() && !cursor.isNull(0)) BookFormat.name(cursor.getString(0), false)
+        require(uri.scheme == "content")
+        // ShareHub uses the reported extension for its private staging file.
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+          val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (column >= 0 && cursor.moveToFirst()) cursor.getString(column)?.let { name ->
+            require('/' !in name && '\\' !in name && name.substringAfterLast('.', "").toByteArray().size <= 218)
+          }
         }
         contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
       }.getOrDefault(false)
     }
-    if (readable.size != streams.size) MercuryService.controller(applicationContext).warn("部分分享文件无法读取，请检查来源应用的分享权限")
+    if (readable.size != streams.size) Toast.makeText(this, "部分分享文件无法读取，请检查来源应用的分享权限", Toast.LENGTH_SHORT).show()
     intent.removeExtra(Intent.EXTRA_STREAM)
     if (readable.isNotEmpty()) when (intent.action) {
       Intent.ACTION_SEND -> intent.putExtra(Intent.EXTRA_STREAM, readable.first())
@@ -45,8 +51,7 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
-    MercuryService.controller(applicationContext).foreground(true)
-    val missing = DemoPermissions.missingAppPermissions(this)
+    val missing = missingPermissions(this)
     if (missing.isNotEmpty() && !requested) {
       requested = true
       requestPermissions(missing.toTypedArray(), 101)
@@ -59,12 +64,7 @@ class MainActivity : TauriActivity() {
     if (requestCode == 101) startMercury()
   }
 
-  override fun onStop() {
-    MercuryService.controller(applicationContext).foreground(false)
-    super.onStop()
-  }
-
   private fun startMercury() {
-    if (DemoPermissions.canDiscover(this)) runCatching { startForegroundService(Intent(this, MercuryService::class.java)) }
+    runCatching { startForegroundService(Intent(this, MercuryService::class.java)) }
   }
 }

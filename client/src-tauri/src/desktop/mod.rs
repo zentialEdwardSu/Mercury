@@ -1,0 +1,224 @@
+//! Windows-specific storage, UI and network integration.
+use super::*;
+use peer_platform_windows::WindowsKeyProtection;
+use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
+mod network;
+mod state;
+pub(super) mod transport;
+pub(crate) mod tray;
+
+impl Model {
+    fn open_parent(path: &Path) -> Result<()> {
+        let folder = path
+            .parent()
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .ok_or("文件夹已移动")?;
+        std::process::Command::new("explorer.exe")
+            .arg(folder)
+            .spawn()
+            .map_err(err)?;
+        Ok(())
+    }
+    fn stamp(path: &Path) -> Result<String> {
+        let meta = path.symlink_metadata().map_err(|_| "文件不存在或已移动")?;
+        if !path.is_absolute() || !meta.is_file() {
+            return Err("文件已变更".into());
+        }
+        Ok(format!(
+            "{:?}-{:?}-{}",
+            meta.created().map_err(err)?,
+            meta.modified().map_err(err)?,
+            meta.len()
+        ))
+    }
+    pub(super) fn saved(&mut self, path: &Path, peer: &str, open: bool) {
+        let stamp = Self::stamp(path).ok();
+        self.append(json!({"id":id(),"time":millis(),"name":path.file_name().unwrap_or_default().to_string_lossy(),
+          "size":path.metadata().map_or(0,|m|m.len()),"peer":peer,"incoming":true,"status":"已接收",
+          "storedPath":path,"stamp":stamp,"deletable":stamp.is_some(),"folder":true}));
+        if open
+            && self.open_after
+            && let Err(e) = Self::open_parent(path)
+        {
+            self.error = Some(e);
+        }
+    }
+    pub(super) fn received_action(&mut self, target: &str, delete: bool) -> Result<()> {
+        let item = self
+            .history
+            .iter_mut()
+            .find(|v| v["id"] == target && v["incoming"] == true)
+            .ok_or("收件记录不存在")?;
+        let path = PathBuf::from(item["storedPath"].as_str().ok_or("没有保存位置")?);
+        if !delete {
+            return Self::open_parent(&path);
+        }
+        if item["deletable"] != true
+            || item["status"] != "已接收"
+            || item["stamp"] != Self::stamp(&path)?
+        {
+            return Err("文件已变更，未删除".into());
+        }
+        fs::remove_file(&path).map_err(err)?;
+        self.mark_deleted(target)
+    }
+}
+
+fn shutdown(ui: &Shared, thread: std::thread::JoinHandle<()>) {
+    {
+        let mut m = ui.lock().unwrap();
+        m.stopping = true;
+        m.attention = None;
+        m.cancel = true;
+    }
+    thread.thread().unpark();
+    let _ = thread.join();
+}
+pub(super) type Storage = Arc<state::State>;
+pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let state = Arc::new(state::State::open(None)?);
+    let shared = Arc::new(Mutex::new(Model::load(state.root())?));
+    let runtime = PeerRuntime::open_protected(state.runtime(), &WindowsKeyProtection)?;
+    app.manage(Host {
+        state: state.clone(),
+        shared: shared.clone(),
+        runtime,
+    });
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| io::Error::other("主窗口缺失"))?;
+    // Limit this to the embedded browser. The native tray menu and text editing
+    // shortcuts are independent of the WebView2 page menu.
+    main.with_webview(|view| {
+        // SAFETY: Tauri runs this callback on the controller's owning UI thread.
+        let result = unsafe {
+            view.controller()
+                .CoreWebView2()
+                .and_then(|webview| webview.Settings())
+                .and_then(|settings| settings.SetAreDefaultContextMenusEnabled(false))
+        };
+        if let Err(error) = result {
+            eprintln!("无法关闭 WebView2 默认菜单（{error}）");
+        }
+    })?;
+    // If the shell cannot create a tray icon, keep the normal close behavior.
+    let tray_ready = tray::install(app).is_ok();
+    if tray_ready {
+        shared.lock().unwrap().attention = Some(app.handle().clone());
+    }
+    let window = main.clone();
+    let stop = shared.clone();
+    let thread = app
+        .state::<Host>()
+        .spawn(move |ui, runtime| transport::run(ui, runtime, state))?;
+    let handle = Mutex::new(Some(thread));
+    main.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event
+            && tray_ready
+            && window.hide().is_ok()
+        {
+            api.prevent_close();
+            stop.lock().unwrap().set_tray(true);
+        } else if matches!(event, tauri::WindowEvent::Destroyed)
+            && let Some(t) = handle.lock().unwrap().take()
+        {
+            shutdown(&stop, t)
+        }
+    });
+    Ok(())
+}
+// Paths come exclusively from the native folder chooser or Known Folders.
+pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<Host>();
+        let current = host.state.inbox_override();
+        let mut selected = None;
+        if action == "pickInbox" {
+            let mut picker = app.dialog().file().set_title("选择接收文件夹");
+            if let Some(start) = current
+                .as_ref()
+                .ok()
+                .and_then(|v| v.clone())
+                .or_else(|| state::default_inbox().ok())
+                && start.is_dir()
+            {
+                picker = picker.set_directory(start);
+            }
+            selected = picker
+                .blocking_pick_folder()
+                .map(|file| file.into_path().map_err(err))
+                .transpose()?;
+        }
+        if selected.is_some() || action == "resetInbox" {
+            let mut m = host.shared.lock().unwrap();
+            if m.busy || m.active.is_some() || m.prompt.is_some() || m.request.is_some() {
+                return Err("请在当前传输或配对结束后更改保存位置".into());
+            }
+            if let Some(path) = selected {
+                host.state
+                    .set_inbox(&path)
+                    .map_err(|_| "该文件夹不可写或不可用，请重新选择")?;
+            } else {
+                state::default_inbox().map_err(|_| "无法获取系统下载目录")?;
+                host.state
+                    .reset_inbox()
+                    .map_err(|_| "无法恢复默认保存位置")?;
+            }
+            // Config holds a snapshot of the inbox. Retire any idle session.
+            m.restart = true;
+        }
+        let open_after = {
+            let mut m = host.shared.lock().unwrap();
+            if matches!(action.as_str(),"enableOpen"|"disableOpen") {
+                let value=action=="enableOpen";
+                save(m.root.join("mercury-open-folder.json"), &value)?;
+                m.open_after=value;
+            }
+            m.open_after
+        };
+        let saved = host.state.inbox_override();
+        let custom = !matches!(saved, Ok(None));
+        let path = match saved {
+            Ok(Some(path)) => Some(path),
+            Ok(None) => state::default_inbox().ok(),
+            Err(_) => None,
+        };
+        Ok(json!({"inbox":path.map(|p|p.to_string_lossy().into_owned()),"customInbox":custom,"openAfter":open_after}))
+    })
+    .await
+    .map_err(err)?
+}
+
+pub async fn mercury(app: tauri::AppHandle, action: String, data: Value) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<Host>();
+        if action == "pick" {
+            let paths = app
+                .dialog()
+                .file()
+                .blocking_pick_files()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.into_path().map_err(err))
+                .collect::<Result<Vec<_>>>()?;
+            let mut m = host.shared.lock().unwrap();
+            if m.busy {
+                return Err("请等待当前操作完成".into());
+            }
+            if !paths.is_empty() {
+                m.add(paths)?
+            }
+            Ok(m.snapshot())
+        } else {
+            host.action(&action, data)
+        }
+    })
+    .await
+    .map_err(err)?
+}
+
+#[cfg(test)]
+mod probe;
+#[cfg(test)]
+mod tests;

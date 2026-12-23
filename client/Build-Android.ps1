@@ -6,7 +6,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $clientRoot = $PSScriptRoot
-$sdkAar = Join-Path $clientRoot 'android-support/libs/peer-android-release.aar'
 $ndkVersion = '30.0.16248370'
 
 if (-not $AndroidSdk) { $AndroidSdk = $env:ANDROID_SDK_ROOT }
@@ -34,37 +33,16 @@ if ($LASTEXITCODE -ne 0 -or $androidTargets -notcontains 'aarch64-linux-android'
     throw 'Install the nightly Rust toolchain and both targets: rustup target add --toolchain nightly aarch64-linux-android x86_64-linux-android'
 }
 
-$PeerSdkRoot = & (Join-Path $PSScriptRoot 'Resolve-PeerSdk.ps1')
-$sdkVersion = $PeerSdkRoot + $(if ($LocalArm64) { ":arm64" } else { ":dual" })
-$stamp = "$sdkAar.sdk-version"
-if ($RefreshPeerSdk -or -not (Test-Path -LiteralPath $sdkAar -PathType Leaf) -or
-    (Get-Content -LiteralPath $stamp -ErrorAction SilentlyContinue) -ne $sdkVersion) {
-    if (-not (Get-Command cargo-ndk -ErrorAction SilentlyContinue)) { throw "Install cargo-ndk with cargo install cargo-ndk." }
-    cargo +nightly fetch --locked --manifest-path (Join-Path $PeerSdkRoot 'Cargo.toml') --target aarch64-linux-android --target x86_64-linux-android
-    if ($LASTEXITCODE) { throw 'Failed to fetch Android SDK dependencies.' }
-    $sdkProject = Join-Path $PeerSdkRoot 'bindings/android'
-    $previousTarget = $env:CARGO_TARGET_DIR
-    $env:CARGO_TARGET_DIR = Join-Path $clientRoot '../target/android-native-mercury'
-    Push-Location -LiteralPath $sdkProject
-    try {
-        $gradleArgs = @("assembleRelease", "--console", "plain")
-        if ($LocalArm64) { $gradleArgs += "-Ppeer.android.abis=arm64-v8a" }
-        & .\gradlew.bat @gradleArgs
-        if ($LASTEXITCODE -ne 0) { throw 'Peer SDK AAR build failed.' }
-        $aarDir = Split-Path -Parent $sdkAar
-        New-Item -ItemType Directory -Force -Path $aarDir | Out-Null
-        Copy-Item -LiteralPath (Join-Path $sdkProject 'build/outputs/aar/peer-android-release.aar') -Destination $sdkAar -Force
-    } finally {
-        Pop-Location
-        $env:CARGO_TARGET_DIR = $previousTarget
-    }
-    Set-Content -LiteralPath $stamp -Value $sdkVersion -Encoding UTF8
-}
-
-if (-not (Test-Path -LiteralPath $sdkAar -PathType Leaf)) {
-    throw 'The peer SDK AAR is missing. Run with -RefreshPeerSdk to rebuild it.'
-}
-
+# The SDK supplies the Java bindings and manifest. Tauri links the Rust
+# platform crate into its own cdylib so both sides share one callback registry.
+$sdkProject = Join-Path (& (Join-Path $PSScriptRoot 'Resolve-PeerSdk.ps1')) 'bindings/android'
+$gradleArgs = @('-p', $sdkProject, '--console', 'plain', '-Ppeer.android.skipNative=true', 'assembleRelease')
+if ($RefreshPeerSdk) { $gradleArgs += '--rerun-tasks' }
+& (Join-Path $sdkProject 'gradlew.bat') @gradleArgs
+if ($LASTEXITCODE -ne 0) { throw 'Peer SDK Android bindings build failed.' }
+$sdkAar = Join-Path $clientRoot 'android-support/libs/peer-android-release.aar'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sdkAar) | Out-Null
+Copy-Item -LiteralPath (Join-Path $sdkProject 'build/outputs/aar/peer-android-release.aar') -Destination $sdkAar -Force
 $oldMode = $env:MERCURY_LOCAL_ARM64
 Push-Location -LiteralPath $clientRoot
 try {

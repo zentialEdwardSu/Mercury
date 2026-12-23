@@ -14,7 +14,7 @@ pub const UNSUPPORTED: &str = "unsupported_file_type";
 const UNSAFE: &str = "unsafe_name";
 pub(crate) const CHUNK: usize = 65536;
 
-fn invisible(c: char) -> bool {
+pub fn invisible(c: char) -> bool {
     c.is_control()
         || (c != ' ' && c.is_whitespace())
         || matches!(c,
@@ -117,7 +117,8 @@ pub(crate) fn check_offer(name: &str, k: &str, size: u64, kindle: bool) -> Resul
     }
 }
 
-pub(crate) fn canonical(name: &str, kindle: bool) -> Result<String> {
+/// Normalize a display name and validate it against the selected route.
+pub fn canonical(name: &str, kindle: bool) -> Result<String> {
     let mut out = name.nfc().map(|c| c.0).collect::<String>();
     if kindle {
         let k = kind(&out)?;
@@ -306,7 +307,7 @@ pub fn validate_for(name: &str, file: &mut File, kindle: bool) -> Result<Offer> 
     validate_cancellable(name, file, kindle, || false)
 }
 
-fn validate_cancellable(
+pub(crate) fn validate_cancellable(
     name: &str,
     file: &mut File,
     kindle: bool,

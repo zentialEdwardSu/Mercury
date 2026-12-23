@@ -5,8 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
 getrandom = "0.3"
 hex = "0.4"
 sha2 = "0.10"

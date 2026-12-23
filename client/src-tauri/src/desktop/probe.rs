@@ -14,10 +14,10 @@ fn local_radio() {
     let ui = Arc::new(Mutex::new(model));
     let u = ui.clone();
     let rt = runtime.clone();
-    let worker = std::thread::spawn(move || worker::run(u, rt, state));
+    let worker = std::thread::spawn(move || transport::run(u, rt, state));
     for line in io::stdin().lines() {
         let line = line.unwrap();
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         let action = parts.next().unwrap_or("get");
         let arg = parts.next().unwrap_or_default();
         let mut m = ui.lock().unwrap();

@@ -1,9 +1,10 @@
 use serde_json::Value;
 
 #[cfg(target_os = "android")]
-mod android;
+use host::android;
 #[cfg(windows)]
-mod desktop;
+use host::desktop;
+mod host;
 
 #[tauri::command]
 async fn mercury(app: tauri::AppHandle, action: String, data: Value) -> Result<Value, String> {
@@ -54,6 +55,8 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
     let builder = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_sharehub::init())
         .plugin(android::init());
     #[cfg(windows)]

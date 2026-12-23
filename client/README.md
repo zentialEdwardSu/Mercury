@@ -22,16 +22,30 @@ Closing the window leaves Mercury in the tray. Click its icon to reopen it. Befo
 
 Windows saves to `Downloads\Mercury` by default. Change the destination in settings for future transfers. You can open a file's folder from history or have Mercury open it once per received batch. Android saves to `Download/Mercury` and can share received files from history. Clearing history leaves the files in place.
 
+## Client architecture
+
+Both Tauri targets run the same [Rust model](src-tauri/src/host.rs) and [worker](src-tauri/src/worker.rs). The peer-connection SDK discovers and connects devices. The worker applies user decisions and drives [demo-core](../core/README.md) for each authenticated connection. The WebView sees opaque IDs and display metadata.
+
+Android uses the Tauri dialog and filesystem plugins for document selection and streaming. [The Android adapter](src-tauri/src/android) stages files in private storage, verifies the copy written to MediaStore, then publishes it in Downloads. ShareHub 0.1.3 handles system shares. The [outbox](src-tauri/src/outbox.rs) claims its manifest on the Android UI thread and moves files into the queue without loading them into memory. Check the manifest layout when upgrading ShareHub.
+
+On first launch after an upgrade, Rust imports legacy Android device settings and SQLite history. The existing outbox directory and SDK identity remain in place. The migration marker prevents cleared history from reappearing.
+
 ## Build from source
 
-Run these commands from the repository's `client` directory. Install Node.js and Rust nightly first. The scripts resolve the pinned peer-connection SDK through Cargo. Use `-RefreshPeerSdk` to rebuild native dependencies.
+Run these commands from the repository's `client` directory. Install Node.js and Rust nightly first. Cargo fetches the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection) from GitHub on the first build. The build scripts locate that same checkout through Cargo metadata to build the Windows DLL and Android bindings. Use `-RefreshPeerSdk` to rebuild the native dependencies.
 
 | Target | Additional tools | PowerShell command |
 | --- | --- | --- |
 | Windows x64 | Visual Studio C++ x64 tools, CMake, WebView2 | `.\Build-Windows.ps1 -RefreshPeerSdk` |
-| Android | JDK, cargo-ndk, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `.\Build-Android.ps1 -AndroidSdk $env:ANDROID_HOME` |
+| Android | JDK, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `.\Build-Android.ps1 -AndroidSdk $env:ANDROID_HOME` |
 
 The Windows ZIP is created under the repository's `target` directory. Android builds a dual-ABI debug APK by default and prints its path. Use `-LocalArm64` for an optimized ARM64 build signed with the local debug key. Keep the same key for upgrades. Uninstalling to resolve a signature mismatch can erase your data.
+
+Mercury targets Android 17 (API 37) and requests local network access through the SDK permission list on Android 17 or newer. If discovery only sees Bluetooth peers, check Nearby devices in system settings.
+
+The Android build creates the SDK bindings AAR with `-Ppeer.android.skipNative=true`. It includes the platform classes and permissions. Cargo links `peer-platform-android` into `libmercury_lib.so` so SDK callbacks and Tauri use one runtime. [Android transport](src-tauri/src/android/transport.rs) captures the application context, opens `AndroidSdk` and keeps the routes guard through discovery and connection cleanup. Kotlin clients outside Mercury can still use the standalone SDK AAR.
+
+When updating the SDK, pin the same Git revision in `client/src-tauri/Cargo.toml`, `core/Cargo.toml` and `kindle/agent/Cargo.toml` and refresh both the root and client lockfiles.
 
 Run `npm ci` and `npm test` with Chrome installed to exercise the UI against the simulated backend. To test the Windows backend, run the following from `client`.
 

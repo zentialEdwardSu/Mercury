@@ -80,10 +80,11 @@ impl App {
                     let conf = app.c.clone();
                     let offered = offer.clone();
                     let guard = commit.clone();
+                    let destination = app.destination.clone();
                     // Once verification begins the commit guard serializes cancel vs. publication.
                     let tmp = stage.take().unwrap();
                     tokio::task::spawn_blocking(move || {
-                        storage::publish(tmp, &conf, &offered, &guard)
+                        storage::publish(tmp, &conf, &offered, &guard, destination.as_deref())
                     })
                     .await
                     .unwrap_or(Err("io"))
@@ -106,7 +107,10 @@ impl App {
                 ledger.record(&offer.id, status);
                 // Queue the terminal event before a new offer can claim this slot.
                 match result {
-                    Ok(path) => app.update(Update::Saved(path)),
+                    Ok(SavedDestination::File(path)) => app.update(Update::Saved(path)),
+                    Ok(SavedDestination::Published(publication)) => {
+                        app.update(Update::Published(publication))
+                    }
                     Err(e) => {
                         if let Some(tx) = answer {
                             let _ = tx.send(wire::fail(&offer.id, e));
@@ -142,7 +146,7 @@ impl App {
                 if *s.cancel.borrow() {
                     return Ok(());
                 }
-                if s.commit.cancel().is_some() {
+                if s.commit.cancel() {
                     return Ok(());
                 }
                 s.cancel.send_replace(true);
@@ -316,8 +320,9 @@ impl App {
             return Err("rejected");
         }
         let (c, offer) = (self.c.clone(), o.clone());
+        let destination = self.destination.clone();
         let (tmp, file) = tokio::task::spawn_blocking(move || {
-            let f = storage::stage(&c, &offer)?;
+            let f = storage::stage(&c, &offer, destination.as_deref())?;
             let handle = f.as_file().try_clone().map_err(|_| "io")?;
             Ok::<_, &'static str>((f, handle))
         })

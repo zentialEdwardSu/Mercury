@@ -24,7 +24,7 @@ pub(crate) fn restore(app: &AppHandle) {
 
 // Called from the transfer worker. Do not block it on a window operation or
 // activate the window while the user is typing into another application.
-pub(super) fn pending(app: &AppHandle, id: String) {
+pub(in crate::host) fn pending(app: &AppHandle, id: String) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(host) = handle.try_state::<Host>() else {

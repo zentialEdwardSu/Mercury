@@ -21,20 +21,27 @@ tauri = { version = "2", features = [] }
 serde_json = "1"
 serde = {version="1", features= ["derive"] }
 
+tauri-plugin-dialog = "2"
+demo-core = { path = "../../core" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
+hex = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-sharehub = "0.1.3"
+tauri-plugin-sharehub = "=0.1.3"
+tauri-plugin-fs = "2"
+getrandom = "0.3"
+libc = "0.2"
+sha2 = "0.10"
+jni = "0.21.1"
+peer-platform-android = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
-tauri-plugin-dialog = "2"
-demo-core = { path = "../../core" }
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-peer-platform-windows = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-hex = "0.4"
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+peer-platform-windows = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
 zeroize = "1"
 windows-sys = {version="0.61", features= ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_SystemServices", "Win32_System_Time", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
 

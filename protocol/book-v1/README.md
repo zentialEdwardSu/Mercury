@@ -4,7 +4,7 @@ The `book-v1` directory name is historical and identifies the shared fixture cor
 
 ## Kindle Route Container Checks
 
-On any route involving a Kindle (`platform: "kindle"`), both endpoints require a regular, non-empty file of `1` byte through `1,073,741,824` bytes (`1 GiB`) inclusive, check the lowercase extension against `kind`, and verify the container structure before publication (implemented in [core/src/book.rs](../../core/src/book.rs) and `BookFormat.kt`):
+On any route involving a Kindle (`platform: "kindle"`), both endpoints require a regular, non-empty file of `1` byte through `1,073,741,824` bytes (`1 GiB`) inclusive, check the lowercase extension against `kind`, and verify the container structure before publication as defined in [core/src/book.rs](../../core/src/book.rs).
 
 | Extension (`kind`) | Container Checks |
 | --- | --- |
@@ -15,7 +15,7 @@ On any route involving a Kindle (`platform: "kindle"`), both endpoints require a
 | `azw1`, `tpz` | `TPZ0` header signature |
 | `mobi`, `prc`, `azw`, `azw3`, `azw4`, `azw8`, `pobi` | `BOOKMOBI` signature at offset 60, valid PalmDB record table order, unencrypted MOBI header (`version 6` for `.mobi`, `8` for `.azw3`, `6` or `8` for others), no DRM flag/EXTH 121, and no hybrid KF8 `BOUNDARY` record |
 
-EPUB is permitted only on general-purpose routes (`Windows <-> Android`), where `kind` is `"file"`. `vectors.json` retains historical EPUB and legacy fixture entries; route-specific expectations are enforced in Rust (`demo-core`) and Kotlin (`BookFormat`) tests. Passing container checks does not guarantee that stock Kindle firmware can render a specific title.
+EPUB is permitted only on general-purpose routes (`Windows <-> Android`), where `kind` is `"file"`. `vectors.json` retains historical EPUB and legacy fixture entries. The shared `demo-core` tests enforce route-specific expectations. Passing container checks does not guarantee that stock Kindle firmware can render a specific title.
 
 ## Filename Validation
 

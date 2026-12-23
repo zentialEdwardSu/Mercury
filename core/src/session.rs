@@ -1,6 +1,6 @@
 use crate::{
     Offer, book,
-    storage::{self, Commit},
+    storage::{self, Commit, Publication, ReceiveDestination, SavedDestination},
     wire::{self, Result},
 };
 use peer_runtime::{ConnectedPeer, Event, IncomingCall, IncomingPipe};
@@ -50,6 +50,12 @@ pub enum Command {
 pub enum Update {
     Waiting,
     Offer(Offer),
+    /// The names come from the validated manifest, in transfer order. The
+    /// decision applies to summary.id, never to an individual preview item.
+    BatchOffer {
+        summary: Offer,
+        names: Vec<String>,
+    },
     /// A file already authorized by the accepted, ordered manifest.
     Receiving(Offer),
     Progress {
@@ -58,6 +64,7 @@ pub enum Update {
         size: u64,
     },
     Saved(PathBuf),
+    Published(Publication),
     Sent(String),
     Error(String),
     TransferError(String),
@@ -77,6 +84,22 @@ impl Config {
 }
 impl Session {
     pub async fn start(peer: ConnectedPeer, config: Config) -> io::Result<Self> {
+        Self::start_inner(peer, config, None).await
+    }
+
+    pub async fn start_with_destination(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Arc<dyn ReceiveDestination>,
+    ) -> io::Result<Self> {
+        Self::start_inner(peer, config, Some(destination)).await
+    }
+
+    async fn start_inner(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+    ) -> io::Result<Self> {
         let remote = timeout(5 * SECOND, hello(&peer, &config))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
@@ -89,6 +112,7 @@ impl Session {
         let app = Arc::new(App {
             peer,
             c: config,
+            destination,
             tx,
             ledger: Mutex::default(),
         });
@@ -324,9 +348,7 @@ impl Ledger {
             if cancel || cancelled {
                 let saved = slot.commit.cancel();
                 slot.cancel.send_replace(true);
-                if saved.is_some()
-                    && let Some(o) = &slot.offer
-                {
+                if saved && let Some(o) = &slot.offer {
                     return terminal(o, Ok(()));
                 }
                 return json!({"v":2,"ok":true,"id":id,"state":"cancelled"});
@@ -349,6 +371,7 @@ impl Ledger {
 struct App {
     peer: ConnectedPeer,
     c: Config,
+    destination: Option<Arc<dyn ReceiveDestination>>,
     tx: mpsc::Sender<Update>,
     ledger: Mutex<Ledger>,
 }

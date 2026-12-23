@@ -7,9 +7,9 @@ edition.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 demo-core = { path = "../../core" }
 libc = "0.2"
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "ae091e16913c55fb1233d4cbdd0869b5f480b8f7" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
+peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "0301c32e000d96bbecdaa65e33b8c8d25496f823" }
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

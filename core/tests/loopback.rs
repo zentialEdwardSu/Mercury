@@ -309,10 +309,11 @@ async fn run_scenario(quic: bool, client: &str, server: &str, network: &str, lar
             .map(|k| root.join(format!("世界.{k}")))
             .collect();
         left.command(Command::Batch(paths.clone())).unwrap();
-        let Update::Offer(summary) = next(&mut right).await else {
+        let Update::BatchOffer { summary, names } = next(&mut right).await else {
             panic!("missing manifest")
         };
         assert_eq!(summary.kind, "batch");
+        assert_eq!(names, ["世界.pdf", "世界.mobi", "世界.azw3"]);
         assert_eq!(
             summary.size,
             paths
@@ -417,4 +418,123 @@ async fn windows_to_windows_authenticated_demo_sessions() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_publication_is_the_protocol_receipt_barrier() {
+    use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    struct Destination {
+        ready: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl ReceiveDestination for Destination {
+        fn check_space(&self, _: u64) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        fn prepare(
+            &self,
+            source: &Path,
+            offer: &Offer,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Box<dyn PendingPublication>, &'static str> {
+            assert_eq!(fs::read(source).unwrap(), b"hello");
+            self.ready.send(()).unwrap();
+            while !cancelled() {
+                match self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(20))
+                {
+                    Ok(()) => return Ok(Box::new(Receipt(offer.size))),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err("io"),
+                }
+            }
+            Err("cancelled")
+        }
+    }
+
+    struct Receipt(u64);
+    impl PendingPublication for Receipt {
+        fn commit(&mut self) -> Result<Publication, &'static str> {
+            Ok(Publication {
+                name: "note (1).txt".into(),
+                size: self.0,
+                uri: "content://media/external_primary/downloads/42".into(),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let a = PeerRuntime::open(root.join("a")).unwrap();
+    let b = PeerRuntime::open(root.join("b")).unwrap();
+    let mut host = b.host_quic("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let invite = host.open_invitation().unwrap();
+    let local = a
+        .client()
+        .pair(host.local_addr(), invite.code())
+        .await
+        .unwrap();
+    let remote = host.accept().await.unwrap();
+    let config = |central: bool| Config {
+        platform: if central { "windows" } else { "android" }.into(),
+        network: "auto".into(),
+        central,
+        nonce: [0; 4],
+        remote: None,
+        inbox: root.join(if central { "left" } else { "right" }),
+        kindle: false,
+        disrupted: false,
+    };
+    let (ready, mut prepared) = tokio::sync::mpsc::unbounded_channel();
+    let (release, completion) = mpsc::channel();
+    let destination = Arc::new(Destination {
+        ready,
+        release: Mutex::new(completion),
+    });
+    let (sender, receiver) = tokio::join!(
+        Session::start(local.clone(), config(true)),
+        Session::start_with_destination(remote, config(false), destination),
+    );
+    let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
+    let path = root.join("note.txt");
+    fs::write(&path, b"hello").unwrap();
+    for cancel in [false, true] {
+        sender.command(Command::File(path.clone())).unwrap();
+        let Update::Offer(offer) = next(&mut receiver).await else {
+            panic!("missing offer")
+        };
+        receiver.command(Command::Accept(offer.id.clone())).unwrap();
+        timeout(Duration::from_secs(8), prepared.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = request(&local, json!({"v":2,"op":"file.status","id":offer.id})).await;
+        assert_eq!(status["state"], "verifying");
+        assert!(
+            timeout(Duration::from_millis(80), next(&mut sender))
+                .await
+                .is_err()
+        );
+        if cancel {
+            receiver.command(Command::Cancel).unwrap();
+            assert!(
+                matches!(next(&mut receiver).await, Update::TransferError(e) if e=="cancelled")
+            );
+            assert!(matches!(next(&mut sender).await, Update::TransferError(e) if e=="cancelled"));
+        } else {
+            release.send(()).unwrap();
+            assert!(
+                matches!(next(&mut receiver).await, Update::Published(p) if p.name=="note (1).txt" && p.size==5)
+            );
+            assert!(matches!(next(&mut sender).await, Update::Sent(name) if name=="note.txt"));
+        }
+        assert_eq!(fs::read_dir(root.join("right")).unwrap().count(), 0);
+    }
+    tokio::join!(sender.shutdown(), receiver.shutdown());
 }

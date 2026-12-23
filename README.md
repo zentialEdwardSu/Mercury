@@ -26,7 +26,7 @@ Mercury chooses a local connection automatically and asks before temporarily swi
 
 ## Build from source
 
-Start with Rust nightly. Cargo fetches a pinned revision of [peer-connection](https://github.com/zentialEdwardSu/peer-connection) on the first build. Install the [client prerequisites](client/README.md) or the [Kindle cross-compilation tools](kindle/README.md), then run the command for your target from the repository root in PowerShell.
+Start with Rust nightly. Cargo fetches the same pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/0301c32e000d96bbecdaa65e33b8c8d25496f823) for Windows, Android and Kindle. Install the [client prerequisites](client/README.md) or the [Kindle cross-compilation tools](kindle/README.md), then run the command for your target from the repository root in PowerShell.
 
 ```powershell
 # Windows x64
