@@ -1,0 +1,105 @@
+// Compile separately for tests. No GTK window or connection to the running service.
+#define main mercury_ui_main
+#include "main.c"
+#undef main
+#undef NDEBUG
+#include <assert.h>
+
+static int peer_fd;
+static void expect_empty(void) {
+  char b;
+  assert(recv(peer_fd, &b, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+
+static void deliver(const char *json) {
+  Packet packet = {0};
+  snprintf(packet.data, sizeof(packet.data), "%s", json);
+  assert(parse(&packet, strlen(json)));
+  incoming(&packet);
+}
+
+int main(void) {
+  int pair[2];
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+  channel = pair[0];
+  peer_fd = pair[1];
+  u.page = HISTORY;
+  u.inbox = true;
+  u.history_n = 2;
+  u.history_data[0].id = 1;
+  u.history_data[1].id = 2;
+  strcpy(u.history_data[0].label, "test.txt");
+  strcpy(u.history_data[1].label, "other.txt");
+
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  expect_empty();
+  action(NULL, (void *)(intptr_t)HISTORY_ROW);
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  assert(strstr(u.feedback, "test.txt"));
+  expect_empty();
+  // A new selection must disarm the previous confirmation.
+  action(NULL, (void *)(intptr_t)(HISTORY_ROW + 1));
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  assert(strstr(u.feedback, "other.txt"));
+  expect_empty();
+  action(NULL, (void *)(intptr_t)HISTORY_ROW);
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  u.confirm_delete_until = now() - 1;
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  expect_empty();
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  char buf[256] = {0};
+  ssize_t n = recv(peer_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+  assert(n > 0 && strstr(buf, "\"op\":\"delete_inbox\",\"row\":1,\"page\":0"));
+  puts(buf);
+  action(NULL, (void *)(intptr_t)HISTORY_DELETE);
+  expect_empty();
+  // Forget is a distinct, expiring action and never fires when the user
+  // switches to the neighboring auto-receive control.
+  u.page = PEERS;
+  strcpy(u.peer, "fixture");
+  u.peers_n = 1;
+  strcpy(u.peers[0].peer, "fixture");
+  action(NULL, (void *)(intptr_t)FORGET);
+  expect_empty();
+  u.confirm_forget_until = now() - 1;
+  action(NULL, (void *)(intptr_t)FORGET);
+  expect_empty();
+  action(NULL, (void *)(intptr_t)AUTO_RECEIVE);
+  memset(buf, 0, sizeof buf);
+  n = recv(peer_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+  assert(n > 0 && strstr(buf, "\"op\":\"auto_receive\"") && !u.forget);
+  expect_empty();
+  // A scan rotation must not dismiss conversion or give consent to a warning.
+  u.page = DISCOVER;
+  deliver("{\"event\":\"export\",\"name\":\"test.pdf\",\"pages\":2}");
+  deliver("{\"event\":\"export_target\",\"peer\":\"abc\",\"name\":\"test-pc\"}");
+  assert(u.page == SESSION && !u.connected && u.export_pending);
+  CLICK(PICK);
+  memset(buf, 0, sizeof buf);
+  assert(recv(peer_fd, buf, sizeof buf - 1, MSG_DONTWAIT) > 0);
+  assert(strstr(buf, "\"op\":\"send_export\""));
+  deliver("{\"event\":\"exporting\",\"name\":\"test.pdf\"}");
+  deliver("{\"event\":\"scanning\",\"gen\":1}");
+  assert(u.page == SESSION && !u.connected && u.exporting && u.active_transfer);
+  assert(strstr(u.feedback, "准备 PDF"));
+  deliver("{\"event\":\"export_warning\",\"gen\":1,\"pages\":\"2\"}");
+  deliver("{\"event\":\"scanning\",\"gen\":2}");
+  assert(u.page == EXPORT_CONFIRM);
+  expect_empty();
+  CLICK(EXPORT_ALLOW);
+  memset(buf, 0, sizeof buf);
+  assert(recv(peer_fd, buf, sizeof buf - 1, MSG_DONTWAIT) > 0);
+  assert(strstr(buf, "\"op\":\"confirm_export\"") && strstr(buf, "\"allow\":true"));
+  deliver("{\"event\":\"exporting\",\"gen\":2,\"connecting\":true}");
+  assert(!u.connected && strstr(u.feedback, "正在连接"));
+  deliver("{\"event\":\"session\",\"gen\":2,\"peer\":\"abc\",\"name\":\"test-pc\"}");
+  deliver("{\"event\":\"export_queued\",\"gen\":2}");
+  assert(u.connected && u.active_transfer && !u.exporting && !u.export_pending);
+  deliver("{\"event\":\"file_sent\",\"gen\":2,\"name\":\"test.pdf\"}");
+  assert(!u.active_transfer);
+  expect_empty();
+  close(peer_fd);
+  close(channel);
+  return 0;
+}

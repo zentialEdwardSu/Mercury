@@ -1,0 +1,12 @@
+[package]
+license = "GPL-3.0-only"
+name = "mercury-kfx"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+strip = true
+lto = true
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "id": "mercury",
+  "name": "Mercury",
+  "author": "Peer Connection contributors",
+  "description": "File transfers, PDF export and the share panel button for Kindle Scribe 2024.",
+  "version": [
+    1,
+    1,
+    9
+  ],
+  "dependencies": [],
+  "supported_platforms": [
+    "kindlehf"
+  ]
+}

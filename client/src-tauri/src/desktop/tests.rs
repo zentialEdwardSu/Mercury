@@ -1,0 +1,104 @@
+use super::*;
+
+#[test]
+fn receipts_follow_the_original_folder_and_refuse_modified_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut m = Model::load(root).unwrap();
+    let old = root.join("book.txt");
+    fs::write(&old, b"first").unwrap();
+    m.saved(&old, "Scribe", false);
+    let id = m.history[0]["id"].as_str().unwrap().to_string();
+    assert!(!m.snapshot().to_string().contains("storedPath"));
+    let mut m = Model::load(root).unwrap();
+    fs::write(&old, b"replacement").unwrap();
+    assert!(m.received_action(&id, true).is_err());
+    assert_eq!(fs::read(&old).unwrap(), b"replacement");
+    let folder = root.join("next");
+    fs::create_dir(&folder).unwrap();
+    let new = folder.join("book.txt");
+    fs::write(&new, b"other").unwrap();
+    m.saved(&new, "Phone", false);
+    let new_id = m.history[0]["id"].as_str().unwrap().to_string();
+    m.received_action(&new_id, true).unwrap();
+    assert!(m.received_action(&new_id, true).is_err());
+    assert!(old.exists() && !new.exists());
+    let restored = Model::load(root).unwrap();
+    assert_eq!(restored.history[0]["status"], "已删除");
+    assert_eq!(restored.history[1]["status"], "已接收");
+}
+
+#[test]
+fn tray_hides_discovery_but_preserves_transfer_and_consent() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = Model::load(temp.path()).unwrap();
+    model.request = Some(("paired".into(), true));
+    model.busy = true;
+    model.set_tray(true);
+    model.set_foreground(true); // stale webview event
+    assert!(model.in_tray && !model.foreground && model.restart);
+    assert!(model.busy && !model.cancel && !model.stopping);
+    assert_eq!(model.request.take(), Some(("paired".into(), true)));
+    model.ask(json!({"kind": "receive", "count": 2}));
+    assert!(model.response.is_none());
+    model.restart = false;
+    model.set_tray(false);
+    assert!(model.foreground && !model.in_tray && model.restart);
+    assert_eq!(model.prompt.unwrap()["kind"], "receive");
+}
+
+#[test]
+fn draft_is_durable_and_missing_sources_never_disappear() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let first = root.join("one.txt");
+    let second = root.join("二.txt");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let mut m = Model::load(root).unwrap();
+    m.add(vec![first.clone(), second.clone()]).unwrap();
+    m.draft(|d| d.name = "客厅".into()).unwrap();
+    drop(m);
+    let mut m = Model::load(root).unwrap();
+    assert_eq!(m.draft.name, "客厅");
+    assert_eq!(m.draft.files.len(), 2);
+    assert!(m.request.is_none());
+    fs::write(&first, "modified").unwrap();
+    assert!(m.snapshot()["files"][0]["missing"] == true);
+    m.add(vec![first.clone()]).unwrap();
+    assert_eq!(m.draft.files.len(), 2);
+    assert!(!m.draft.files[0].missing());
+    m.draft(|d| {
+        d.files.remove(1);
+    })
+    .unwrap();
+    assert!(second.exists());
+    assert_eq!(Model::load(root).unwrap().draft.files.len(), 1);
+}
+#[test]
+fn old_alias_does_not_become_broadcast_or_grant_new_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("mercury-devices.json"),
+        r#"{"a":{"alias":"old","platform":"kindle","automatic":true}}"#,
+    )
+    .unwrap();
+    let m = Model::load(root).unwrap();
+    assert!(m.preferences["a"].broadcast.is_empty());
+    assert!(m.preferences["a"].automatic);
+    assert!(!valid("    "));
+    assert!(valid(&"汉".repeat(16)));
+    assert!(!valid(&"汉".repeat(17)));
+    assert!(!valid("bad\u{202e}name"));
+}
+#[test]
+fn older_history_retains_original_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("mercury-history.jsonl"),r#"{"direction":"Received","time":100,"size":33,"remote":"before","name":"a","result":"Saved"}"#).unwrap();
+    let m = Model::load(root).unwrap();
+    assert_eq!(m.history[0]["time"], 100000);
+    assert_eq!(m.history[0]["peer"], "before");
+    assert_eq!(m.history[0]["status"], "已接收");
+}
