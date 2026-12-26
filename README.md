@@ -14,7 +14,7 @@ Send files directly between Windows, Android and Kindle Scribe. Move a PDF from 
 | Android | `Download/Mercury` | [APK builds and system sharing](client/README.md) |
 | Kindle Scribe 2024, firmware 5.20.3 | `/mnt/us/documents/Mercury` | [KPM installation, standby and export](kindle/README.md) |
 
-Windows and Android can exchange general files within local storage and operating system limits. Transfers to or from a Kindle require [supported reading documents](protocol/book-v1/README.md) between 1 byte and 1 GiB each. EPUB works between Windows and Android only.
+Windows and Android can exchange general files within local storage and operating system limits. Transfers to or from a Kindle require [supported reading documents](protocol/kindle-documents.md) between 1 byte and 1 GiB each. EPUB works between Windows and Android only.
 
 ## Your first transfer
 
@@ -28,26 +28,24 @@ Mercury chooses a local connection automatically and asks before temporarily swi
 
 ## Build from source
 
-Start with Rust nightly. Cargo fetches the same pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/5b866618807c617c98dfb56dc5c9725080f942e3) for Windows, Android and Kindle. Install the [client prerequisites](client/README.md) or the [Kindle cross-compilation tools](kindle/README.md#building-on-windows), then run the command for your target from the repository root in PowerShell.
+Install Python 3.11.4 or newer and Rust nightly, then follow the [client](client/README.md#build-from-source) or [Kindle](kindle/README.md#building-for-kindle) prerequisites. Run [build.py](build.py) from the repository root. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/5b866618807c617c98dfb56dc5c9725080f942e3) used by CMake, Gradle and Zig.
 
 ```powershell
-# Windows x64
-./client/Build-Windows.ps1 -RefreshPeerSdk
-
-# Android
-./client/Build-Android.ps1 -AndroidSdk $env:ANDROID_HOME
-
-# Kindle Scribe
-python kindle/build-windows.py --zig zig
+python build.py windows
+python build.py android
+python build.py android --arm64
+python build.py kindle
 ```
+
+Use `python build.py --help` for the full list of targets. Add `--offline` once dependencies are cached.
 
 ### Build all three packages on Windows
 
-Install both sets of prerequisites above and use Python 3.11 or newer. Run the [release script](release.py) from the repository root with a three-part version.
+Install both sets of prerequisites. Supply a three-part version to the release command.
 
 ```powershell
-python release.py 1.1.12 --dry-run
-python release.py 1.1.12
+python build.py release 1.1.14 --dry-run
+python build.py release 1.1.14
 ```
 
 The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Zig from `ZIG` or `PATH`. You can also pass `--android-sdk` and `--zig`, or save machine-specific defaults in the ignored file `release.local.json` at the repository root.
@@ -59,13 +57,13 @@ The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Z
 }
 ```
 
-After all builds pass, `dist/1.1.12/` contains the Windows x64 ZIP, Android ARM64 APK, Kindle HF KPM package, a combined ZIP and `SHA256SUMS.txt`. Android uses the optimized `-LocalArm64` build signed with the local debug key. Keep the same key for upgrades. The script verifies the executable version, APK version and signature, and Kindle manifest. It does not deploy or publish packages.
+After all builds pass, `dist/1.1.14/` contains the Windows x64 ZIP, Android ARM64 APK, Kindle HF KPM package, a combined ZIP and `SHA256SUMS.txt`. Android uses the optimized `--arm64` build signed with the local debug key. Keep the same key for upgrades. The script verifies the executable version, APK version and signature, and Kindle manifest. It does not deploy or publish packages.
 
-By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.1.12-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
+By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.1.14-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
 
 ## Contributing
 
-Start with the [transfer core](core/README.md) for session handling or the [file protocol](protocol/README.md) for interoperability. The [Kindle exporter](kindle/export/README.md) handles notebook and annotation rendering. Run `cargo +nightly test --locked -p demo-core` for core changes. For interface changes, run `npm ci` followed by `npm test` in `client` with Chrome installed.
+Start with the [transfer core](core/README.md) for session handling or the [file protocol](protocol/README.md) for interoperability. The [Kindle exporter](kindle/export/README.md) handles notebook and annotation rendering. Run `cargo +nightly test --locked -p mercury-core` for core changes. For interface changes, run `npm ci` followed by `npm test` in `client` with Chrome installed.
 
 ## License & Attribution
 

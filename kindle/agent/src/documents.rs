@@ -1,4 +1,4 @@
-use demo_core::database::{
+use mercury_core::database::{
     SqliteStore,
     sql::{self, params},
 };
@@ -50,7 +50,7 @@ pub struct Item {
 impl Item {
     fn capture(folder: Vec<String>, name: String, file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
-        if meta.len() > demo_core::book::KINDLE_LIMIT {
+        if meta.len() > mercury_core::book::KINDLE_LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         if !meta.is_file() || meta.len() == 0 {
@@ -69,7 +69,7 @@ impl Item {
         self.folder.len() < MAX_DEPTH
             && self.folder.iter().all(|s| visible_name(s))
             && visible_name(&self.name)
-            && demo_core::book::kind(&self.name).is_ok()
+            && mercury_core::book::kind(&self.name).is_ok()
     }
     pub fn open(&self, browser: &Browser) -> io::Result<File> {
         if !self.valid() {
@@ -321,7 +321,7 @@ impl Browser {
                 let kind = entry.file_type();
                 if kind != FileType::Unknown {
                     if (folders && kind == FileType::Directory)
-                        || (kind == FileType::RegularFile && demo_core::book::kind(name).is_ok())
+                        || (kind == FileType::RegularFile && mercury_core::book::kind(name).is_ok())
                     {
                         found += 1;
                     }
@@ -335,7 +335,7 @@ impl Browser {
             };
             let file_type = FileType::from_raw_mode(stat.st_mode);
             if (!folders || file_type != FileType::Directory)
-                && (file_type != FileType::RegularFile || demo_core::book::kind(name).is_err())
+                && (file_type != FileType::RegularFile || mercury_core::book::kind(name).is_err())
             {
                 continue;
             }

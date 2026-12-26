@@ -53,7 +53,7 @@ pub fn remove(root: &Path, item: &Item) -> Result<()> {
 }
 
 pub fn import(root: &Path, id: &str, name: &str, mut source: impl Read) -> Result<Item> {
-    let safe = demo_core::book::canonical(name, false).map_err(|_| "文件名无效")?;
+    let safe = mercury_core::book::canonical(name, false).map_err(|_| "文件名无效")?;
     if !valid_id(id) {
         return Err("文件标识无效".into());
     }
@@ -103,7 +103,7 @@ pub fn consume_shares(root: &Path) -> Result<()> {
         }
         let source = inbox.join(file);
         let Ok(name) =
-            demo_core::book::canonical(entry["name"].as_str().unwrap_or_default(), false)
+            mercury_core::book::canonical(entry["name"].as_str().unwrap_or_default(), false)
         else {
             invalid = true;
             let _ = fs::remove_file(source);
@@ -153,7 +153,7 @@ fn device_name(name: &str) -> String {
     for ch in name
         .trim()
         .chars()
-        .filter(|&c| !demo_core::book::invisible(c))
+        .filter(|&c| !mercury_core::book::invisible(c))
     {
         if text.len() + ch.len_utf8() > 48 {
             break;
@@ -287,7 +287,7 @@ mod tests {
         let mut m = load(root, &"手机".repeat(20)).unwrap();
         assert_eq!(m.draft.name.len(), 48);
         m.published(
-            demo_core::Publication {
+            mercury_core::Publication {
                 name: "one.txt".into(),
                 size: 1,
                 uri: "content://private".into(),

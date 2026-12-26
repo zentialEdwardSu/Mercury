@@ -1,4 +1,4 @@
-use demo_core::{
+use mercury_core::{
     Command, Config, Offer, PendingPublication, Publication, ReceiveDestination, Session, Update,
 };
 use peer_runtime::{ConnectedPeer, Event, PeerRuntime};

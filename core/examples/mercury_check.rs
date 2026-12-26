@@ -1,4 +1,4 @@
-use demo_core::{Command, Config, Recovery, Session, Update};
+use mercury_core::{Command, Config, Recovery, Session, Update};
 use peer_runtime::{Carrier, ConnectedPeer, Event, PeerRuntime, TransportPolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,6 @@ use std::{
 use tokio::time::timeout;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const PDF: &[u8] = include_bytes!("../../protocol/book-v1/pdf.bin");
 const WAIT: Duration = Duration::from_secs(180);
 const TRANSFER: Duration = Duration::from_secs(600);
 const MIB: u64 = 1_048_576;
@@ -88,29 +87,15 @@ fn fixtures(root: &Path, large: bool) -> Result<Vec<Fixture>> {
         "Mercury cross-platform verification.\n你好，Mercury。\n".as_bytes(),
     )?;
     let pdf = root.join("mercury-check.pdf");
-    fs::write(&pdf, PDF)?;
+    fs::write(&pdf, mercury_test_fixtures::pdf())?;
     let mut files = vec![Fixture::open(txt)?, Fixture::open(pdf)?];
     if large {
         let path = root.join("mercury-check-150mib.pdf");
-        let insert = PDF
-            .windows(b"startxref".len())
-            .position(|w| w == b"startxref")
-            .unwrap();
-        let mut out = OpenOptions::new()
+        let out = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        // PDF permits whitespace between its trailer and startxref. Padding
-        // there leaves the original object and xref offsets intact.
-        out.write_all(&PDF[..insert])?;
-        let mut remaining = 150 * MIB - PDF.len() as u64;
-        let block = vec![b'\n'; 256 * 1024];
-        while remaining > 0 {
-            let count = remaining.min(block.len() as u64) as usize;
-            out.write_all(&block[..count])?;
-            remaining -= count as u64;
-        }
-        out.write_all(&PDF[insert..])?;
+        mercury_test_fixtures::write_sized_pdf(&out, 150 * MIB)?;
         out.sync_all()?;
         files.push(Fixture::open(path)?);
     }

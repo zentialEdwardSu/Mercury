@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use demo_core::{Command, Update};
+use mercury_core::{Command, Update};
 use peer_platform::D1Authentication;
 use peer_platform_kindle::{KindleBleDriver, KindlePowerManager};
 use peer_runtime::{Carrier, Device, DiscoveryEvent, Error, PeerRuntime};
@@ -111,7 +111,7 @@ struct App {
     ipc: Server,
     executor: Arc<Runtime>,
     runtime: PeerRuntime,
-    forget_queue: demo_core::ForgetQueue,
+    forget_queue: mercury_core::ForgetQueue,
     ble: Arc<KindleBleDriver>,
     power: Arc<KindlePowerManager>,
     documents: Browser,
@@ -177,7 +177,7 @@ impl App {
             ipc,
             executor,
             runtime,
-            forget_queue: demo_core::ForgetQueue::with_store(Arc::new(store::db().clone()))?,
+            forget_queue: mercury_core::ForgetQueue::with_store(Arc::new(store::db().clone()))?,
             local_name: aliases::local_name(store::db())?,
             aliases,
             ble: Arc::new(KindleBleDriver::new(HELPER.into())?),
@@ -1149,7 +1149,7 @@ impl App {
 
     async fn incoming_offer(
         &mut self,
-        offer: demo_core::Offer,
+        offer: mercury_core::Offer,
         batch_count: usize,
     ) -> io::Result<()> {
         // Core gives its single file slot to this offer. A locally queued send

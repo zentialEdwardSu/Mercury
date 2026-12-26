@@ -383,8 +383,12 @@ mod tests {
         ));
         assert!(matches!(
             decode(br#"{"v":1,"gen":0,"id":7,"op":"preview_pages","first":10,"serial":2}"#)
-                .unwrap().op,
-            Op::PreviewPages { first: 10, serial: 2 }
+                .unwrap()
+                .op,
+            Op::PreviewPages {
+                first: 10,
+                serial: 2
+            }
         ));
         assert!(matches!(
             decode(br#"{"v":1,"gen":0,"id":8,"op":"send_export","pages":"508"}"#)

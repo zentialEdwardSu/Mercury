@@ -1,7 +1,7 @@
 //! Native, opt-in diagnostics. Keep original errors separate from UI labels.
 use super::{Shared, SqliteStore, millis};
 use async_zip::{Compression, ZipEntryBuilder, base::write::ZipFileWriter};
-use demo_core::database::sql::{self, params};
+use mercury_core::database::sql::{self, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;

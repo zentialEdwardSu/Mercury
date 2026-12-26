@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -14,28 +15,25 @@ val tauriProperties = Properties().apply {
     }
 }
 
-// Only opt-in local phone builds use the same key as the existing debug install.
+val mercuryId = (JsonSlurper().parse(file("../../../tauri.conf.json")) as Map<*, *>)["identifier"] as String
 val localArm64 = providers.environmentVariable("MERCURY_LOCAL_ARM64").orNull == "1"
 
 android {
     compileSdk = 37
     ndkVersion = "30.0.16248370"
-    namespace = "io.peerconnection.transferdemo"
+    namespace = mercuryId
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "io.peerconnection.transferdemo"
+        applicationId = mercuryId
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(4, tauriProperties.getProperty("tauri.android.versionCode", "4").toInt())
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName")
     }
     sourceSets.getByName("main").java.srcDir("../../../../android-support/src/main/java")
     signingConfigs.getByName("debug") {
-        storeFile = file(providers.environmentVariable("PEER_DEMO_DEBUG_KEYSTORE")
+        storeFile = file(providers.environmentVariable("MERCURY_DEBUG_KEYSTORE")
             .orElse(providers.systemProperty("user.home").map { "$it/.android/debug.keystore" }).get())
-    }
-    if (localArm64) {
-        packaging.jniLibs.useLegacyPackaging = true
     }
     buildTypes {
         getByName("debug") {
@@ -77,7 +75,7 @@ rust {
 }
 
 dependencies {
-    implementation(files("../../../../android-support/libs/peer-android-release.aar"))
+    implementation(files(providers.environmentVariable("MERCURY_PEER_AAR").get()))
     runtimeOnly("no.nordicsemi.android:ble:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("androidx.webkit:webkit:1.14.0")

@@ -1,4 +1,4 @@
-use demo_core::{Config, ForgetQueue, Session};
+use mercury_core::{Config, ForgetQueue, Session};
 use peer_runtime::{Event, PeerRuntime, TransportPolicy};
 use serde_json::{Value, json};
 use std::path::Path;

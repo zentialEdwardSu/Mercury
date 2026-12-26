@@ -1,6 +1,6 @@
 use super::*;
 use crate::host::outbox;
-use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination};
+use mercury_core::{Offer, PendingPublication, Publication, ReceiveDestination};
 use statig::prelude::*;
 use std::{fs, path::Path, sync::Mutex};
 

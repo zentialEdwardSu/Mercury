@@ -3,7 +3,7 @@ use super::{
     Update, err, json, outgoing_batch, preparing_batch, preview, start, wait_until,
 };
 use crate::host::{Code, Metrics};
-use demo_core::Offer;
+use mercury_core::Offer;
 use statig::{blocking::StateMachine, prelude::*};
 
 const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(6);
@@ -877,7 +877,7 @@ impl ExchangeIo<'_> {
             Some(Update::TransferError(error) | Update::Error(error)) => {
                 m.journal.failure(
                     Code::TransferError,
-                    crate::host::diagnostics::Failure::text("demo_core::Update", &error),
+                    crate::host::diagnostics::Failure::text("mercury_core::Update", &error),
                 );
                 self.transfer_error(m, machine, error);
             }

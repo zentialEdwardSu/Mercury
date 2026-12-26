@@ -5,7 +5,7 @@ source_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)
 . "$source_dir/layout.sh"
 owned && plain_file "$app/mercury-ui" && plain_file "$app/mercury-agent" || fail 'installation is unavailable'
 plain_dir "$state" && plain_dir "$state/runtime" || fail 'private runtime is unavailable'
-[ ! -e /pdata/.mercury.install-lock ] || fail 'another lifecycle operation is active'
+[ ! -e "$install_lock" ] || fail 'another lifecycle operation is active'
 
 if ! mkdir -m 700 "$lock" 2>/dev/null; then
     plain_dir "$lock" || fail 'launch lock path is invalid'
@@ -20,7 +20,7 @@ if ! mkdir -m 700 "$lock" 2>/dev/null; then
     done
     plain_file "$lock/pid" || fail 'previous launch has uncertain ownership'
     old=$(cat "$lock/pid")
-    case "$old" in ''|*[!0-9]*|0|1) fail 'previous launch record is invalid';; esac
+    safe_pid "$old" || fail 'previous launch record is invalid'
     [ ! -e "/proc/$old" ] || fail 'previous launch is still active or could not be verified'
     rm -- "$lock/pid"
     rmdir -- "$lock"
@@ -28,7 +28,7 @@ if ! mkdir -m 700 "$lock" 2>/dev/null; then
 fi
 cleanup() { rm -f -- "$lock/pid"; rmdir -- "$lock"; }
 trap cleanup EXIT
-[ ! -e /pdata/.mercury.install-lock ] || fail 'another lifecycle operation is active'
+[ ! -e "$install_lock" ] || fail 'another lifecycle operation is active'
 
 export DISPLAY=:0
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin

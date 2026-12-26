@@ -16,7 +16,7 @@ use diagnostics::{Code, Journal, Metrics};
 use peer_runtime::PeerRuntime;
 #[path = "persistence.rs"]
 mod persistence;
-use demo_core::database::{DeviceSettings as Preference, DeviceStore, SqliteStore};
+use mercury_core::database::{DeviceSettings as Preference, DeviceStore, SqliteStore};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -147,7 +147,7 @@ struct Draft {
     files: Vec<Item>,
 }
 fn valid(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 48 && !name.chars().any(demo_core::book::invisible)
+    !name.trim().is_empty() && name.len() <= 48 && !name.chars().any(mercury_core::book::invisible)
 }
 struct Model {
     journal: Journal,
@@ -162,7 +162,7 @@ struct Model {
     db: SqliteStore,
     draft: Draft,
     preferences: BTreeMap<String, Preference>,
-    forget: demo_core::ForgetQueue,
+    forget: mercury_core::ForgetQueue,
     history: Vec<Value>,
     #[cfg(windows)]
     open_after: bool,
@@ -177,7 +177,7 @@ struct Model {
     attention: Option<tauri::AppHandle>,
     restart: bool,
     request: Option<(String, bool)>,
-    recovery: demo_core::Recovery,
+    recovery: mercury_core::Recovery,
     reconnect: Option<worker::Reconnect>,
     cancel: bool,
     busy: bool,
@@ -207,7 +207,7 @@ impl Model {
         let db = SqliteStore::open(root)?;
         #[cfg(windows)]
         db.reconcile_deletions("已删除", |location| {
-            demo_core::database::file_exists(Path::new(location))
+            mercury_core::database::file_exists(Path::new(location))
         })?;
         let mut draft = persistence::draft(&db, fallback)?;
         let history = persistence::history(&db)?;
@@ -225,7 +225,7 @@ impl Model {
             draft,
             history,
             preferences: db.devices()?,
-            forget: demo_core::ForgetQueue::with_store(Arc::new(db.clone()))?,
+            forget: mercury_core::ForgetQueue::with_store(Arc::new(db.clone()))?,
             stopping: false,
             foreground: true,
             #[cfg(windows)]
@@ -239,7 +239,7 @@ impl Model {
             peers: vec![],
             restart: false,
             request: None,
-            recovery: demo_core::Recovery::default(),
+            recovery: mercury_core::Recovery::default(),
             reconnect: None,
             cancel: false,
             busy: false,
@@ -305,7 +305,7 @@ impl Model {
         }
         self.remember(receipt);
     }
-    fn published(&mut self, p: demo_core::Publication, peer: &str) {
+    fn published(&mut self, p: mercury_core::Publication, peer: &str) {
         self.append(json!({"id":id(),"time":millis(),"name":p.name,"size":p.size,
             "peer":peer,"incoming":true,"status":"已接收","uri":p.uri,"deletable":true,"shareable":true}));
     }

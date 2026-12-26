@@ -4,18 +4,13 @@
 
 ## Build and Test
 
-Requires Rust nightly with target `armv7-unknown-linux-musleabihf` and `rust-lld`. The crate links statically using `flate2` with its pure-Rust backend.
+Run `python build.py kindle` from the repository root to cross-compile and package the exporter with Mercury. To test the host binary, install Python 3 and run the following command from the repository root.
 
-Run these commands from `kindle/export/` in Windows PowerShell. The fixture script expects a Windows debug executable and cached Cargo dependencies.
-
-```powershell
-$env:CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = 'rust-lld'
-cargo +nightly build --release --target armv7-unknown-linux-musleabihf --locked
-cargo +nightly test --locked
-python tests/notebook.py
+```sh
+cargo +nightly test --manifest-path kindle/export/Cargo.toml --locked
 ```
 
-`tests/notebook.py` synthesizes SQLite KDF notebooks, binary Ion fragments, KFX containers, PDF originals, and mapping TSVs; no device or personal documents are required. PyMuPDF is optional for additional rendering and searchable-text assertions.
+Cargo passes the freshly built executable to [the integration fixture](tests/notebook.py). It synthesizes SQLite KDF notebooks, binary Ion fragments, KFX containers, PDF originals and mapping TSVs. PyMuPDF is optional for additional rendering and searchable-text checks.
 
 ## Command Contract
 

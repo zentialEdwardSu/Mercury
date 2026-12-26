@@ -59,7 +59,7 @@ Between files, `file.cancel` may name the batch or the next authorized item. The
 
 ## Route File Policy
 
-- **Kindle route** (either peer has `platform: "kindle"`): `kind` must be the canonical lowercase extension (`pdf`, `txt`, `mobi`, `prc`, `azw`, `azw1`, `azw3`, `azw4`, `azw8`, `kfx`, `tpz`, `pobi`, `kdf`, or `yj`), size must be `1` to `1,073,741,824` bytes (`1 GiB`), and container validation runs before publication. EPUB is not allowed on Kindle routes. See [book-v1/README.md](book-v1/README.md) and [core/src/book.rs](../core/src/book.rs).
+- **Kindle routes** require the canonical lowercase extension as `kind` (`pdf`, `txt`, `mobi`, `prc`, `azw`, `azw1`, `azw3`, `azw4`, `azw8`, `kfx`, `tpz`, `pobi`, `kdf`, or `yj`) and a size of `1` to `1,073,741,824` bytes (`1 GiB`). Both endpoints enforce the [Kindle document policy](kindle-documents.md) before publication. See [core/src/book.rs](../core/src/book.rs).
 - **General route** (Windows and Android): `kind` is always `"file"`, and size may be `0` to `2^63 - 1` bytes subject to available storage.
 - **Basename and integrity:** Both endpoints validate the filename on raw, NFC, and NFKC forms, verify byte length and SHA-256 independently, and publish without overwriting existing files.
 
@@ -113,6 +113,6 @@ Ordinary offers, data framing and whole-file SHA-256 stay unchanged. An interrup
 
 ## Vectors and Verification
 
-Run `python protocol/generate.py` from the repository root to regenerate [messages.json](messages.json) and the [book-v1](book-v1/README.md) fixture corpus used by the shared Rust tests.
+Run `cargo +nightly test --locked -p mercury-core` from the repository root to check the [wire messages](../core/tests/messages.json) and [document policy](../core/tests/books.rs). The [Rust test helpers](../tests/fixtures/src/lib.rs) generate sample documents on demand.
 
 The TCP and QUIC loopback suite in [core/tests/loopback.rs](../core/tests/loopback.rs) starts two real runtime instances to verify acceptance, rejection, cancellation, duplicate IDs, filename collisions, malformed frames, and 1 GiB Kindle boundaries.

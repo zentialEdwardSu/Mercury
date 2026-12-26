@@ -1,6 +1,6 @@
 [package]
 license = "GPL-3.0-only"
-name = "demo-core"
+name = "mercury-core"
 version.workspace = true
 edition.workspace = true
 
@@ -20,6 +20,7 @@ tempfile = "3"
 unicode-normalization-alignments = "0.1.12"
 
 [dev-dependencies]
+mercury-test-fixtures = { path = "../tests/fixtures" }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]

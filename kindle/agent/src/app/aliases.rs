@@ -1,4 +1,4 @@
-use demo_core::database::{DeviceStore, SqliteStore};
+use mercury_core::database::{DeviceStore, SqliteStore};
 use peer_runtime::PeerId;
 use std::{collections::BTreeMap, io};
 

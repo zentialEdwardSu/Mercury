@@ -1,4 +1,4 @@
-/* The Phase 0 table uses only opaque types. Extra accessors are checked on every launch. */
+/* The GTK symbol table uses only opaque types. Extra accessors are checked on every launch. */
 #pragma once
 #include <dlfcn.h>
 #include <stdbool.h>

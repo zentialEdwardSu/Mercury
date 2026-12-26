@@ -749,26 +749,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "demo-core"
-version = "1.1.1"
-dependencies = [
- "getrandom 0.3.4",
- "hex",
- "libc",
- "peer-platform",
- "peer-runtime",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "statig",
- "tempfile",
- "tokio",
- "unicode-normalization-alignments",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "der"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2147,11 +2127,11 @@ name = "mercury"
 version = "1.1.14"
 dependencies = [
  "async_zip",
- "demo-core",
  "getrandom 0.3.4",
  "hex",
  "jni",
  "libc",
+ "mercury-core",
  "peer-platform",
  "peer-platform-android",
  "peer-platform-windows",
@@ -2171,6 +2151,26 @@ dependencies = [
  "tokio",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mercury-core"
+version = "1.1.1"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "libc",
+ "peer-platform",
+ "peer-runtime",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "statig",
+ "tempfile",
+ "tokio",
+ "unicode-normalization-alignments",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

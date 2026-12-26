@@ -325,9 +325,8 @@ fn resume_requires_a_bounded_offset_and_sha256_prefix() {
 }
 
 #[test]
-fn shared_protocol() {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../protocol/messages.json")).unwrap();
+fn protocol_messages() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/messages.json")).unwrap();
     for case in cases {
         let parsed = parse(case["json"].as_str().unwrap().as_bytes()).and_then(|v| request(&v));
         assert_eq!(parsed.is_ok(), case["valid"], "{case}");

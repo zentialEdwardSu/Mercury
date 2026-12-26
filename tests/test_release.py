@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-import release
+from tools import release
 
 
 class ReleaseTests(unittest.TestCase):
@@ -32,9 +32,38 @@ class ReleaseTests(unittest.TestCase):
 
     def test_versions_and_android_codes(self):
         self.assertEqual(release.android_code(release.version_arg("1.1.12")), 1001012)
-        for invalid in ("1.1", "1.01.1", "v1.1.12", "1.1.1000", "1.1000.0", "2100.0.1", "../1.2.3"):
+        self.assertEqual(release.android_code(release.version_arg("0.0.1")), 1)
+        for invalid in ("0.0.0", "1.1", "1.01.1", "v1.1.12", "1.1.1000", "1.1000.0", "2100.0.1", "../1.2.3"):
             with self.subTest(invalid=invalid), self.assertRaises(argparse.ArgumentTypeError):
                 release.version_arg(invalid)
+
+    def test_apk_requires_jni_callbacks_in_the_application_namespace(self):
+        sdk = self.root / "sdk"
+        tools = sdk / "build-tools/37.0.0"
+        tools.mkdir(parents=True)
+        (tools / "aapt2.exe").touch()
+        apk = self.root / "application.apk"
+        identifier = release.app_config()["identifier"]
+        info = (f"package: name='{identifier}' versionName='2.34.56' versionCode='2034056'\n"
+                "native-code: 'arm64-v8a'\n")
+
+        def make_apk(namespace):
+            prefix = "Java_" + namespace.replace(".", "_") + "_"
+            library = b"".join((prefix + name).encode() + b"\0" for name in (
+                "DirectWatch_lost", "MainActivity_shareReady", "MercuryService_running",
+                "MercuryService_working", "MercuryPlugin_visibility"))
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("lib/arm64-v8a/libmercury_lib.so", library)
+
+        with patch.object(release.subprocess, "check_output", return_value=info), \
+             patch.object(release.subprocess, "run") as verify:
+            make_apk("invalid.package")
+            with self.assertRaisesRegex(ValueError, "JNI callback"):
+                release.check_apk(apk, sdk, "2.34.56")
+            verify.assert_not_called()
+            make_apk(identifier)
+            release.check_apk(apk, sdk, "2.34.56")
+            verify.assert_called_once()
 
     def test_version_changes_only_touch_application_entries_and_round_trip(self):
         edits = self.sources()
@@ -81,7 +110,7 @@ class ReleaseTests(unittest.TestCase):
     def test_failed_build_leaves_no_packages_and_can_retry(self):
         edits = self.sources()
         args = argparse.Namespace(version="2.34.56", out=None, dry_run=False, keep_version=True,
-                                  android_sdk=self.root, zig=sys.executable)
+                                  android_sdk=self.root, zig=sys.executable, offline=True)
         output = self.root / "dist/2.34.56"
 
         def fail(stage, *args):

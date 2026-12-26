@@ -1,6 +1,6 @@
 # Mercury transfer core
 
-The Windows and Android clients and the Kindle agent use this Rust crate to exchange files over an authenticated [peer-connection](https://github.com/zentialEdwardSu/peer-connection) session. Its Cargo package name is `demo-core`. All three targets use this implementation of the [file protocol](../protocol/README.md).
+The Windows and Android clients and the Kindle agent use this Rust crate to exchange files over an authenticated [peer-connection](https://github.com/zentialEdwardSu/peer-connection) session. Its Cargo package name is `mercury-core`. All three targets use this implementation of the [file protocol](../protocol/README.md).
 
 ## Local storage
 
@@ -49,27 +49,27 @@ During publication, the actor answers status queries while the storage adapter r
 
 ## Testing
 
-Run from the repository root with Rust nightly. The [loopback suite](tests/loopback.rs) exercises two local instances over TCP and QUIC.
+Run from the repository root with Rust nightly. The [loopback suite](tests/loopback.rs) exercises two local instances over TCP and QUIC. The [document tests](tests/books.rs), loopback tests, Kindle export tests and device check share [Rust fixture generators](../tests/fixtures/src/lib.rs). They create documents in memory or in the test's temporary directory. Edit the [wire message cases](tests/messages.json) directly to preserve exact inputs such as duplicate JSON keys.
 
 ```sh
-cargo +nightly test --locked -p demo-core
+cargo +nightly test --locked -p mercury-core
 ```
 
 The size boundary test uses large files. Run it separately on a machine with enough free temporary storage.
 
 ```sh
-cargo +nightly test --locked -p demo-core --test loopback kindle_size_boundaries -- --ignored
+cargo +nightly test --locked -p mercury-core --test loopback kindle_size_boundaries -- --ignored
 ```
 
 The [recovery tests](tests/recovery.rs) exercise TCP and QUIC disconnects, changed files and cached receipts. To test a connected but stalled sender, allow just over one minute.
 
 ```sh
-cargo +nightly test --locked -p demo-core --test recovery stalled_pipe -- --ignored
+cargo +nightly test --locked -p mercury-core --test recovery stalled_pipe -- --ignored
 ```
 
 ### Physical device checks
 
-Build the [device check](examples/mercury_check.rs) for each endpoint with `cargo +nightly build --locked --release -p demo-core --example mercury_check` and its usual target toolchain. Start `mercury_check host PORT NEW_DIRECTORY` first, then run `mercury_check client PORT NEW_DIRECTORY` on the other endpoint. Supply the host's one-time code on the client's standard input. Use a new private directory on each device and keep the code out of logs. The default route uses loopback.
+Build the [device check](examples/mercury_check.rs) for each endpoint with `cargo +nightly build --locked --release -p mercury-core --example mercury_check` and its usual target toolchain. Start `mercury_check host PORT NEW_DIRECTORY` first, then run `mercury_check client PORT NEW_DIRECTORY` on the other endpoint. Supply the host's one-time code on the client's standard input. Use a new private directory on each device and keep the code out of logs. The default route uses loopback.
 
 For a LAN run, set `MERCURY_CHECK_LAN` to the host's private IPv4 address on **both** devices. Set `MERCURY_CHECK_TRANSPORT` to the same value on each side.
 

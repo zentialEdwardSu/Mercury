@@ -1,6 +1,6 @@
 export type Tone = 'info' | 'success' | 'error'
 
-// The native session also uses its legacy error field for ordinary outcomes.
+// The session's error field also carries ordinary outcomes.
 // Keep unrecognised failures visible as errors instead of silently ignoring them.
 export function noticeTone(text: string): Tone {
   const first = text.trim().split(/[，。·\n]/, 1)[0].trim()

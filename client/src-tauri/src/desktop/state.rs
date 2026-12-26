@@ -222,7 +222,7 @@ fn create_private(path: &Path, descriptor: &Local) -> io::Result<File> {
 }
 
 pub struct State {
-    db: demo_core::database::SqliteStore,
+    db: mercury_core::database::SqliteStore,
     root: PathBuf,
     _guards: Vec<File>,
     _lock: File,
@@ -232,8 +232,9 @@ impl State {
     pub fn open(override_path: Option<PathBuf>) -> io::Result<Self> {
         let root = match override_path {
             Some(path) => path,
-            None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?)
-                .join("PeerConnectionDemo"),
+            None => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?).join("Mercury")
+            }
         };
         let root = std::path::absolute(root)?;
         let mut components = root.components();
@@ -266,7 +267,7 @@ impl State {
         }
         guards.push(create_private(&root, &descriptor)?);
         let lock = open_checked(
-            &root.join("peer-demo.lock"),
+            &root.join("mercury.lock"),
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -277,7 +278,7 @@ impl State {
         )?;
         guards.push(create_private(&root.join("runtime"), &descriptor)?);
         Ok(Self {
-            db: demo_core::database::SqliteStore::open(&root)?,
+            db: mercury_core::database::SqliteStore::open(&root)?,
             root,
             _guards: guards,
             _lock: lock,

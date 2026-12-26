@@ -1,4 +1,5 @@
-use demo_core::{Command, Config, Session, Update};
+use mercury_core::{Command, Config, Session, Update};
+use mercury_test_fixtures as fixtures;
 use peer_runtime::{Carrier, ConnectedPeer, Event, PeerRuntime, TransportPolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -242,9 +243,9 @@ async fn hostile(p: &ConnectedPeer, receiver: &mut Session, inbox: &Path) {
     // publication must neither mask cancellation nor lose its saved receipt.
     let batch_id = "b1".repeat(16);
     let first_id = "b2".repeat(16);
-    let pdf = include_bytes!("../../protocol/book-v1/pdf.bin");
+    let pdf = fixtures::pdf();
     let first = json!({"id":first_id,"name":"saved.pdf","kind":"pdf","size":pdf.len(),
-        "sha256":hex::encode(Sha256::digest(pdf))});
+        "sha256":hex::encode(Sha256::digest(&pdf))});
     let second = file("b3", "unsent.pdf");
     approve_batch(p, receiver, &batch_id, json!([first, second])).await;
     assert_eq!(submit(first).await["ok"], true);
@@ -253,7 +254,7 @@ async fn hostile(p: &ConnectedPeer, receiver: &mut Session, inbox: &Path) {
         .open_pipe(&format!("mercury.file.v3/{first_id}"))
         .await
         .unwrap();
-    pipe.write_all(pdf).await.unwrap();
+    pipe.write_all(&pdf).await.unwrap();
     pipe.finish().await.unwrap();
     let mut receipt = Vec::new();
     while let Some(chunk) = pipe.read_chunk().await.unwrap() {
@@ -323,23 +324,11 @@ async fn kindle_size_boundaries() {
 }
 
 async fn large_payloads(root: &Path, left: &mut Session, right: &mut Session) {
-    use std::io::{Read, Write};
-    let base = include_bytes!("../../protocol/book-v1/pdf.bin");
-    let insert = base.windows(9).position(|w| w == b"startxref").unwrap();
+    use std::io::Read;
     let path = root.join("large.pdf");
-    let limit = demo_core::book::KINDLE_LIMIT;
+    let limit = mercury_core::book::KINDLE_LIMIT;
     for size in [150 << 20, limit - 1, limit, limit + 1] {
-        let mut writer = fs::File::create(&path).unwrap();
-        writer.write_all(&base[..insert]).unwrap();
-        let pad = [b'\n'; 65536];
-        let mut n = size - base.len() as u64;
-        while n > 0 {
-            let take = n.min(pad.len() as u64);
-            writer.write_all(&pad[..take as usize]).unwrap();
-            n -= take;
-        }
-        writer.write_all(&base[insert..]).unwrap();
-        drop(writer);
+        fixtures::write_sized_pdf(fs::File::create(&path).unwrap(), size).unwrap();
         for direction in 0..2 {
             let (sender, receiver) = if direction == 0 {
                 (&mut *left, &mut *right)
@@ -440,19 +429,24 @@ async fn run_scenario(quic: bool, client: &str, server: &str, network: &str, lar
         tokio::join!(left.shutdown(), right.shutdown());
         return;
     }
-    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../protocol/book-v1");
-    for k in ["pdf", "epub", "mobi", "azw3"] {
-        if reader && k == "epub" {
-            continue;
-        }
+    let original_pdf = fixtures::pdf();
+    let mut samples = vec![
+        ("pdf", original_pdf.clone()),
+        ("mobi", fixtures::palm(6)),
+        ("azw3", fixtures::palm(8)),
+    ];
+    if !reader {
+        samples.push(("epub", fixtures::epub().await));
+    }
+    for (k, bytes) in samples {
         let path = root.join(format!("世界.{k}"));
-        fs::copy(samples.join(format!("{k}.bin")), &path).unwrap();
+        fs::write(&path, bytes).unwrap();
         transfer(&mut left, &mut right, &path).await;
         transfer(&mut right, &mut left, &path).await;
     }
     let pdf = root.join("世界.pdf");
     if reader {
-        let checked = demo_core::book::PreparedKindle::new(
+        let checked = mercury_core::book::PreparedKindle::new(
             "prepared.pdf",
             fs::File::open(&pdf).unwrap(),
             || false,
@@ -512,17 +506,14 @@ async fn run_scenario(quic: bool, client: &str, server: &str, network: &str, lar
             );
         }
     }
-    let mut data = fs::read(&pdf).unwrap();
-    let at = data.windows(9).position(|w| w == b"startxref").unwrap();
-    data.splice(at..at, std::iter::repeat_n(b'\n', 65537 - data.len()));
-    fs::write(&pdf, data).unwrap();
+    fixtures::write_sized_pdf(fs::File::create(&pdf).unwrap(), 65537).unwrap();
     transfer(&mut left, &mut right, &pdf).await;
     transfer(&mut right, &mut left, &pdf).await;
     for dir in ["left", "right"] {
         assert!(root.join(dir).join("世界 (1).pdf").exists());
         assert_eq!(
             fs::read(root.join(dir).join("世界.pdf")).unwrap(),
-            fs::read(samples.join("pdf.bin")).unwrap()
+            original_pdf
         );
     }
     for cancel in [false, true] {
@@ -598,7 +589,7 @@ async fn quic_two_instances() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn windows_to_windows_authenticated_demo_sessions() {
+async fn windows_to_windows_authenticated_mercury_sessions() {
     // Exercise the application protocol on loopback, without assuming two radios.
     for network in ["lan", "p2p"] {
         timeout(Duration::from_secs(60), scenario(true, "windows", network))
@@ -691,7 +682,7 @@ async fn receipt_scenario(cancel_after_fin: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_publication_is_the_protocol_receipt_barrier() {
-    use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination};
+    use mercury_core::{Offer, PendingPublication, Publication, ReceiveDestination};
     use std::sync::{Arc, Mutex, mpsc};
 
     struct Destination {

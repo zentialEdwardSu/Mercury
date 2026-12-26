@@ -50,7 +50,7 @@ Pausing keeps existing entries. **清空日志** requires confirmation and clear
 
 ## Client architecture
 
-Both Tauri targets run the same [Rust model](src-tauri/src/host.rs) and [worker](src-tauri/src/worker.rs). The peer-connection SDK discovers and connects devices. The worker applies user decisions and drives [demo-core](../core/README.md) for each authenticated connection. The WebView sees opaque IDs and display metadata.
+Both Tauri targets run the same [Rust model](src-tauri/src/host.rs) and [worker](src-tauri/src/worker.rs). The peer-connection SDK discovers and connects devices. The worker applies user decisions and drives [mercury-core](../core/README.md) for each authenticated connection. The WebView sees opaque IDs and display metadata.
 
 The worker separates [retry and cleanup](src-tauri/src/worker/lifecycle.rs), [connection setup](src-tauri/src/worker/connection.rs) and the [active exchange](src-tauri/src/worker/exchange.rs). Each phase comes from the current machine state. A `mercury-change` event signals a new snapshot revision. The [WebView](src/client.ts) subscribes before its first read, coalesces notifications, refreshes on visibility changes and drops older replies. A distinct completion ID lets the UI display a fast transfer even if no intermediate update was rendered.
 
@@ -66,14 +66,16 @@ Version 1.1.14 starts with fresh application metadata. It does not import previo
 
 ## Build from source
 
-Run these commands from the repository's `client` directory. Install Node.js and Rust nightly first. Cargo fetches the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection) from GitHub on the first build. The build scripts locate that same checkout through Cargo metadata to build the Windows DLL and Android bindings. Use `-RefreshPeerSdk` to rebuild the native dependencies.
+Run these commands from the repository root with Python 3.11.4+, Node.js and Rust nightly. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection). [CMake](CMakeLists.txt) builds and tests its Windows DLL. Gradle consumes the Android bindings directly from that checkout.
 
-| Target | Additional tools | PowerShell command |
+| Target | Additional tools | Command |
 | --- | --- | --- |
-| Windows x64 | Visual Studio C++ x64 tools, CMake, WebView2 | `.\Build-Windows.ps1 -RefreshPeerSdk` |
-| Android | JDK, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `.\Build-Android.ps1 -AndroidSdk $env:ANDROID_HOME` |
+| Windows x64 | Visual Studio C++ x64 tools, CMake 3.24+, WebView2 | `python build.py windows` |
+| Android | JDK, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `python build.py android --android-sdk $env:ANDROID_HOME` |
 
-The Windows ZIP is created under the repository's `target` directory. Android builds a dual-ABI debug APK by default and prints its path. Use `-LocalArm64` for an optimized ARM64 build signed with the local debug key. Keep the same key for upgrades. Uninstalling to resolve a signature mismatch can erase your data.
+The Windows ZIP is written to `target/`. The Android build prints the path to a dual-ABI debug APK by default. Use `python build.py android --arm64` for an optimized ARM64 APK signed with the local debug key. Set `MERCURY_DEBUG_KEYSTORE` to select a debug keystore. Keep the same key for updates.
+
+Android uses the application ID `io.peerconnection.mercury`. Windows keeps private state in `%LOCALAPPDATA%\Mercury`. A new application ID or profile directory starts with fresh settings and pairings.
 
 Mercury targets Android 17 (API 37) and requests local network access through the SDK permission list on Android 17 or newer. If discovery only sees Bluetooth peers, check Nearby devices in system settings.
 

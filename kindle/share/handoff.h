@@ -12,12 +12,12 @@ extern int fchmod(int,unsigned);
 extern int unlinkat(int,const char *,int);
 extern int renameat(int,const char *,int,const char *);
 
-#define KS_O_DIRECTORY 040000
-#define KS_O_NOFOLLOW 0100000
-#define KS_O_CLOEXEC 02000000
-#define KS_O_WRONLY 1
-#define KS_O_CREAT 0100
-#define KS_O_EXCL 0200
+#define MERCURY_O_DIRECTORY 040000
+#define MERCURY_O_NOFOLLOW 0100000
+#define MERCURY_O_CLOEXEC 02000000
+#define MERCURY_O_WRONLY 1
+#define MERCURY_O_CREAT 0100
+#define MERCURY_O_EXCL 0200
 
 static int secure_directory(int fd,int private) {
     char cmd[128], expected[32];
@@ -81,10 +81,10 @@ static int write_share(int fd,const Hint *hint) {
 
 static int publish_share(const Hint *hint) {
     if (!confirmed_source(hint)) return 0;
-    int parent=open("/pdata",KS_O_DIRECTORY|KS_O_NOFOLLOW|KS_O_CLOEXEC);
+    int parent=open("/pdata",MERCURY_O_DIRECTORY|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC);
     if (parent<0) return 0;
     int dir=secure_directory(parent,0) ?
-        openat(parent,"mercury",KS_O_DIRECTORY|KS_O_NOFOLLOW|KS_O_CLOEXEC) : -1;
+        openat(parent,"mercury",MERCURY_O_DIRECTORY|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC) : -1;
     close(parent);
     if (dir<0) return 0;
     int ok=0;
@@ -92,7 +92,7 @@ static int publish_share(const Hint *hint) {
         char temp[64];
         int n=snprintf(temp,sizeof temp,".share-%d-%u.tmp",getpid(),hint->epoch);
         if (n>0 && (__SIZE_TYPE__)n<sizeof temp) {
-            int fd=openat(dir,temp,KS_O_WRONLY|KS_O_CREAT|KS_O_EXCL|KS_O_NOFOLLOW|KS_O_CLOEXEC,0600);
+            int fd=openat(dir,temp,MERCURY_O_WRONLY|MERCURY_O_CREAT|MERCURY_O_EXCL|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC,0600);
             if (fd>=0) {
                 ok=!fchmod(fd,0600) && write_share(fd,hint) && !fsync(fd);
                 if (close(fd)) ok=0;

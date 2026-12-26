@@ -1,5 +1,5 @@
 //! Force real disconnects; no radio, persistent identities or shared inbox.
-use demo_core::{Command, Config, Recovery, Session, Update};
+use mercury_core::{Command, Config, Recovery, Session, Update};
 use peer_runtime::{ConnectedPeer, PeerRuntime, TransportPolicy};
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};

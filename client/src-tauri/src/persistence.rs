@@ -1,6 +1,6 @@
 //! Typed columns for durable client state. UI-only JSON is assembled on read.
 use super::{Draft, Item, SqliteStore, Value, io, json};
-use demo_core::database::sql::{self, params};
+use mercury_core::database::sql::{self, params};
 use std::path::PathBuf;
 
 pub(super) fn draft(db: &SqliteStore, fallback: String) -> io::Result<Draft> {

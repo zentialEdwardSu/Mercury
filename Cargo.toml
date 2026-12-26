@@ -1,5 +1,6 @@
 [workspace]
-members = ["core", "kindle/agent"]
+members = ["core", "kindle/agent", "tests/fixtures"]
+default-members = ["core", "kindle/agent"]
 exclude = ["client/src-tauri", "kindle/export"]
 resolver = "3"
 

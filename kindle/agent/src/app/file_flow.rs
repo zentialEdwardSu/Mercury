@@ -1,6 +1,6 @@
 //! The authenticated Kindle client owns one file slot and its power lease.
 use super::TRANSFER_BUDGET;
-use demo_core::{Command, Session};
+use mercury_core::{Command, Session};
 use peer_platform_kindle::{KindlePowerManager, KindleTransferGuard};
 use statig::prelude::*;
 use std::{

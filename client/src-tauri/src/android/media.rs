@@ -1,6 +1,6 @@
 //! Publish verified Rust staging files into Android Downloads.
-use demo_core::database::SqliteStore;
-use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination, book};
+use mercury_core::database::SqliteStore;
+use mercury_core::{Offer, PendingPublication, Publication, ReceiveDestination, book};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

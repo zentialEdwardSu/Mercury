@@ -376,31 +376,6 @@ fn prepared_kindle_checks_once_and_rejects_changed_or_cancelled_files() {
 }
 
 #[test]
-fn shared_books() {
-    let cases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../protocol/book-v1/vectors.json")).unwrap();
-    for case in cases {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../protocol/book-v1")
-            .join(case["file"].as_str().unwrap());
-        let actual = validate(
-            case["name"].as_str().unwrap(),
-            &mut File::open(path).unwrap(),
-        )
-        .map(|b| b.kind)
-        .unwrap_or_else(str::to_owned);
-        let name = case["name"].as_str().unwrap().to_ascii_lowercase();
-        if name.ends_with(".epub") {
-            assert!(kind(&name).is_err());
-        } else if name == "x.txt" || name == "x.kfx" {
-            assert!(kind(&name).is_ok());
-        } else {
-            assert_eq!(actual, case["result"], "{case}");
-        }
-    }
-}
-
-#[test]
 fn route_policy() {
     assert_eq!(check_offer("raw", "file", 0, false), Ok(()));
     assert_eq!(check_offer("movie.mov", "file", 1 << 34, false), Ok(()));

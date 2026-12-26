@@ -25,12 +25,8 @@ pub(super) fn visible() -> bool {
     VISIBLE.load(Ordering::Acquire)
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_io_peerconnection_transferdemo_MercuryPlugin_visibility(
-    _: JNIEnv,
-    _: JObject,
-    flag: jboolean,
-) {
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MercuryPlugin_visibility"))]
+extern "system" fn plugin_visibility(_: JNIEnv, _: JObject, flag: jboolean) {
     VISIBLE.store(flag != 0, Ordering::Release);
     if let Some(host) = HOST.get()
         && let Ok(mut m) = host.shared.lock()
@@ -38,12 +34,8 @@ extern "system" fn Java_io_peerconnection_transferdemo_MercuryPlugin_visibility(
         m.set_foreground(visible());
     }
 }
-#[unsafe(no_mangle)]
-extern "system" fn Java_io_peerconnection_transferdemo_MercuryService_running(
-    _: JNIEnv,
-    _: JObject,
-    flag: jboolean,
-) {
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MercuryService_running"))]
+extern "system" fn service_running(_: JNIEnv, _: JObject, flag: jboolean) {
     SERVICE.store(flag != 0, Ordering::Release);
     if let Some(host) = HOST.get()
         && let Ok(mut m) = host.shared.lock()
@@ -79,7 +71,7 @@ pub(super) fn open(app: &AppHandle, ui: Shared) -> Result<AndroidSdk> {
     AndroidSdk::open(
         &context,
         "mercury_lib",
-        "peer-demo-v1",
+        "mercury",
         &[WifiRole::P2pGo, WifiRole::P2pClient],
         move |attempt, role| super::wifi::authorize(&app, &ui, attempt, role),
     )

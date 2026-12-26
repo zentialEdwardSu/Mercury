@@ -12,12 +12,8 @@ use tokio::sync::oneshot;
 static NEXT: AtomicI64 = AtomicI64::new(1);
 static ACTIVE: Mutex<Option<(i64, oneshot::Sender<()>)>> = Mutex::new(None);
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_io_peerconnection_transferdemo_DirectWatch_lost(
-    _: JNIEnv,
-    _: JObject,
-    token: jlong,
-) {
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "DirectWatch_lost"))]
+extern "system" fn watch_lost(_: JNIEnv, _: JObject, token: jlong) {
     let mut current = ACTIVE.lock().unwrap();
     if current.as_ref().is_some_and(|(id, _)| *id == token)
         && let Some((_, lost)) = current.take()

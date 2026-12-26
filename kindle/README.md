@@ -45,35 +45,34 @@ The agent owns pairing, discovery, transfer state and the power lease across an 
 ## Components and On-Device Layout
 
 - **Executables and assets (`/pdata/.mercury/`):** `mercury-agent` (persistent Rust daemon), `mercury-ui` (GTK 2 C client), `mercury-ble` (BLE helper built from `peer-connection`), `mercury-kfx` (offline PDF exporter), `mercury-jxr` (static JPEG XR decoder), `mercury-share` (floating X11/GTK 2 share overlay), `icon.png`, and third-party notices (`LICENSE.jxrlib`, `LICENSE.musl`, `LICENSE.zig`).
-- **Private state** under `/pdata/mercury/` (mode `0700`) includes `runtime/` for SDK credentials, `mercury.sock` for IPC, `mercury.sqlite` for settings, local and remote names, automatic acceptance, pending removals, drafts and receipts, and a transient `share.json` handoff. The agent uses bundled SQLite for Mercury state. The system SQLite CLI reads native Kindle data. Version 1.1.14 does not import previous app metadata or remove books.
+- **Private state** under `/pdata/mercury/` (mode `0700`) includes `runtime/` for SDK credentials, `mercury.sock` for IPC, `mercury.sqlite` for settings, local and remote names, automatic acceptance, pending removals, drafts and receipts, and a transient `share.json` handoff. The agent uses bundled SQLite for Mercury state. The system SQLite CLI reads native Kindle data.
 - **Library entry and inbox:** `/mnt/us/documents/Mercury.sh` launches `/var/local/kmc/bin/kpm launch mercury`. Received files are stored in `/mnt/us/documents/Mercury`, and temporary export files stage under `/mnt/us/.mercury/`.
 
-## Building on Windows
+## Building for Kindle
 
-Prerequisites: Git, Rust nightly with target `armv7-unknown-linux-musleabihf`, LLVM/Clang (`clang`, `llvm-ar`, `rust-lld`), Zig `0.15.2`, `readelf` or `llvm-readelf`, and Python 3.
-
-Cargo fetches the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/5b866618807c617c98dfb56dc5c9725080f942e3) on the first build. It includes the standalone Wi-Fi Direct driver. The build scripts use the same checkout for the native Bluetooth helper.
-
-From the repository root in PowerShell (append `--offline` when Cargo dependencies are already cached):
-
-```powershell
-python kindle/build-windows.py --zig zig
-```
-
-The script builds the client and bundles the prebuilt JPEG XR helper, verifies ELF32 ARMv7 hard-float ABI and GLIBC/static constraints, checks the cover image and shell scripts, and writes a deterministic `mercury_<version>_kindlehf.kpkg` archive to `target/mercury/`. For a coordinated Windows, Android and Kindle release, use the [three-platform build](../README.md#build-all-three-packages-on-windows).
-
-## Installation, Upgrades, and Migration
-
-Copy the built `.kpkg` to the Kindle. For a local installation on KPM 0.2.4, pass the absolute path as a `file://` URI. A plain path can trigger an artifact lookup error. For example, with the package in `/tmp`, run the following on the Kindle.
+On Windows or Linux, install Python 3.11.4+, Rust nightly with the `armv7-unknown-linux-musleabihf` target, LLVM (`clang`, `llvm-ar`, `ld.lld`), Zig 0.15.2 with its bundled libc headers and GNU `readelf`. Linux also needs a host C compiler for the GTK tests. Run the command from the repository root.
 
 ```sh
-/var/local/kmc/bin/kpm install file:///tmp/mercury_1.1.11_kindlehf.kpkg
+python build.py kindle
+```
+
+Cargo builds the agent and exporter. [Zig](build.zig) builds the GTK UI, share overlay and Bluetooth helper using the same SDK checkout as Cargo. Packaging includes the [pinned JPEG XR decoder](jxr/README.md), checks the ARMv7 hard-float ABI, library requirements, GTK symbols, artwork and KPM scripts, then writes `target/mercury/mercury_<version>_kindlehf.kpkg`. For a coordinated release, use the [three-platform build](../README.md#build-all-three-packages-on-windows).
+
+On Linux, run `MERCURY_KPM_STAGE=target/mercury python3 -m unittest discover -s tests -p test_kpm.py` to check archive reproducibility and exercise the package hooks with a mock UI in a temporary directory.
+
+## Installing and updating Mercury
+
+Copy the `.kpkg` to the Kindle. For a local package, KPM 0.2.4 expects an absolute `file://` URI. Replace the filename below with your build's package name.
+
+```sh
+/var/local/kmc/bin/kpm install file:///tmp/mercury_1.1.14_kindlehf.kpkg
 ```
 
 Launch Mercury from the Kindle library cover or run `/var/local/kmc/bin/kpm launch mercury`.
 
-- **KPM 0.2.4 upgrade workaround:** Installing a local `.kpkg` over an existing install on KPM 0.2.4 may fail dependency resolution. Wait for active transfers to finish, back up `/pdata/mercury`, uninstall `mercury` via KPM, and install the new package. The uninstall script removes only executables and preserves `/pdata/mercury` and `/mnt/us/documents/Mercury`. On upgrades, `install.sh` retains previous executables in `/pdata/.mercury.previous.*`.
-- **First-time migration from `peer-transfer-demo`:** Wait for transfers and exports to finish, close Mercury, back up `/pdata/peer-transfer-demo`, uninstall `peer-transfer-demo` via KPM, and install `mercury`. If `/pdata/mercury` does not yet exist, `install.sh` verifies the old daemon is stopped and moves `/pdata/peer-transfer-demo` intact to `/pdata/mercury` without merging or overwriting an existing Mercury profile. Legacy shortcuts and owned `ks-share` overlays are cleaned up safely while leaving stock firmware and books untouched.
+Wait for active transfers and exports to finish before updating. The installer accepts only the current Mercury file layout and its exact launcher. It leaves other applications, private profiles and custom library entries alone. If the package contents change, the installer stops the verified Mercury processes and retains the replaced files under `/pdata/.mercury.previous.*`.
+
+If KPM 0.2.4 fails to resolve dependencies during an update, back up `/pdata/mercury`, run `/var/local/kmc/bin/kpm uninstall mercury`, then install the local package. Uninstalling removes the Mercury program and its matching library launcher. It preserves private state in `/pdata/mercury` and books in `/mnt/us/documents/Mercury`.
 
 ## Related Documentation
 

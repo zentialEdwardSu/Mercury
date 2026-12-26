@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use demo_core::{Config, Session};
+use mercury_core::{Config, Session};
 use peer_platform::{BleRole, D1Authentication, LocalInterfaceLease};
 use peer_platform_kindle::KindlePowerManager;
 use peer_runtime::{
@@ -93,7 +93,7 @@ pub(super) struct Connecting {
 
 pub(super) struct Context {
     pub executor: Arc<Runtime>,
-    pub forget_queue: demo_core::ForgetQueue,
+    pub forget_queue: mercury_core::ForgetQueue,
     pub power: Arc<KindlePowerManager>,
     pub inbox: PathBuf,
 }
@@ -112,7 +112,7 @@ impl Connecting {
         let (pin, code) = mpsc::sync_channel(1);
         let (sender, events) = channel::channel(8);
         let worker = match thread::Builder::new()
-            .name("peer-demo-handoff".into())
+            .name("mercury-handoff".into())
             .spawn(move || {
                 let scan = wait.recv().map_err(io::Error::other)?;
                 let result = connect(

@@ -3,7 +3,7 @@ use super::android::Transport;
 #[cfg(windows)]
 use super::desktop::transport::Transport;
 use super::{Item, Model, Result, Shared, err};
-use demo_core::{Command, Config, Session, Update};
+use mercury_core::{Command, Config, Session, Update};
 use peer_platform::{BleDriver, LocalInterfaceLease};
 use peer_platform::{BleRole, D1Authentication};
 use peer_runtime::bootstrap::WifiDirectOptions;
@@ -220,7 +220,7 @@ async fn cancelled(ui: &Shared, pairing: bool) {
 }
 pub(super) struct Reconnect {
     id: String,
-    retry: demo_core::Retry,
+    retry: mercury_core::Retry,
     files: Vec<Item>,
     attempts: u8,
     total: usize,
@@ -240,7 +240,7 @@ pub(super) fn run(ui: Shared, runtime: PeerRuntime, transport: Transport) {
 pub(super) struct Inbox {
     pub staging: std::path::PathBuf,
     pub disrupted: bool,
-    pub destination: Option<Arc<dyn demo_core::ReceiveDestination>>,
+    pub destination: Option<Arc<dyn mercury_core::ReceiveDestination>>,
 }
 pub(super) struct Round<'a> {
     pub paths: route::Paths,
@@ -312,7 +312,7 @@ impl Round<'_> {
 struct Preflight {
     files: Vec<Item>,
     kindle: bool,
-    job: demo_core::PreparingBatch,
+    job: mercury_core::PreparingBatch,
 }
 
 impl Preflight {
@@ -327,7 +327,7 @@ impl Preflight {
             .preferences
             .get(id)
             .is_some_and(|p| p.platform == "kindle");
-        let job = demo_core::PreparingBatch::start(
+        let job = mercury_core::PreparingBatch::start(
             files.iter().map(|i| i.path.clone()).collect(),
             kindle,
         );
@@ -374,8 +374,8 @@ fn start(
     if s.remote() == "kindle" {
         for item in &files {
             if item.size == 0
-                || item.size > demo_core::book::KINDLE_LIMIT
-                || demo_core::book::kind(&item.name).is_err()
+                || item.size > mercury_core::book::KINDLE_LIMIT
+                || mercury_core::book::kind(&item.name).is_err()
             {
                 return Err(format!("Kindle 无法接收 {}", item.name));
             }

@@ -1,5 +1,5 @@
 use super::{App, HOME, TRANSFER_BUDGET, aliases, export, store};
-use demo_core::Command;
+use mercury_core::Command;
 use peer_platform_kindle::KindleTransferGuard;
 use serde_json::json;
 use std::{

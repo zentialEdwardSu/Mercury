@@ -21,7 +21,7 @@ pub fn init() -> TauriPlugin<Wry> {
     Builder::new("mercury-mobile")
         .setup(|app, api| {
             let handle =
-                api.register_android_plugin("io.peerconnection.transferdemo", "MercuryPlugin")?;
+                api.register_android_plugin(env!("MERCURY_APPLICATION_ID"), "MercuryPlugin")?;
             app.manage(Mobile(handle));
             Ok(())
         })
@@ -280,21 +280,15 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
     Ok(host.shared.lock().unwrap().snapshot())
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_io_peerconnection_transferdemo_MainActivity_shareReady(
-    _: JNIEnv,
-    _: JObject,
-) {
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MainActivity_shareReady"))]
+extern "system" fn share_ready(_: JNIEnv, _: JObject) {
     if let Some(host) = HOST.get() {
         tauri::async_runtime::spawn_blocking(move || host.refresh_shares());
     }
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_io_peerconnection_transferdemo_MercuryService_working(
-    _: JNIEnv,
-    _: JObject,
-) -> jboolean {
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MercuryService_working"))]
+extern "system" fn service_working(_: JNIEnv, _: JObject) -> jboolean {
     HOST.get()
         .is_some_and(|h| h.shared.try_lock().map_or(true, |m| m.active.is_some()))
         .into()

@@ -1,7 +1,7 @@
 //! Mercury writes its own SQLite store directly. The reader's CLI is only
 //! used for read-only inspection of native Kindle document databases.
 use super::{HOME, aliases};
-use demo_core::database::{
+use mercury_core::database::{
     DeviceStore, SqliteStore,
     sql::{self, params},
 };
@@ -61,7 +61,7 @@ pub(super) fn init() -> io::Result<()> {
             if Path::new(name).file_name()? != name || !dir.symlink_metadata().ok()?.is_dir() {
                 return None;
             }
-            demo_core::database::file_exists(&dir.join(name))
+            mercury_core::database::file_exists(&dir.join(name))
         })?;
         let _ = DB.set(db);
     }

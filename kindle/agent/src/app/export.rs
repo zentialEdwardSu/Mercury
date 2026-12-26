@@ -48,7 +48,7 @@ struct Report {
 }
 
 pub(super) struct Product {
-    pub pdf: demo_core::book::PreparedKindle,
+    pub pdf: mercury_core::book::PreparedKindle,
     pub dir: tempfile::TempDir,
     pub source: Source,
     pub recipient: peer_runtime::PeerId,
@@ -94,7 +94,7 @@ fn filename(title: &str) -> String {
         .take(40)
         .collect::<String>();
     let name = format!("{}.pdf", clean.trim());
-    if demo_core::book::kind(&name).is_ok() {
+    if mercury_core::book::kind(&name).is_ok() {
         name
     } else {
         "Mercury.pdf".into()
@@ -409,7 +409,7 @@ impl Source {
         }
         self.pages = report.pages;
         let size = out.metadata().map_err(|_| "无法读取 PDF")?.len();
-        if size > demo_core::book::KINDLE_LIMIT {
+        if size > mercury_core::book::KINDLE_LIMIT {
             return Err("PDF 超过 1 GiB");
         }
         if size == 0 {
@@ -436,7 +436,7 @@ impl Source {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&out)
             .map_err(|_| "无法读取 PDF")?;
-        let pdf = demo_core::book::PreparedKindle::new(&self.name, file, || *stop.borrow())
+        let pdf = mercury_core::book::PreparedKindle::new(&self.name, file, || *stop.borrow())
             .map_err(|e| {
                 if e == "cancelled" {
                     "已取消导出"
@@ -546,7 +546,10 @@ mod reader_tests {
             let (_cancel, stop) = watch::channel(false);
             let mut mask = "0".repeat((src.pages as usize).div_ceil(4));
             mask.replace_range(..1, "2");
-            let excerpt = src.clone().convert([1; 32], stop, None, Some(mask)).expect("second page");
+            let excerpt = src
+                .clone()
+                .convert([1; 32], stop, None, Some(mask))
+                .expect("second page");
             assert_eq!(excerpt.source.pages, 1);
             assert!(excerpt.authorized([1; 32]));
             assert!(excerpt.damaged.is_empty() || excerpt.damaged == "2");
@@ -567,7 +570,7 @@ mod reader_tests {
             let tmp = p.dir.path().join("output.pdf");
             let mut pdf = fs::File::open(&tmp).unwrap();
             let offer =
-                demo_core::book::validate(&p.source.name, &mut pdf).expect("reader PDF policy");
+                mercury_core::book::validate(&p.source.name, &mut pdf).expect("reader PDF policy");
             println!(
                 "{} pages={} bytes={} unlocated={} damaged={} sha256={}",
                 src.mode,

@@ -7,7 +7,7 @@ use super::{
     file_flow::FileFlow,
 };
 use crate::ipc::Pin;
-use demo_core::Update;
+use mercury_core::Update;
 use peer_runtime::{DiscoveryEvent, Error};
 use statig::prelude::*;
 use std::{future::pending, io, time::Instant};

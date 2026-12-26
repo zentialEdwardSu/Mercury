@@ -10,7 +10,6 @@ extern void gtk_window_set_accept_focus(void *,int);
 extern void gtk_window_set_decorated(void *,int);
 extern void gtk_window_set_resizable(void *,int);
 extern void gtk_window_move(void *,int,int);
-extern void gtk_window_set_position(void *,int);
 extern void *gtk_hbox_new(int,int);
 extern void gtk_box_pack_start(void *,void *,int,int,unsigned);
 extern void *gtk_button_new(void);
@@ -60,18 +59,17 @@ extern int strcmp(const char *,const char *);
 extern char *getenv(const char *);
 extern int puts(const char *);
 extern int dup2(int,int);
-extern int fflush(void *);
 extern int XGetWindowProperty(void *,unsigned long,unsigned long,long,long,int,unsigned long,unsigned long *,int *,unsigned long *,unsigned long *,unsigned char **);
 #include "watch.h"
 #include "source.h"
 #include "handoff.h"
 
 #define connect_signal(obj,s,f,data) g_signal_connect_data(obj,s,(void (*)(void))f,data,0,0)
-enum { PRIMARY, CLOSE, NOTICE };
+#define SHARE_WINDOW "_A:MercuryShare_ID:io.peerconnection.mercury"
+enum { PRIMARY, CLOSE };
 typedef struct { int type,width,height,pressed; void *canvas; const char *label; } Control;
 static Control send={PRIMARY,1220,164,0,0,"Mercury"};
 static Control close_button={CLOSE,164,164,0,0,"关闭悬浮面板"};
-static Control notice={NOTICE,580,130,0,0,"Mercury 悬浮已开启"};
 static void *window,*send_button;
 static Hint *current,*handoff;
 static int checking;
@@ -80,11 +78,6 @@ static unsigned reveal;
 static int failed;
 static const char *detail;
 static const char *kinds[]={"unknown","notebook","original","kfx","azw","unsupported"};
-
-static int managed;
-static void report(const char *msg) {
-    if (!managed) { puts(msg); fflush(0); }
-}
 
 static void line(void *c,int x,int y,int a,int b) {
     cairo_move_to(c,x,y); cairo_line_to(c,a,b); cairo_stroke(c);
@@ -125,7 +118,7 @@ static int paint(void *widget,void *event,void *payload) {
     cairo_set_line_width(c,6);
     if (ctl->type==CLOSE) {
         line(c,59,59,105,105); line(c,59,105,105,59);
-    } else if (ctl->type==PRIMARY) {
+    } else {
         /* Phone, incoming arrow and home indicator. */
         cairo_set_line_width(c,5);
         cairo_move_to(c,68,63); cairo_line_to(c,68,49);
@@ -136,7 +129,7 @@ static int paint(void *widget,void *event,void *payload) {
         text(c,ctl->label,244,82,48,0);
         cairo_set_line_width(c,2); line(c,386,30,386,134);
         text(c,detail,803,82,38,766);
-    } else text(c,ctl->label,290,65,44,0);
+    }
     cairo_destroy(c);
     return 1;
 }
@@ -164,10 +157,7 @@ static void launch_peer(void) {
     Hint *task=handoff;
     handoff=0;
     if (!task || task->epoch+1!=generation) { g_free(task); return; }
-    if (publish_share(task)) {
-        int ok=g_spawn_command_line_async("/var/local/kmc/bin/kpm launch mercury",0);
-        report(ok ? "mercury requested" : "launch failed");
-    } else report("share handoff failed");
+    if (publish_share(task)) g_spawn_command_line_async("/var/local/kmc/bin/kpm launch mercury",0);
     g_free(task);
 }
 
@@ -206,7 +196,6 @@ static void clicked(void *b,void *payload) {
     if (payload!=&send) {
         checking=0;
         dismiss_controls();
-        report("stock controls retained");
         return;
     }
     if (checking || failed || !confirmed_source(current) || current->epoch!=generation) return;
@@ -262,7 +251,6 @@ static void show_controls(void) {
     gtk_window_move(window,area.x+(area.width-1412)/2,area.y-204);
     gtk_widget_show_all(window);
     gtk_widget_queue_draw(send.canvas);
-    report("share controls shown");
 }
 static void close_failed(void) {
     g_free(handoff); handoff=0;
@@ -288,8 +276,6 @@ static void add_button(void *box,Control *ctl) {
     connect_signal(b,"clicked",clicked,ctl);
     gtk_box_pack_start(box,b,0,0,0);
 }
-static int quit(void *unused) { (void)unused; gtk_main_quit(); return 0; }
-
 /* Diagnostics report a fixed category, never the path or book metadata. */
 static int panel_type(void) {
     void *d=XOpenDisplay(0);
@@ -302,7 +288,7 @@ static int panel_type(void) {
         for (unsigned i=0;i<n;++i) {
             char *title=0;
             WinInfo info;
-            if (XFetchName(d,kids[i],&title) && title && strstr(title,"_A:KSSharePeer_ID:io.peerconnection.share") &&
+            if (XFetchName(d,kids[i],&title) && title && strstr(title,SHARE_WINDOW) &&
                 XGetWindowAttributes(d,kids[i],&info) && info.map_state==2) {
                 unsigned char *raw=0;
                 unsigned long type,len,left;
@@ -319,7 +305,7 @@ static int panel_type(void) {
     }
     gdk_error_trap_pop();
     XCloseDisplay(d);
-    report(result);
+    puts(result);
     return 0;
 }
 
@@ -328,48 +314,31 @@ int main(int argc,char **argv) {
     const char *xdisplay=getenv("DISPLAY");
     if (!xdisplay || !*xdisplay) return 2;
     if (!gtk_init_check(&argc,&argv)) return 2;
-    if (argc>1 && !strcmp(argv[1],"panel-type")) return panel_type();
-    if (argc>1 && !strcmp(argv[1],"source-type")) {
+    if (argc==2 && !strcmp(argv[1],"panel-type")) return panel_type();
+    if (argc==2 && !strcmp(argv[1],"source-type")) {
         Hint *h=g_malloc0(sizeof *h);
         read_source(h);
-        report(kinds[h->kind]);
+        puts(kinds[h->kind]);
         g_free(h);
         return 0;
     }
-    managed=argc>1 && !strcmp(argv[1],"--managed");
-    int check=managed && argc==3 && !strcmp(argv[2],"--check");
-    if (managed && argc!=2 && !check) return 2;
+    int check=argc==3 && !strcmp(argv[2],"--check");
+    if ((argc!=2 && !check) || strcmp(argv[1],"--managed")) return 2;
     window=gtk_window_new(0);
     gtk_window_set_decorated(window,0);
     gtk_window_set_resizable(window,0);
-    if (argc>1 && !managed) {
-        if (!strcmp(argv[1],"off")) notice.label="Mercury 悬浮已关闭";
-        gtk_window_set_title(window,"L:D_N:overlay_A:KSShareNotice_ID:io.peerconnection.share");
-        gtk_window_set_accept_focus(window,0);
-        gtk_window_set_position(window,1);
-        gtk_container_add(window,canvas(&notice));
-        gtk_widget_show_all(window);
-        g_timeout_add(1200,quit,0);
-    } else {
-        gtk_window_set_title(window,"L:D_N:overlay_M:dismissible_A:KSSharePeer_ID:io.peerconnection.share");
-        gtk_window_set_accept_focus(window,1);
-        gtk_window_set_modal(window,1);
-        void *box=gtk_hbox_new(0,8);
-        add_button(box,&send);
-        add_button(box,&close_button);
-        gtk_container_add(window,box);
-        connect_signal(window,"delete-event",on_delete,0);
-        if (!watch_start()) return 3;
-        /* A single startup acknowledgement. No document or process data. */
-        if (managed) {
-            if (write(1,"1",1)!=1) return 4;
-            /* Do not pass the service's readiness pipe to the KPM launcher. */
-            if (dup2(2,1)<0) return 4;
-            /* Verify the actual subscription without entering GTK's event
-             * loop, displaying a control or resolving a document. */
-            if (check) { XCloseDisplay(display); return 0; }
-        } else report("ready");
-    }
+    gtk_window_set_title(window,"L:D_N:overlay_M:dismissible" SHARE_WINDOW);
+    gtk_window_set_accept_focus(window,1);
+    gtk_window_set_modal(window,1);
+    void *box=gtk_hbox_new(0,8);
+    add_button(box,&send);
+    add_button(box,&close_button);
+    gtk_container_add(window,box);
+    connect_signal(window,"delete-event",on_delete,0);
+    if (!watch_start()) return 3;
+    /* Acknowledge the subscription, then close the launcher's readiness pipe. */
+    if (write(1,"1",1)!=1 || dup2(2,1)<0) return 4;
+    if (check) { XCloseDisplay(display); return 0; }
     gtk_main();
     if (display) XCloseDisplay(display);
     return 0;

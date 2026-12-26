@@ -5,7 +5,7 @@ use crate::{
     app::discovery::Scan,
     ipc::{Op, Server},
 };
-use demo_core::{Config, Session, Update};
+use mercury_core::{Config, Session, Update};
 use peer_platform::{LeaseLoss, LocalInterfaceLease, PathKind, Socket};
 use peer_runtime::{DiscoveryOptions, PeerRuntime, PeerSdk, bootstrap::SpakeInvitation};
 use std::{
@@ -69,7 +69,7 @@ const LAN: DiscoveryOptions = DiscoveryOptions {
 // A phone starts both new pairs. Only the Scribe may display the PIN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phone_initiated_pair_prompts_again_after_acknowledged_forget() {
-    use demo_core::ForgetQueue;
+    use mercury_core::ForgetQueue;
     use peer_platform::{BleRole, D1Authentication};
     use peer_runtime::DiscoveryEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -256,10 +256,7 @@ async fn run(app: &mut App) {
             match session.next().await {
                 Some(Update::Saved(path)) => {
                     assert!(verifying);
-                    assert_eq!(
-                        fs::read(path).unwrap(),
-                        include_bytes!("../../../../protocol/book-v1/pdf.bin")
-                    );
+                    assert_eq!(fs::read(path).unwrap(), mercury_test_fixtures::pdf());
                     break;
                 }
                 Some(Update::Progress { .. }) => {}
@@ -287,11 +284,7 @@ async fn run(app: &mut App) {
     let event = scan.events.next_event().await.unwrap();
     let (row, _) = scan.apply(event).unwrap();
     app.radio.send_scan(scan);
-    fs::write(
-        "sample",
-        include_bytes!("../../../../protocol/book-v1/pdf.bin"),
-    )
-    .unwrap();
+    fs::write("sample", mercury_test_fixtures::pdf()).unwrap();
     fs::write("mercury-kfx", "#!/bin/sh\nsleep 10\ncat \"$2\" > \"$3\"\necho '{\"pages\":1,\"damaged\":[1],\"unlocated\":0}'\n").unwrap();
     fs::set_permissions("mercury-kfx", fs::Permissions::from_mode(0o700)).unwrap();
     app.tasks.source = Some(export::fixture(Path::new("sample")));

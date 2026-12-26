@@ -12,21 +12,15 @@
 - **Output binary size:** `357,064` bytes
 - **Output binary SHA-256:** `a571cb00c665c7936ff1aac9fb57a6eade54146fb71b35ce2634f99e922cec13`
 
-## Build on Windows
+## Rebuild the decoder
 
-From PowerShell in `kindle/jxr/`:
+Run the optional target from the repository root with the [Kindle toolchain](../README.md#building-for-kindle).
 
-```powershell
-.\build.ps1
+```sh
+python build.py jxr
 ```
 
-Or specify Zig `0.15.2` explicitly:
-
-```powershell
-.\build.ps1 -Zig 'path\to\zig.exe'
-```
-
-`build.ps1` downloads (if needed) and verifies the pinned tarball SHA-256, extracts a clean source tree, compiles the upstream C sources statically, checks the ELF32 header for little-endian ARM hard-float with no `PT_DYNAMIC` or `PT_INTERP` segments, and writes `mercury-jxr`, `LICENSE.jxrlib`, `LICENSE.musl`, and `LICENSE.zig` to `kindle/jxr/`. Caches and temporary trees remain under ignored `.deps/` and `.build/` directories.
+The build verifies the pinned archive under `target/jxr/`, downloads it if missing unless `--offline` is set, and extracts it into a temporary directory. Zig compiles a static ARMv7 binary. The build checks the ELF header and program segments and writes the decoder and three licenses under `target/jxr/`. Compare the SHA-256 above before replacing the files in `kindle/jxr/`. Regular Kindle builds use the checked-in files.
 
 ## Usage
 

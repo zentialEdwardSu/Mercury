@@ -6,9 +6,8 @@ import re
 import zlib
 import sqlite3
 import subprocess
+import sys
 import tempfile
-
-BASE = pathlib.Path(__file__).resolve().parents[1]
 
 
 def vu(value):
@@ -232,12 +231,8 @@ def check_selection(binary, temp, notebook, source, ink, mapping):
         assert path.read_bytes() == data
 
 
-def main():
-    subprocess.run(["cargo", "build", "--manifest-path", str(BASE / "Cargo.toml"), "--offline"], check=True)
-    binary = BASE / "target" / "debug" / "mercury-kfx.exe"
-    if not binary.exists():
-        binary = binary.with_suffix("")
-    with tempfile.TemporaryDirectory(dir=BASE) as temp:
+def main(binary):
+    with tempfile.TemporaryDirectory() as temp:
         temp = pathlib.Path(temp)
         for wrapped in (False, True):
             nbk = temp / f"sample-{wrapped}.nbk"
@@ -331,4 +326,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(pathlib.Path(sys.argv[1]))

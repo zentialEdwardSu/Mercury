@@ -1,4 +1,6 @@
 target/
+.zig-cache/
+zig-out/
 node_modules/
 dist/
 .gradle/
@@ -19,7 +21,7 @@ __pycache__/
 client/src-tauri/gen/schemas/
 client/src-tauri/gen/android/app/src/main/jniLibs/
 client/src-tauri/gen/android/app/src/main/assets/
-# Local configuration, test output and generated Android SDK
+# Local configuration and test output
 .env.*
 !.env.example
 *.p12
@@ -31,10 +33,9 @@ Thumbs.db
 playwright-report/
 test-results/
 coverage/
-client/android-support/libs/peer-android-release.aar
-client/android-support/libs/*.sdk-version
 
 # Private project notes and historical reports
+AGENTS.md
 /docs/local/
 /docs/direct-diagnosis.md
 /docs/Mercury-cover-prompt.md

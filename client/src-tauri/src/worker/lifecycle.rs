@@ -313,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn forget_keeps_pin_until_confirmed_and_clears_only_that_devices_preferences() {
-        use demo_core::{Config, ForgetQueue, Session};
+        use mercury_core::{Config, ForgetQueue, Session};
         use serde_json::json;
         use std::sync::{Arc, Mutex};
 
