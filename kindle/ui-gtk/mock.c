@@ -47,6 +47,8 @@ int main(void) {
   mock = ends[1];
   event("{\"v\":1,\"gen\":0,\"event\":\"hello\"}");
   event("{\"v\":1,\"gen\":0,\"event\":\"idle\"}");
+  no_request();
+  CLICK(REFRESH);
   read_request("discover");
   CLICK(REFRESH);
   no_request();
@@ -128,7 +130,7 @@ int main(void) {
         "\"auto\":true}");
   event("{\"v\":1,\"gen\":1,\"event\":\"peer\",\"name\":\"Android\",\"peer\":"
         "\"1098765432109876543210987654321010987654321098765432109876543210\","
-        "\"auto\":false}");
+        "\"auto\":false,\"forget_pending\":true}");
   event("{\"v\":1,\"gen\":1,\"event\":\"scanning\"}");
   assert(u.tab == PAIRED && u.page == PEERS && u.peers_n == 2);
   swipe(PEER_ROW, 240, 0);
@@ -140,7 +142,7 @@ int main(void) {
   assert(number(&p, "page") == 1 && !*u.peer);
   u.more_peers = false;
   u.scan_begin = 0;
-  assert(!strcmp(presence(u.peers[0].peer), "离线"));
+  assert(!strcmp(presence(u.peers[0].peer), "未发现"));
   event(
       "{\"v\":1,\"gen\":1,\"event\":\"candidate\",\"row\":1,\"enabled\":true,"
       "\"paired\":true,\"name\":\"Windows\",\"peer\":"
@@ -150,14 +152,24 @@ int main(void) {
   CLICK(ADD_PEER);
   assert(u.page == DISCOVER);
   go(PEERS);
-  assert(!strcmp(presence(u.peers[1].peer), "离线"));
+  assert(!strcmp(presence(u.peers[1].peer), "未发现"));
+  CLICK(PEER_ROW + 1);
+  assert(u.peers[1].forget_pending && strstr(u.feedback, "等待对方确认"));
+  CLICK(AUTO_RECEIVE);
+  no_request();
+  CLICK(FORGET);
+  read_request("forget");
+  assert(!strcmp(STR(&p, "peer"), u.peers[1].peer));
   CLICK(PEER_ROW);
   CLICK(CONNECT_PAIRED);
   read_request("select");
   assert(number(&p, "row") == 1);
   event("{\"v\":1,\"gen\":1,\"event\":\"candidate_lost\",\"row\":1}");
-  assert(!strcmp(presence(u.peers[0].peer), "离线"));
+  assert(!strcmp(presence(u.peers[0].peer), "未发现"));
   assert(!u.online_count);
+  go(PEERS);
+  event("{\"v\":1,\"gen\":1,\"event\":\"forgotten\"}");
+  read_request("paired");
   CLICK(TAB_ROW + TRANSFERS);
   assert(u.page == DISCOVER);
   swipe(NEAR_ROW, 0, 240);
@@ -172,6 +184,10 @@ int main(void) {
   read_request("select");
   assert(number(&p, "row") == 7 && number(&p, "gen") == 1);
   puts("PASS discovery and stale generation");
+  event("{\"v\":1,\"gen\":1,\"event\":\"stage\",\"name\":\"verifying\"}");
+  assert(u.connecting && strstr(u.feedback, "已配对设备"));
+  event("{\"v\":1,\"gen\":1,\"event\":\"stage\",\"name\":\"forgetting\"}");
+  assert(u.connecting && strstr(u.feedback, "确认解除配对"));
   event("{\"v\":1,\"gen\":1,\"event\":\"pin\",\"seconds\":59}");
   pin_text("12345a");
   assert(!*u.pin);
@@ -184,15 +200,18 @@ int main(void) {
   pin_text("7");
   u.expiry = 1;
   tick(NULL);
-  read_request("cancel");
+  no_request();
   assert(!*u.pin);
-  event("{\"v\":1,\"gen\":1,\"event\":\"display_pin\",\"seconds\":59,\"code\":"
+  event("{\"v\":1,\"gen\":1,\"event\":\"display_pin\",\"operation\":7,\"seconds\":59,\"code\":"
         "\"032319\"}");
   assert(u.page == PIN && u.display_pin);
   pin_text("7");
   assert(!*u.pin);
   CLICK(NAV_BACK);
   read_request("cancel");
+  assert(number(&p, "operation") == 7);
+  assert(u.page == PIN && u.display_pin);
+  event("{\"v\":1,\"gen\":1,\"event\":\"stage\",\"name\":\"cleaning_up\"}");
   assert(!u.display_pin && !u.expiry);
   puts("PASS both PIN roles and deadline");
   event("{\"v\":1,\"gen\":1,\"event\":\"session\",\"carrier\":\"tcp\"}");
@@ -232,15 +251,43 @@ int main(void) {
         "\"bluetooth\":true,\"export\":true}");
   CLICK(ACCEPT);
   read_request("accept");
+  assert(*u.ticket && !active_transfer());
+  event("{\"v\":1,\"gen\":1,\"event\":\"error\",\"message\":\"操作失败，请重试\"}");
+  assert(*u.ticket && !active_transfer());
+  CLICK(ACCEPT);
+  read_request("accept");
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_preparing\",\"name\":\"a.pdf\","
+        "\"received\":true}");
   assert(!*u.ticket);
-  event("{\"v\":1,\"gen\":1,\"event\":\"file_progress\",\"bytes\":7,\"size\":"
-        "12}");
-  assert(u.percent == 58 && u.active_transfer);
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_stage\",\"stage\":\"opening_pipe\","
+        "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"a.pdf\"}");
+  assert(active_transfer() && u.file_stage == FILE_OPENING_PIPE);
+  assert(strstr(u.feedback, "正在打开传输通道"));
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_stage\",\"stage\":\"streaming\","
+        "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"a.pdf\","
+        "\"bytes\":7,\"size\":12}");
+  assert(u.percent == 58 && active_transfer());
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_progress\",\"bytes\":12,\"size\":12,"
+        "\"transfer\":\"11234567890123456789012345678901\"}");
+  assert(u.percent == 58);
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_progress\",\"bytes\":12,\"size\":12,"
+        "\"transfer\":\"01234567890123456789012345678901\"}");
+  assert(u.percent == 99 && u.file_stage == FILE_STREAMING && active_transfer());
+  assert(strstr(u.feedback, "等待处理") && !strstr(u.feedback, "已保存"));
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_stage\",\"operation\":8,\"stage\":\"verifying\","
+        "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"a.pdf\"}");
+  assert(active_transfer() && u.file_stage == FILE_VERIFYING);
+  assert(strstr(u.feedback, "正在校验"));
   event("{\"v\":1,\"gen\":1,\"event\":\"file_progress\",\"bytes\":12,\"size\":"
         "12}");
-  assert(u.percent == 100);
+  assert(strstr(u.feedback, "正在校验"));
   CLICK(CANCEL);
   read_request("cancel");
+  assert(number(&p, "operation") == 8);
+  assert(active_transfer() && u.file_stage == FILE_VERIFYING);
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_error\",\"message\":\"cancelled\"}");
+  assert(!active_transfer() && u.file_stage == FILE_PREPARING);
+  assert(strstr(u.feedback, "已取消"));
   puts("PASS file handles and incoming consent");
   event("{\"v\":1,\"gen\":1,\"event\":\"file_offer\",\"transfer\":"
         "\"01234567890123456789012345678901\",\"name\":\"b.pdf\",\"size\":12}");
@@ -249,6 +296,17 @@ int main(void) {
   event("{\"v\":1,\"gen\":1,\"event\":\"file_error\",\"message\":\"expired\"}");
   assert(!*u.ticket);
   puts("PASS only terminal file errors clear a pending offer");
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_batch_waiting\"}");
+  assert(active_transfer() && strstr(u.feedback, "下一份文件"));
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_saved\",\"name\":\"first.pdf\",\"more\":true,\"operation\":9}");
+  assert(active_transfer() && strstr(u.feedback, "下一份文件"));
+  CLICK(CANCEL);
+  read_request("cancel");
+  assert(number(&p, "operation") == 9);
+  CLICK(DISCONNECT);
+  no_request();
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_saved\",\"name\":\"second.pdf\",\"more\":false}");
+  assert(!active_transfer());
   CLICK(HISTORY_LIST);
   read_request("history");
   event("{\"v\":1,\"gen\":1,\"event\":\"history\",\"page\":0,\"more\":true}");
@@ -282,9 +340,96 @@ int main(void) {
   event("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"test.pdf\","
         "\"pages\":30}");
   assert(u.export_pending && u.export_pages == 30 && u.page == SESSION);
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_preparing\",\"name\":\"other.pdf\"}");
+  event("{\"v\":1,\"gen\":1,\"event\":\"file_sent\",\"name\":\"other.pdf\"}");
+  assert(u.export_pending && !active_transfer() && u.export_pages == 30);
+  CLICK(OPEN_PAGES);
+  read_request("preview_pages");
+  assert(u.page == PAGE_PICKER && number(&p, "first") == 1 && !picker.multi);
+  CLICK(PAGE_OK);
+  assert(u.page == PAGE_PICKER && !picker.draft.count);
+  CLICK(PAGE_TILE + 1);
+  CLICK(PAGE_TILE + 4);
+  assert(picker.draft.count == 1 && marked(&picker.draft, 4));
+  CLICK(PAGE_TILE + 4);
+  assert(!picker.draft.count);
+  CLICK(PAGE_TILE);
+  CLICK(PAGE_MODE);
+  CLICK(PAGE_TILE + 3);
+  assert(picker.multi && picker.draft.count == 2);
+  CLICK(PAGE_MODE);
+  assert(!picker.multi && picker.draft.count == 2 && marked(&picker.draft, 0) &&
+         marked(&picker.draft, 3));
+  CLICK(PAGE_TILE + 2);
+  assert(picker.draft.count == 1 && marked(&picker.draft, 2));
+  CLICK(PAGE_ALL);
+  assert(picker.multi && picker.draft.count == 30 && marked(&picker.draft, 29));
+  CLICK(PAGE_TILE + 2);
+  assert(picker.draft.count == 29 && !marked(&picker.draft, 2));
+  CLICK(PAGE_TILE + 2);
+  assert(picker.draft.count == 30);
+  CLICK(PAGE_ALL);
+  assert(!picker.draft.count);
+  CLICK(PAGE_TILE + 1);
+  swipe(PAGE_TILE, 0, 200);
+  no_request();
+  swipe(PAGE_TILE, 0, -200);
+  read_request("preview_pages");
+  assert(number(&p, "first") == 10 && picker.draft.count == 1);
+  event("{\"v\":1,\"gen\":1,\"event\":\"page_preview\",\"serial\":1,\"token\":\"\"}");
+  assert(picker.loading);
+  event("{\"v\":1,\"gen\":1,\"event\":\"page_preview\",\"serial\":2,\"token\":\"\"}");
+  assert(!picker.loading);
+  CLICK(PAGE_TILE + 2);
+  CLICK(PAGE_TILE + 1);
+  CLICK(PAGE_TILE + 2);
+  swipe(PAGE_TILE, 0, -200);
+  read_request("preview_pages");
+  assert(number(&p, "first") == 19);
+  swipe(PAGE_TILE, 0, 200);
+  read_request("preview_pages");
+  assert(number(&p, "first") == 10 && picker.draft.count == 2);
+  swipe(PAGE_TILE, -200, 0);
+  read_request("preview_pages");
+  swipe(PAGE_TILE, 0, -200);
+  read_request("preview_pages");
+  assert(number(&p, "first") == 28 && picker.draft.count == 2);
+  swipe(PAGE_TILE, 0, -200);
+  no_request();
+  CLICK(PAGE_TILE + 3);
+  assert(picker.draft.count == 2);
+  CLICK(PAGE_TILE + 2);
+  CLICK(PAGE_OK);
+  read_request("preview_pages");
+  assert(number(&p, "first") == 0 && u.page == SESSION && picker.saved.count == 3);
+  no_request();
+  CLICK(OPEN_PAGES);
+  read_request("preview_pages");
+  assert(picker.multi && picker.draft.count == 3);
+  CLICK(PAGE_TILE + 1);
+  CLICK(PAGE_BACK);
+  read_request("preview_pages");
+  assert(picker.saved.count == 3);
   CLICK(PICK);
   read_request("send_export");
-  event("{\"v\":1,\"gen\":1,\"event\":\"export_warning\",\"pages\":\"12\","
+  assert(!strcmp(STR(&p, "pages"), "20400002"));
+  puts("PASS explicit confirmation, single/multiple selection, drag suppression, stale previews and cross-screen export");
+  event("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"test.pdf\",\"pages\":30}");
+  assert(!picker.saved.count);
+  CLICK(OPEN_PAGES);
+  read_request("preview_pages");
+  CLICK(PAGE_ALL);
+  CLICK(PAGE_OK);
+  read_request("preview_pages");
+  CLICK(OPEN_PAGES);
+  read_request("preview_pages");
+  assert(picker.draft.count == 30 && picker.multi);
+  CLICK(PAGE_BACK);
+  read_request("preview_pages");
+  CLICK(PICK);
+  read_request("send_export");
+  assert(!*STR(&p, "pages"));
+  event("{\"v\":1,\"gen\":1,\"event\":\"export_warning\",\"operation\":31,\"pages\":\"12\","
         "\"unlocated\":1}");
   assert(u.page == EXPORT_CONFIRM && u.warn_total == 1);
   assert(strstr(u.warnings[0], "12") && strstr(u.warnings[0], "1 处"));
@@ -304,19 +449,23 @@ int main(void) {
   puts("PASS multiple damaged pages and page navigation");
   CLICK(EXPORT_ALLOW);
   read_request("confirm_export");
-  assert(YES(&p, "allow"));
+  assert(YES(&p, "allow") && number(&p, "operation") == 31);
+  event("{\"v\":1,\"gen\":1,\"event\":\"session\"}");
+  event("{\"v\":1,\"gen\":1,\"event\":\"export_queued\",\"name\":\"test.pdf\"}");
   event("{\"v\":1,\"gen\":1,\"event\":\"file_sent\",\"name\":\"test.pdf\"}");
   assert(!u.export_pending);
   puts("PASS entire document export and damaged page decision");
   event("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"Book\",\"pages\":0,"
         "\"mode\":\"book\"}");
   assert(u.export_pending && u.export_book);
+  CLICK(OPEN_PAGES);
+  no_request();
   CLICK(EXPORT_SUMMARY);
   read_request("send_export");
   assert(!strcmp(STR(&p, "mode"), "summary"));
   event("{\"v\":1,\"gen\":1,\"event\":\"export_error\",\"message\":\"expired\","
         "\"reset\":true}");
-  assert(!u.export_pending && !u.export_book && !u.active_transfer);
+  assert(!u.export_pending && !u.export_book && !active_transfer());
   event("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"Book\",\"pages\":0,"
         "\"mode\":\"book\"}");
   CLICK(PICK);
@@ -325,10 +474,10 @@ int main(void) {
   puts("PASS whole-flowing-book and annotation-summary export selection/reset");
 
   event("{\"v\":1,\"gen\":1,\"event\":\"export_queued\"}");
-  assert(!u.export_pending && !u.export_book && u.active_transfer);
+  assert(!u.export_pending && !u.export_book && active_transfer());
   event(
       "{\"v\":1,\"gen\":1,\"event\":\"file_error\",\"message\":\"rejected\"}");
-  assert(!u.export_pending && !u.active_transfer);
+  assert(!u.export_pending && !active_transfer());
   puts("PASS rejected PDF cannot leave a stale selection");
 
   event("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"notes.pdf\","
@@ -336,17 +485,17 @@ int main(void) {
   CLICK(CHANGE_TARGET);
   read_request("disconnect");
   event("{\"v\":1,\"gen\":1,\"event\":\"idle\"}");
-  read_request("discover");
+  no_request();
   assert(u.page == DISCOVER && u.export_pending);
   event("{\"v\":1,\"gen\":2,\"event\":\"session\",\"name\":\"Android\"}");
   assert(u.page == SESSION && !strcmp(u.connected_name, "Android") &&
          u.export_pending);
   CLICK(PICK);
   read_request("send_export");
-  event("{\"v\":1,\"gen\":2,\"event\":\"export_warning\",\"pages\":\"2\"}");
+  event("{\"v\":1,\"gen\":2,\"event\":\"export_warning\",\"operation\":32,\"pages\":\"2\"}");
   CLICK(EXPORT_REJECT);
   read_request("confirm_export");
-  assert(!YES(&p, "allow"));
+  assert(!YES(&p, "allow") && number(&p, "operation") == 32);
   puts("PASS change recipient and cancel damaged export");
   Packet bad;
   strcpy(bad.data, "{\"v\":1,\"v\":2}");

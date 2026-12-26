@@ -39,5 +39,6 @@ client/android-support/libs/*.sdk-version
 /docs/direct-diagnosis.md
 /docs/Mercury-cover-prompt.md
 /docs/validation.md
+/release.local.json
 /TEST-*.md
 /验收记录.md

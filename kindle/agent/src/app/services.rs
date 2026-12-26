@@ -41,10 +41,11 @@ impl App {
             self.last_services = None;
             return Ok(());
         }
-        let discovery = self.scan.as_ref().map(|s| s.options).or_else(|| {
-            self.live
-                .as_ref()
-                .filter(|link| link.advertising.load(std::sync::atomic::Ordering::Acquire))
+        let discovery = self.radio.scan().map(|s| s.options).or_else(|| {
+            self.radio
+                .connected()
+                .map(|connected| &connected.link)
+                .filter(|link| *link.advertising.borrow())
                 .map(|link| link.options)
         });
         let status = Status {

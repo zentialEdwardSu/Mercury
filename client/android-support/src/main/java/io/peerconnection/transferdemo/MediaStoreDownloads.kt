@@ -14,12 +14,10 @@ import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.OsConstants
 import app.tauri.plugin.JSObject
-import java.io.File
 
 /** MediaStore operations that the Tauri filesystem plugin does not expose. */
 internal class MediaStoreDownloads(private val context: Context) {
     private val resolver = context.contentResolver
-    private val pending = context.getSharedPreferences("own-pending-downloads", Context.MODE_PRIVATE)
     private val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     private val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/Mercury/"
     private val owner = context.packageName
@@ -37,7 +35,7 @@ internal class MediaStoreDownloads(private val context: Context) {
                     JSObject()
                 }
                 "mediaDiscard" -> {
-                    discardRow(checkedUri(data.getString("uri")))
+                    check(discardRow(checkedUri(data.getString("uri")))) { "io" }
                     JSObject()
                 }
                 "mediaRecover" -> {
@@ -47,6 +45,12 @@ internal class MediaStoreDownloads(private val context: Context) {
                 "mediaDelete" -> {
                     deleteReceived(checkedUri(data.getString("uri")), data.getString("name"), data.getLong("size"))
                     JSObject()
+                }
+                "mediaExists" -> {
+                    val uri = checkedUri(data.getString("uri"))
+                    val exists = query(uri, arrayOf(MediaStore.Downloads._ID), null, null)
+                        ?.use { it.moveToFirst() } ?: error("io")
+                    JSObject().put("exists", exists)
                 }
                 "mediaInspect" -> {
                     val uri = checkedUri(data.getString("uri"))
@@ -87,7 +91,6 @@ internal class MediaStoreDownloads(private val context: Context) {
         }) ?: error("io")
         try {
             checkedUri(uri.toString())
-            check(pending.edit().putBoolean(uri.toString(), true).commit()) { "io" }
             val row = ownRow(uri)?.takeIf { it.isPending } ?: error("io")
             return JSObject().put("uri", uri.toString()).put("name", row.name)
         } catch (failure: Exception) {
@@ -103,7 +106,6 @@ internal class MediaStoreDownloads(private val context: Context) {
             put(MediaStore.Downloads.IS_PENDING, 0)
         }, "_display_name=? AND relative_path=? AND owner_package_name=? AND is_pending=1", arrayOf(name, relativePath, owner))
         check(change == 1) { "io" }
-        pending.edit().remove(uri.toString()).apply()
     }
 
     private fun deleteReceived(uri: Uri, name: String, size: Long) {
@@ -148,21 +150,15 @@ internal class MediaStoreDownloads(private val context: Context) {
         }
     }
 
-    private fun discardRow(uri: Uri) {
-        val cleaned = runCatching {
+    private fun discardRow(uri: Uri): Boolean = runCatching {
             val row = ownRow(checkedUri(uri.toString()))
             row == null || !row.isPending || resolver.delete(uri,
                 "relative_path=? AND owner_package_name=? AND is_pending=1", arrayOf(relativePath, owner)) == 1
         }.getOrDefault(false)
-        if (cleaned) pending.edit().remove(uri.toString()).apply()
-    }
 
     private fun recover() {
-        // Clean the pre-Rust private staging names from prior app versions.
-        File(context.noBackupFilesDir, "book-staging").listFiles()?.forEach { file ->
-            if (file.name.matches(Regex("(send|recv|export)-[0-9]+\\.part")) && file.isFile) file.delete()
-        }
-        val candidates = pending.all.keys.mapNotNull { runCatching { checkedUri(it) }.getOrNull() }.toMutableSet()
+        // Also cover a process death between MediaStore.insert and SQLite.
+        val candidates = mutableSetOf<Uri>()
         runCatching {
             val filter = "${MediaStore.Downloads.RELATIVE_PATH}=? AND ${MediaStore.Downloads.OWNER_PACKAGE_NAME}=? AND ${MediaStore.Downloads.IS_PENDING}=1"
             query(collection, arrayOf(MediaStore.Downloads._ID), filter, arrayOf(relativePath, owner))?.use {

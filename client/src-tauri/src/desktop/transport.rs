@@ -2,13 +2,37 @@ use super::{
     Result, Shared, err, network, state,
     worker::{self, Inbox, Round, question},
 };
+use peer_platform::BleDriver;
 use peer_platform_windows::WindowsPlatform;
-use peer_runtime::{DirectRole, Error, PeerRuntime};
-use serde_json::json;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
+use peer_runtime::{
+    DirectRole, DiscoveryOptions, Error, PeerRuntime, PeerSdk, bootstrap::WifiDirectOptions,
 };
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+fn discovery<B: BleDriver + 'static>(
+    round: &mut Round<'_>,
+    lan: Option<&network::SelectedLan>,
+    open: impl Fn() -> std::io::Result<Arc<B>> + Send + Sync + 'static,
+    authorize: impl Fn(DirectRole, std::time::Instant) -> std::result::Result<WifiDirectOptions, Error>
+    + Send
+    + Sync
+    + 'static,
+) -> Result<(PeerSdk, DiscoveryOptions)> {
+    // Keep the factory on the SDK so it can reopen BLE after a radio transition.
+    let (mut sdk, options) = round.sdk(
+        lan.map(|l| (l.lease.clone(), l.prefix)),
+        lan.is_none().then(network::discovery_only),
+        Some(open),
+    )?;
+    if options.ble {
+        sdk = sdk.with_wifi_direct_role_authorizer(move |_, role, until| {
+            std::future::ready(authorize(role, until))
+        });
+    }
+    Ok((sdk, options))
+}
 
 pub(in crate::host) struct Transport {
     state: Arc<state::State>,
@@ -18,7 +42,9 @@ pub(super) fn run(ui: Shared, runtime: PeerRuntime, state: Arc<state::State>) {
     let platform = match state::dll_path().and_then(WindowsPlatform::load_for_ble_handoff) {
         Ok(p) => Arc::new(p),
         Err(_) => {
-            ui.lock().unwrap().error = Some("未加载设备连接组件".into());
+            let mut m = ui.lock().unwrap();
+            m.error = Some("未加载设备连接组件".into());
+            m.notify_view();
             return;
         }
     };
@@ -30,72 +56,66 @@ impl Transport {
         let state = &self.state;
         let ui = round.ui;
         #[cfg(test)]
-        let lan = std::env::var_os("MERCURY_TEST_NO_LAN")
-            .is_none()
-            .then(network::automatic_lan)
-            .flatten();
+        let allow_lan = std::env::var_os("MERCURY_TEST_NO_LAN").is_none();
         #[cfg(not(test))]
-        let lan = network::automatic_lan();
-        let direct =
-            network::automatic_adapter().and_then(|a| network::automatic_go(platform, &a).ok());
-        let ble = platform.ble().ok();
-        let (mut sdk, options) = round.sdk(
-            lan.as_ref().map(|l| (l.lease.clone(), l.prefix)),
-            direct.clone(),
-            ble,
-        )?;
-        let mut monitor = tokio::task::JoinSet::new();
-        if let Some(l) = &lan {
-            let lease = l.lease.clone();
-            monitor.spawn(async move {
-                while !lease.is_lost() {
-                    let l = lease.clone();
-                    if tokio::task::spawn_blocking(move || l.refresh_loss())
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-            });
-        }
+        let allow_lan = true;
+        let lan = allow_lan.then(network::automatic_lan).flatten();
+        let radio = platform.clone();
         let station = Arc::new(Mutex::new(None));
-        if direct.is_some() && options.ble {
-            let (p, s, u, slot) = (platform.clone(), state.clone(), ui.clone(), station.clone());
-            sdk = sdk.with_wifi_direct_role_authorizer(move |_, role, until| {
-                let (p, s, u, slot) = (p.clone(), s.clone(), u.clone(), slot.clone());
-                async move {
-                    u.lock().unwrap().stage = "正在准备直连";
-                    let a = network::automatic_adapter().ok_or(Error::Disconnected)?;
-                    if let Some(previous) = s.pending(&*p)? {
-                        if question(
-                            &u,
-                            json!({"kind":"confirm","message":"恢复上次中断的无线连接？"}),
-                            until,
-                            &|| false,
-                        )? != "yes"
-                        {
-                            return Err(Error::Cancelled);
-                        }
-                        network::recover(&p, &s, previous, until)?;
-                    }
-                    if role == DirectRole::GroupOwner {
-                        return network::automatic_go(&p, &a).map_err(Error::Io);
-                    }
-                    network::recover(&p, &s, a.guid, until)?;
-                    let prepared = network::Station::prepare(&p, &u, &a, until)?;
-                    let mut current = slot.lock().unwrap();
-                    if current.is_some() || u.lock().unwrap().cancel {
+        let paths = round.paths.clone();
+        let (p, s, u, slot) = (platform.clone(), state.clone(), ui.clone(), station.clone());
+        let (sdk, options) = discovery(
+            round,
+            lan.as_ref(),
+            move || radio.ble(),
+            move |role, until| {
+                {
+                    let mut model = u.lock().unwrap();
+                    model.journal.note(crate::host::Code::Handoff);
+                    model.set_stage("正在准备直连");
+                }
+                let a = paths
+                    .direct_adapter
+                    .get_or_init(network::automatic_adapter)
+                    .for_handoff()?;
+                if let Some(previous) = s.pending(&*p)? {
+                    if question(
+                        &u,
+                        json!({"kind":"confirm","message":"恢复上次中断的无线连接？"}),
+                        until,
+                        None,
+                        false,
+                    )? != "yes"
+                    {
                         return Err(Error::Cancelled);
                     }
-                    s.pending_begin(&*p, prepared.adapter)?;
-                    let opts = prepared.options();
-                    *current = Some(prepared);
-                    Ok(opts)
+                    network::recover(&p, &s, previous, until)?;
                 }
-            });
-        }
+                if role == DirectRole::GroupOwner {
+                    return network::automatic_go(&p, a)
+                        .map(|o| paths.track(o, &u))
+                        .map_err(Error::Io);
+                }
+                network::recover(&p, &s, a.guid, until)?;
+                let prepared = network::Station::prepare(&p, &u, a, until)?;
+                let mut current = slot.lock().unwrap();
+                if current.is_some() || u.lock().unwrap().cancel {
+                    return Err(Error::Cancelled);
+                }
+                s.pending_begin(&*p, prepared.adapter)?;
+                let opts = paths.track(prepared.options(), &u);
+                *current = Some(prepared);
+                Ok(opts)
+            },
+        )?;
+        let (stop_monitor, stopped) = oneshot::channel();
+        let monitor = allow_lan.then(|| {
+            tokio::spawn(network::watch_lan(
+                lan.as_ref().map(|lan| lan.lease.clone()),
+                ui.clone(),
+                stopped,
+            ))
+        });
         let result = round
             .serve(sdk, options, || {
                 Ok(Inbox {
@@ -109,15 +129,24 @@ impl Transport {
                 })
             })
             .await;
-        if let Some(station) = station.lock().unwrap().take() {
-            station
-                .finish(platform, state, round.established, round.cleanup_ok)
-                .map_err(err)?;
+        drop(stop_monitor);
+        if let Some(monitor) = monitor {
+            let _ = monitor.await;
         }
-        drop(monitor);
-        if let Some(l) = lan {
-            l.lease.close().map_err(err)?;
-        }
-        result
+        let station = station.lock().unwrap().take();
+        let station_cleanup = station.map_or(Ok(()), |station| {
+            let outcome = station.finish(platform, state, round.established, round.cleanup_ok);
+            if matches!(outcome, Ok("restored")) {
+                ui.lock().unwrap().journal.note(crate::host::Code::Restored);
+            }
+            outcome.map(|_| ()).map_err(err)
+        });
+        let lan_cleanup = lan.map_or(Ok(()), |l| l.lease.close().map_err(err));
+        round.cleanup_ok &= station_cleanup.is_ok() && lan_cleanup.is_ok();
+        station_cleanup.and(lan_cleanup).and(result)
     }
 }
+
+#[cfg(test)]
+#[path = "ble_tests.rs"]
+mod ble_tests;

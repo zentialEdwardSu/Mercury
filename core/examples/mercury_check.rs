@@ -1,4 +1,4 @@
-use demo_core::{Command, Config, Session, Update};
+use demo_core::{Command, Config, Recovery, Session, Update};
 use peer_runtime::{Carrier, ConnectedPeer, Event, PeerRuntime, TransportPolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -126,7 +126,7 @@ async fn terminal(session: &mut Session) -> Result<Update> {
                 .next()
                 .await
                 .ok_or_else(|| io::Error::other("session closed"))?;
-            if !matches!(event, Update::Progress { .. }) {
+            if !event.is_activity() {
                 return Ok(event);
             }
         }
@@ -145,7 +145,9 @@ async fn emit_barrier(
     // The Mercury connection itself carries only the real application protocol.
     let own = format!("{label}:{}", offer_id.unwrap_or(""));
     let other = if role == Role::Client {
-        timeout(WAIT, peer.call(own.into_bytes())).await??
+        timeout(WAIT, peer.call(own.into_bytes()))
+            .await?
+            .map_err(|e| io::Error::other(format!("control barrier {label}: {e}")))?
     } else {
         let event = timeout(WAIT, peer.next_event())
             .await?
@@ -174,6 +176,7 @@ async fn receive(
     fixture: &Fixture,
     inbox: &Path,
     reject: bool,
+    kindle: bool,
 ) -> Result<(String, Option<PathBuf>)> {
     let before = directory_entries(inbox)?;
     let event = terminal(session).await?;
@@ -187,7 +190,9 @@ async fn receive(
     )?;
     check(
         offer.kind
-            == if fixture.name().ends_with(".pdf") {
+            == if !kindle {
+                "file"
+            } else if fixture.name().ends_with(".pdf") {
                 "pdf"
             } else {
                 "txt"
@@ -249,7 +254,7 @@ async fn send(session: &mut Session, path: &Path, fixture: &Fixture, reject: boo
     } else {
         check(
             matches!(event, Update::Sent(ref name) if name == fixture.name()),
-            "sender did not report matching save receipt",
+            &format!("sender did not report matching save receipt: {event:?}"),
         )?;
     }
     Ok(())
@@ -262,11 +267,11 @@ async fn verify_receipt(
     reject: bool,
 ) -> Result<()> {
     check(!id.is_empty(), "missing receiver transfer id")?;
-    let request = json!({"v":2,"op":"file.status","id":id}).to_string();
+    let request = json!({"v":3,"op":"file.status","id":id}).to_string();
     let reply = timeout(WAIT, peer.call(request.into_bytes())).await??;
     let value: Value = serde_json::from_slice(&reply)?;
     check(
-        value["v"] == 2 && value["ok"] == true && value["id"] == id,
+        value["v"] == 3 && value["ok"] == true && value["id"] == id,
         "invalid receipt envelope",
     )?;
     if reject {
@@ -291,9 +296,39 @@ struct Run<'a> {
     peer: &'a ConnectedPeer,
     session: &'a mut Session,
     inbox: &'a Path,
+    kindle: bool,
     stage: usize,
 }
 impl Run<'_> {
+    async fn cancel_offer(&mut self, sender: Role, fixture: &Fixture) -> Result<()> {
+        let count = directory_entries(self.inbox)?;
+        if self.role == sender {
+            self.session.command(Command::File(fixture.path.clone()))?;
+        } else {
+            check(
+                matches!(terminal(self.session).await?, Update::Offer(_)),
+                "missing offer to cancel",
+            )?;
+        }
+        self.stage += 1;
+        let stage = format!("cancel-{}", self.stage);
+        emit_barrier(self.control, self.role, &stage, None).await?;
+        if self.role == sender {
+            self.session.command(Command::Cancel)?;
+        }
+        let outcome = terminal(self.session).await?;
+        check(
+            matches!(outcome, Update::TransferError(ref e) if e == "cancelled"),
+            &format!("unexpected cancellation outcome: {outcome:?}"),
+        )?;
+        check(
+            directory_entries(self.inbox)? == count,
+            "cancelled offer created a file",
+        )?;
+        emit_barrier(self.control, self.role, &format!("{stage}-done"), None).await?;
+        Ok(())
+    }
+
     async fn transfer(
         &mut self,
         sender: Role,
@@ -307,7 +342,8 @@ impl Run<'_> {
             send(self.session, source, fixture, reject).await?;
             (None, None)
         } else {
-            let (id, saved) = receive(self.session, fixture, self.inbox, reject).await?;
+            let (id, saved) =
+                receive(self.session, fixture, self.inbox, reject, self.kindle).await?;
             (Some(id), saved)
         };
         let remote = emit_barrier(self.control, self.role, &stage, id.as_deref()).await?;
@@ -329,6 +365,86 @@ impl Run<'_> {
     }
 }
 
+// Interrupt only the data session, never the system network or the independent
+// test barrier. The existing file must survive the resumed duplicate transfer.
+async fn cut_stream(
+    role: Role,
+    session: &mut Session,
+    peer: &ConnectedPeer,
+    file: &Fixture,
+) -> Result<()> {
+    if role == Role::Client {
+        session.command(Command::Batch(vec![file.path.clone()]))?;
+    } else {
+        let Update::Offer(offer) = terminal(session).await? else {
+            return Err(io::Error::other("expected an offer before interruption").into());
+        };
+        check(
+            offer.name == file.name() && offer.sha256 == file.sha256,
+            "wrong recovery fixture",
+        )?;
+        session.command(Command::Accept(offer.id))?;
+        loop {
+            match session.next().await {
+                Some(Update::OpeningPipe { .. } | Update::Streaming { offset: 0, .. }) => (),
+                Some(Update::Progress { bytes, size, .. }) if bytes > 0 && bytes < size => break,
+                other => {
+                    return Err(
+                        io::Error::other(format!("missing in-flight data: {other:?}")).into(),
+                    );
+                }
+            }
+        }
+        peer.close();
+    }
+    let result = terminal(session).await?;
+    check(
+        matches!(&result, Update::TransferError(reason) if reason == "interrupted"),
+        &format!("unexpected interruption result: {result:?}"),
+    )
+}
+
+async fn verify_resume(session: &mut Session, file: &Fixture, inbox: &Path) -> Result<()> {
+    let mut parts = fs::read_dir(inbox)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "part"));
+    let part = parts
+        .next()
+        .ok_or_else(|| io::Error::other("no retained prefix"))?;
+    let retained = part.metadata()?.len();
+    check(
+        parts.next().is_none() && retained > 0 && retained < file.size,
+        "invalid retained prefix",
+    )?;
+    let Update::Offer(offer) = terminal(session).await? else {
+        return Err(io::Error::other("expected a resume decision").into());
+    };
+    session.command(Command::Accept(offer.id))?;
+    check(
+        matches!(session.next().await, Some(Update::OpeningPipe { .. })),
+        "missing resumed pipe",
+    )?;
+    check(
+        matches!(session.next().await, Some(Update::Streaming { offset, .. }) if offset == retained),
+        "resume did not start at the retained prefix",
+    )?;
+    let Update::Saved(saved) = terminal(session).await? else {
+        return Err(io::Error::other("missing save after resume").into());
+    };
+    let original = inbox.join(file.name());
+    let saved_hash = hash(&saved)?;
+    check(
+        saved != original
+            && saved.parent() == Some(inbox)
+            && !part.exists()
+            && hash(&original)? == saved_hash
+            && saved_hash == (file.size, file.sha256.clone()),
+        "incorrect resumed publication",
+    )?;
+    println!("Resumed at {retained} bytes; verified both files");
+    Ok(())
+}
+
 async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<()> {
     private_dir(&root)?;
     let source_dir = root.join("source");
@@ -337,9 +453,64 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
     private_dir(&inbox)?;
     let files = fixtures(&source_dir, large)?;
     let runtime = PeerRuntime::open(root.join("identity"))?;
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let (control, peer, _host) = if role == Role::Host {
-        let mut host = runtime.host(address).await?;
+    // Keep the default Kindle check local. For a physical device run,
+    // both endpoints explicitly select the same host LAN address and route.
+    let lan = env::var("MERCURY_CHECK_LAN").ok();
+    let (ip, platform, server, policy, carrier) = match lan {
+        None => (
+            Ipv4Addr::LOCALHOST,
+            "kindle",
+            "windows",
+            TransportPolicy::TcpOnly,
+            Carrier::Tcp,
+        ),
+        Some(ip) => {
+            let ip = ip.parse::<Ipv4Addr>()?;
+            check(ip.is_private(), "expected the host's private LAN address")?;
+            match env::var("MERCURY_CHECK_TRANSPORT").as_deref() {
+                Ok("tcp") => (
+                    ip,
+                    "android",
+                    "windows",
+                    TransportPolicy::TcpOnly,
+                    Carrier::Tcp,
+                ),
+                Ok("quic") => (
+                    ip,
+                    "android",
+                    "windows",
+                    TransportPolicy::QuicOnly,
+                    Carrier::Quic,
+                ),
+                Ok("kindle-windows") => (
+                    ip,
+                    "kindle",
+                    "windows",
+                    TransportPolicy::TcpOnly,
+                    Carrier::Tcp,
+                ),
+                Ok("kindle-android") => (
+                    ip,
+                    "kindle",
+                    "android",
+                    TransportPolicy::TcpOnly,
+                    Carrier::Tcp,
+                ),
+                _ => {
+                    return Err(
+                        io::Error::other("set MERCURY_CHECK_TRANSPORT to tcp, quic, kindle-windows or kindle-android").into(),
+                    );
+                }
+            }
+        }
+    };
+    let address = SocketAddr::from((ip, port));
+    let (control, mut peer, mut host) = if role == Role::Host {
+        let mut host = if carrier == Carrier::Quic {
+            runtime.host_quic(address).await?
+        } else {
+            runtime.host(address).await?
+        };
         let invitation = host.open_invitation()?;
         // Keep this one-time code out of diagnostics and command-line arguments.
         println!("{}", invitation.code());
@@ -350,7 +521,8 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
             .ok_or_else(|| io::Error::other("pairing was not accepted"))?;
         let id = paired.peer_id();
         emit_barrier(&paired, role, "paired", None).await?;
-        paired.close();
+        // A successful reply only queues the response. Let the caller close
+        // after reading it so teardown cannot race the last control frame.
         timeout(WAIT, paired.wait_closed()).await?;
         let control = timeout(WAIT, host.accept())
             .await?
@@ -386,11 +558,7 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
         .await??;
         check(control.peer_id() == id, "reconnected identity differs")?;
         emit_barrier(&control, role, "control", None).await?;
-        let peer = timeout(
-            WAIT,
-            client.connect_with_policy(address, id, TransportPolicy::TcpOnly),
-        )
-        .await??;
+        let peer = timeout(WAIT, client.connect_with_policy(address, id, policy)).await??;
         check(
             peer.peer_id() == id,
             "Mercury identity differs after reconnect",
@@ -398,25 +566,26 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
         (control, peer, None)
     };
     check(
-        peer.control_route().carrier == Carrier::Tcp
-            && control.control_route().carrier == Carrier::Tcp,
-        "a non-TCP carrier was negotiated",
+        peer.control_route().carrier == carrier && control.control_route().carrier == Carrier::Tcp,
+        "unexpected Mercury or test-control carrier",
     )?;
     let central = role == Role::Client;
     let config = Config {
-        platform: if central { "kindle" } else { "windows" }.into(),
-        network: "lan".into(),
+        platform: if central { platform } else { server }.into(),
+        network: if platform == "android" { "auto" } else { "lan" }.into(),
         central,
         nonce: [1, 2, 3, 4],
-        remote: central.then(|| "windows".into()),
+        remote: (central && platform == "kindle").then(|| server.into()),
         inbox: inbox.clone(),
-        kindle: central,
+        kindle: central && platform == "kindle",
         disrupted: false,
     };
-    let mut session = Session::start(peer.clone(), config).await?;
+    let cache = Recovery::default();
+    let mut session =
+        Session::start_recoverable(peer.clone(), config.clone(), None, cache.clone()).await?;
     check(
-        session.remote() == if central { "windows" } else { "kindle" },
-        "Mercury v2 remote platform mismatch",
+        session.remote() == if central { server } else { platform },
+        "Mercury v3 remote platform mismatch",
     )?;
     let mode = if large { "large-150mib" } else { "small" };
     emit_barrier(&control, role, mode, None).await?;
@@ -426,6 +595,7 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
         peer: &peer,
         session: &mut session,
         inbox: &inbox,
+        kindle: platform == "kindle",
         stage: 0,
     };
     for fixture in &files {
@@ -439,21 +609,68 @@ async fn scenario(role: Role, port: u16, root: PathBuf, large: bool) -> Result<(
         run.transfer(sender, &files[0], &files[0].path, true)
             .await?;
     }
-    let transfers = run.stage;
+    for sender in [Role::Client, Role::Host] {
+        run.cancel_offer(sender, &files[0]).await?;
+    }
+    let mut stages = run.stage;
     check(
         directory_entries(&inbox)? == files.len(),
         "unexpected final inbox count",
     )?;
+    if large && platform == "android" {
+        let file = files.last().unwrap();
+        timeout(WAIT, cut_stream(role, &mut session, &peer, file)).await??;
+        let retry = session.take_retry();
+        session.shutdown().await;
+        timeout(WAIT, peer.wait_closed()).await?;
+        emit_barrier(&control, role, "interrupted", None).await?;
+        peer = if let Some(listener) = &mut host {
+            timeout(WAIT, listener.accept())
+                .await?
+                .ok_or_else(|| io::Error::other("resume link missing"))?
+        } else {
+            timeout(
+                WAIT,
+                runtime
+                    .client()
+                    .connect_with_policy(address, control.peer_id(), policy),
+            )
+            .await??
+        };
+        check(
+            peer.peer_id() == control.peer_id() && peer.control_route().carrier == carrier,
+            "unexpected resume link",
+        )?;
+        session = Session::start_recoverable(peer.clone(), config, None, cache).await?;
+        if central {
+            let token = retry.ok_or_else(|| io::Error::other("missing retry token"))?;
+            session.command(Command::Resume(vec![file.path.clone()], token))?;
+            check(
+                matches!(terminal(&mut session).await?, Update::Sent(name) if name == file.name()),
+                "resume not acknowledged",
+            )?;
+        } else {
+            timeout(TRANSFER, verify_resume(&mut session, file, &inbox)).await??;
+            check(
+                directory_entries(&inbox)? == files.len() + 1,
+                "unexpected resume inbox count",
+            )?;
+        }
+        emit_barrier(&control, role, "resumed", None).await?;
+        stages += 1;
+    }
     session.shutdown().await;
     emit_barrier(&control, role, "shutdown", None).await?;
     peer.close();
-    control.close();
+    if role == Role::Client {
+        control.close();
+    }
     timeout(WAIT, peer.wait_closed()).await?;
     timeout(WAIT, control.wait_closed()).await?;
     println!(
-        "PASS: pairing + TCP authenticated reconnect + Mercury v2 hello; {} saved transfers, 2 rejected transfers; {} stages verified",
-        transfers - 2,
-        transfers
+        "PASS: pairing + {carrier:?} authenticated reconnect + Mercury v3 hello ({platform}/{server}); {} saved transfers, 2 rejected, 2 cancelled; {} stages verified",
+        stages - 4,
+        stages
     );
     Ok(())
 }

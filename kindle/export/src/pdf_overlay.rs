@@ -1,4 +1,5 @@
 use crate::{err, Result};
+mod subset;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -530,6 +531,14 @@ impl<'a> Document<'a> {
         Ok(dict)
     }
     fn object(&self, id: u32, gen: u16) -> Result<Value> {
+        Ok(self.read_object(id, gen, false)?.0)
+    }
+    fn read_object(
+        &self,
+        id: u32,
+        gen: u16,
+        with_stream: bool,
+    ) -> Result<(Value, Option<&'a [u8]>)> {
         match self
             .entries
             .get(&id)
@@ -548,7 +557,14 @@ impl<'a> Document<'a> {
                 if found != id || found_gen != gen {
                     return Err(err("PDF_OBJECT_ID"));
                 }
-                Ok(v)
+                p.skip();
+                let stream = if with_stream && p.starts(b"stream") {
+                    let length = self.resolve(get(v.dict()?, b"/Length")?)?.uint()?;
+                    Some(p.stream(usize::try_from(length).map_err(|_| err("PDF_STREAM_RANGE"))?)?)
+                } else {
+                    None
+                };
+                Ok((v, stream))
             }
             Entry::Compressed(stream, index) => {
                 if gen != 0 {
@@ -596,7 +612,8 @@ impl<'a> Document<'a> {
                         return Parser::new(
                             bytes.get(pos..).ok_or_else(|| err("PDF_OBJECT_OFFSET"))?,
                         )
-                        .value(0);
+                        .value(0)
+                        .map(|value| (value, None));
                     }
                 }
                 Err(err("PDF_OBJECT_STREAM"))
@@ -619,6 +636,7 @@ impl<'a> Document<'a> {
             get(root.dict()?, b"/Pages")?.reference()?,
             None,
             None,
+            None,
             0,
             &mut BTreeSet::new(),
             &mut pages,
@@ -632,6 +650,7 @@ impl<'a> Document<'a> {
     fn walk(
         &self,
         id: (u32, u16),
+        resources: Option<(u32, u16)>,
         media: Option<[f64; 4]>,
         crop: Option<[f64; 4]>,
         rotation: i64,
@@ -664,15 +683,23 @@ impl<'a> Document<'a> {
             let media = media.ok_or_else(|| err("PDF_PAGE_SIZE"))?;
             out.push(Page {
                 id,
+                media,
+                resources,
                 bounds: crop.unwrap_or(media),
                 rotation,
                 dictionary: d.clone(),
             });
         } else if typ == b"/Pages" {
+            let resources = if d.contains_key(b"/Resources".as_slice()) {
+                Some(id)
+            } else {
+                resources
+            };
             let kids = self.resolve(get(d, b"/Kids")?)?;
             for child in kids.arr()? {
                 self.walk(
                     child.reference()?,
+                    resources,
                     media,
                     crop,
                     rotation,
@@ -706,9 +733,15 @@ impl<'a> Document<'a> {
 }
 struct Page {
     id: (u32, u16),
+    media: [f64; 4],
+    resources: Option<(u32, u16)>,
     bounds: [f64; 4],
     rotation: i64,
     dictionary: BTreeMap<Vec<u8>, Value>,
+}
+
+pub fn page_count(original: &[u8]) -> Result<usize> {
+    Ok(Document::open(original)?.pages()?.len())
 }
 
 pub struct Canvas {
@@ -759,11 +792,14 @@ pub fn overlay(
     original: &[u8],
     ink: &BTreeMap<usize, Vec<Canvas>>,
     expected_pages: Option<usize>,
+    choice: Option<&crate::PageChoice>,
     output: &mut (impl Write + Seek),
 ) -> Result<usize> {
     let doc = Document::open(original)?;
-    let pages = doc.pages()?;
-    if expected_pages.is_some_and(|n| n != pages.len()) {
+    let mut pages = doc.pages()?;
+    if expected_pages.is_some_and(|n| n != pages.len())
+        || choice.is_some_and(|c| c.total != pages.len())
+    {
         return Err(err("PDF_PAGE_COUNT_MISMATCH"));
     }
     if ink.keys().any(|n| *n >= pages.len()) {
@@ -772,22 +808,32 @@ pub fn overlay(
     if original.len() > 1 << 30 {
         return Err(err("PDF_TOO_LARGE"));
     }
-    output.write_all(original)?;
-    output.write_all(b"\n")?;
-    let mut next_id = doc
-        .entries
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| err("PDF_OBJECT_ID"))?;
     let mut offsets = BTreeMap::<u32, (usize, u16)>::new();
-    for (index, canvases) in ink {
-        let page = &pages[*index];
-        if canvases.is_empty() {
+    let mut next_id = if let Some(pick) = choice {
+        subset::write_tree(&doc, &mut pages, &pick.indices, output, &mut offsets)?
+    } else {
+        output.write_all(original)?;
+        output.write_all(b"\n")?;
+        doc.entries
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| err("PDF_OBJECT_ID"))?
+    };
+    for (index, page) in pages.iter().enumerate() {
+        if choice.is_some_and(|c| c.indices.binary_search(&index).is_err()) {
             continue;
         }
+        let Some(canvases) = ink.get(&index) else {
+            if choice.is_some() {
+                let mut data = Vec::new();
+                Value::Dict(page.dictionary.clone()).write(&mut data)?;
+                object(output, &mut offsets, page.id, &data)?;
+            }
+            continue;
+        };
         let [x0, y0, x1, y1] = page.bounds;
         let width = x1 - x0;
         let height = y1 - y0;
@@ -869,22 +915,32 @@ pub fn overlay(
     }
     let xref = output.stream_position()?;
     output.write_all(b"xref\n")?;
+    if choice.is_some() {
+        write!(output, "0 {next_id}\n0000000000 65535 f \n")?;
+    }
     for (id, (off, gen)) in offsets {
-        write!(output, "{id} 1\n{off:010} {gen:05} n \n")?;
+        if choice.is_none() {
+            writeln!(output, "{id} 1")?;
+        }
+        writeln!(output, "{off:010} {gen:05} n ")?;
     }
     let mut trailer = Vec::new();
-    write!(
-        trailer,
-        "trailer\n<< /Size {next_id} /Prev {} /Root ",
-        doc.last_xref
-    )?;
-    get(&doc.trailer, b"/Root")?.write(&mut trailer)?;
-    for key in [b"/Info".as_slice(), b"/ID".as_slice()] {
-        if let Some(v) = doc.trailer.get(key) {
-            trailer.push(b' ');
-            trailer.extend_from_slice(key);
-            trailer.push(b' ');
-            v.write(&mut trailer)?;
+    write!(trailer, "trailer\n<< /Size {next_id}")?;
+    if choice.is_none() {
+        write!(trailer, " /Prev {}", doc.last_xref)?;
+    }
+    trailer.extend_from_slice(b" /Root ");
+    if choice.is_some() {
+        trailer.extend_from_slice(b"1 0 R");
+    } else {
+        get(&doc.trailer, b"/Root")?.write(&mut trailer)?;
+        for key in [b"/Info".as_slice(), b"/ID".as_slice()] {
+            if let Some(v) = doc.trailer.get(key) {
+                trailer.push(b' ');
+                trailer.extend_from_slice(key);
+                trailer.push(b' ');
+                v.write(&mut trailer)?;
+            }
         }
     }
     write!(trailer, " >>\nstartxref\n{xref}\n%%EOF\n")?;
@@ -892,7 +948,7 @@ pub fn overlay(
     if output.stream_position()? > 1 << 30 {
         return Err(err("PDF_TOO_LARGE"));
     }
-    Ok(pages.len())
+    Ok(choice.map_or(pages.len(), |c| c.indices.len()))
 }
 fn object(
     output: &mut (impl Write + Seek),

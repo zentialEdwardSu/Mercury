@@ -1,8 +1,9 @@
-//! Android keeps a durable copy per item. The directory layout is also the
-//! upgrade format used by the original Android client.
-use super::{Item, Model, Result, err, save};
+//! Private Android payloads stay in files. SQLite owns the draft, including
+//! send receipts that still need their local payload cleaned up.
+use super::{Item, Model, Result, err};
+use super::{SqliteStore, persistence};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs,
     io::{self, Read},
@@ -87,7 +88,7 @@ pub fn consume_shares(root: &Path) -> Result<()> {
     }
     let batch: Manifest =
         serde_json::from_slice(&fs::read(&manifest).map_err(err)?).map_err(err)?;
-    let mut retry = Vec::new();
+    let mut retry = false;
     let mut invalid = false;
     for entry in batch.items {
         if !matches!(entry["kind"].as_str(), Some("image" | "file")) {
@@ -131,12 +132,13 @@ pub fn consume_shares(root: &Path) -> Result<()> {
                 io::ErrorKind::NotFound
                 | io::ErrorKind::AlreadyExists
                 | io::ErrorKind::InvalidInput => invalid = true,
-                _ => retry.push(entry),
+                _ => retry = true,
             }
         }
     }
-    if !retry.is_empty() {
-        save(manifest, &json!({"items":retry}))?;
+    // Keep the original ShareHub handoff until all moves are complete.
+    // A repeated entry whose target already exists is idempotent.
+    if retry {
         return Err("部分分享文件导入失败".into());
     }
     fs::remove_file(manifest).map_err(err)?;
@@ -165,43 +167,44 @@ fn device_name(name: &str) -> String {
     }
 }
 
-/// Read Android's pre-Rust settings and SQLite rows only once. The marker is
-/// written last so interrupted upgrades are retryable, including empty history.
-pub fn load(root: &Path, legacy: Value) -> Result<Model> {
-    let fallback = device_name(legacy["name"].as_str().unwrap_or("Android"));
-    let mut m = Model::load_named(root, fallback).map_err(err)?;
-    m.draft.files = records(root)?;
-    let marker = root.join("mercury-migrated.json");
-    if !marker.exists() {
-        if let Some(names) = legacy["labels"].as_object() {
-            for (id, label) in names {
-                if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    m.preferences.entry(id.clone()).or_default().broadcast =
-                        label.as_str().unwrap_or_default().into();
-                }
-            }
+fn forget_copy(db: &SqliteStore, id: &str) -> Result<()> {
+    db.write(|tx| {
+        tx.execute("DELETE FROM outbox_cleanup WHERE item_id=?", [id])
+            .map(drop)
+    })
+    .map_err(err)
+}
+
+pub fn finish_cleanup(db: &SqliteStore, root: &Path, item: &Item) -> Result<()> {
+    remove(root, item)?;
+    forget_copy(db, &item.id)
+}
+
+pub fn pending(db: &SqliteStore, root: &Path) -> Result<Vec<Item>> {
+    let mut files = records(root)?;
+    let cleanup = persistence::cleanup(db).map_err(err)?;
+    for id in &cleanup {
+        if let Some(item) = files.iter().find(|f| &f.id == id) {
+            let _ = finish_cleanup(db, root, item);
+        } else if valid_id(id)
+            && root
+                .join("mercury-outbox")
+                .join(id)
+                .try_exists()
+                .is_ok_and(|exists| !exists)
+        {
+            let _ = forget_copy(db, id);
         }
-        if let Some(settings) = legacy["settings"].as_object() {
-            for (key, value) in settings {
-                if let Some(id) = key.strip_prefix("auto-receive:")
-                    && id.len() == 64
-                    && id.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    m.preferences.entry(id.into()).or_default().automatic = value == true;
-                }
-            }
-        }
-        if let Some(rows) = legacy["history"].as_array() {
-            m.history=rows.iter().map(|r|{
-                let incoming=r["direction"]=="接收";
-                let available=incoming && r["result"]=="已接收" && r["uri"].is_string();
-                json!({"id":r["id"], "time":r["time"], "name":r["name"],"size":r["size"],"peer":r["peer"],
-                    "incoming":incoming,"status":r["result"],"uri":r["uri"],"shareable":available,"deletable":available})
-            }).collect();
-        }
-        m.persist_prefs()?;
-        m.rewrite_history()?;
-        save(marker, &true)?;
+    }
+    files.retain(|f| !cleanup.contains(&f.id));
+    Ok(files)
+}
+
+pub fn load(root: &Path, name: &str) -> Result<Model> {
+    let mut m = Model::load_named(root, device_name(name)).map_err(err)?;
+    let files = pending(&m.db, root)?;
+    if m.draft.files != files {
+        m.draft(|d| d.files = files)?;
     }
     Ok(m)
 }
@@ -209,6 +212,10 @@ pub fn load(root: &Path, legacy: Value) -> Result<Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    fn save(path: std::path::PathBuf, v: &Value) -> io::Result<()> {
+        fs::write(path, v.to_string())
+    }
     const ID: &str = "1234567890abcdef1234567890abcdef";
     #[test]
     fn only_completed_copies_are_listed_and_removable() {
@@ -225,6 +232,23 @@ mod tests {
         remove(root, &item).unwrap();
         assert!(records(root).unwrap().is_empty());
         assert!(source.exists());
+    }
+
+    #[test]
+    fn interrupted_withdrawal_cleans_private_copy_without_restoring_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        records(root).unwrap();
+        let item = import(root, ID, "one.txt", &b"payload"[..]).unwrap();
+        let model = load(root, "Phone").unwrap();
+        assert_eq!(model.draft.files.len(), 1);
+        persistence::withdraw(&model.db, ID).unwrap();
+        drop(model);
+        assert!(item.path.is_file());
+        let reopened = load(root, "Phone").unwrap();
+        assert!(reopened.draft.files.is_empty());
+        assert!(!item.path.exists());
+        assert!(persistence::cleanup(&reopened.db).unwrap().is_empty());
     }
 
     #[test]
@@ -257,21 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn migration_does_not_restore_cleared_history_or_expose_uris() {
+    fn sqlite_receipts_survive_restart_without_exposing_uris() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let peer = "a".repeat(64);
-        let key = format!("auto-receive:{peer}");
-        let legacy = json!({"name":"手机".repeat(20),"labels":{peer.clone():"PC"},"settings":{key:true},
-        "history":[{"id":ID,"direction":"接收","result":"已接收","uri":"content://private","name":"one.txt","size":1}]});
-        let mut m = load(root, legacy.clone()).unwrap();
+        let mut m = load(root, &"手机".repeat(20)).unwrap();
         assert_eq!(m.draft.name.len(), 48);
-        assert!(m.preferences[&peer].automatic);
-        assert_eq!(m.preferences[&peer].broadcast, "PC");
-        assert!(!m.snapshot().to_string().contains("content://"));
-        assert!(m.history[0]["shareable"] == true);
-        m.history.clear();
-        m.rewrite_history().unwrap();
-        assert!(load(root, legacy).unwrap().history.is_empty());
+        m.published(
+            demo_core::Publication {
+                name: "one.txt".into(),
+                size: 1,
+                uri: "content://private".into(),
+            },
+            "PC",
+        );
+        let mut reopened = load(root, "fallback").unwrap();
+        assert_eq!(reopened.draft.name, m.draft.name);
+        assert!(!reopened.snapshot().to_string().contains("content://"));
+        assert!(reopened.history[0]["shareable"] == true);
+        super::super::persistence::clear(&m.db).unwrap();
+        assert!(load(root, "fallback").unwrap().history.is_empty());
     }
 }

@@ -166,6 +166,18 @@ static void peer_action(cairo_t *cr, W *widget, int action, int width,
   }
   text_at(cr, widget, caption, left + 68, mid, max_label, 0);
 }
+static void page_check(cairo_t *cr, double x, double y, bool checked) {
+  c.set_line_width(cr, 4);
+  c.rectangle(cr, x - 20, y - 20, 40, 40);
+  if (checked) {
+    c.fill(cr);
+    c.set_source_rgb(cr, 1, 1, 1);
+    c.move_to(cr, x - 13, y);
+    c.line_to(cr, x - 4, y + 9);
+    c.line_to(cr, x + 13, y - 10);
+  }
+  c.stroke(cr);
+}
 static gboolean paint_control(W *widget, void *event, void *data) {
   (void)event;
   int a = (int)(intptr_t)data;
@@ -193,7 +205,25 @@ static gboolean paint_control(W *widget, void *event, void *data) {
   c.set_source_rgb(cr, bg, bg, bg);
   path_box(cr, 0, 0, width, height);
   c.fill(cr);
-  if (tab) {
+  if (a == PAGE_BACK || a == PAGE_MODE || a == PAGE_ALL || a == PAGE_OK) {
+    double ink = dim ? 0.58 : 0.0;
+    c.set_source_rgb(cr, ink, ink, ink);
+    if (a == PAGE_BACK) {
+      c.set_line_width(cr, 4);
+      c.move_to(cr, 39, mid - 17);
+      c.line_to(cr, 22, mid);
+      c.line_to(cr, 39, mid + 17);
+      c.stroke(cr);
+      text_at(cr, widget, caption, 60, mid, width - 68, 0);
+    } else if (a == PAGE_MODE) {
+      text_at(cr, widget, caption, 78, mid, width - 86, 0);
+      page_check(cr, 36, mid, picker.multi);
+    } else if (a == PAGE_ALL) {
+      text_at(cr, widget, caption, 18, mid, width - 28, 0);
+    } else {
+      text_at(cr, widget, caption, width - 28, mid, width - 40, -1);
+    }
+  } else if (tab) {
     double tint = dim && !active ? 0.48 : 0;
     c.set_source_rgb(cr, tint, tint, tint);
     if (active) {
@@ -262,7 +292,7 @@ static gboolean paint_control(W *widget, void *event, void *data) {
     bool icon = a == ADD_PEER || a == PICK || a == DRAFT || a == SEND_NOW ||
                 a == DISCONNECT;
     int x = icon                                     ? 82
-            : a == CHANGE_TARGET                     ? 0
+            : a == CHANGE_TARGET || a == OPEN_PAGES  ? 0
             : service || a == OVERLAY || a == RENAME ? 24
                                                      : 10;
     if (icon)
@@ -270,6 +300,8 @@ static gboolean paint_control(W *widget, void *event, void *data) {
     const char *value = NULL;
     if (a == DISCONNECT || a == CHANGE_TARGET || a == SEND_NOW)
       value = u.connected_name;
+    if (a == OPEN_PAGES)
+      value = picker.range;
     if (nearby) {
       unsigned pos = u.near_page * NEAR + a - NEAR_ROW;
       if (pos >= u.visible_n) {
@@ -277,7 +309,9 @@ static gboolean paint_control(W *widget, void *event, void *data) {
         return 1;
       }
       struct row *r = &u.nearby[u.visible_near[pos]];
-      value = !r->enabled    ? "不可用"
+      value = r->forget_pending ? "待解除配对"
+              : !r->enabled  ? "不可用"
+              : r->incoming && !r->automatic ? "请求配对"
               : r->incoming  ? "请求连接"
               : r->automatic ? "在线"
                              : "配对";
@@ -287,7 +321,7 @@ static gboolean paint_control(W *widget, void *event, void *data) {
       struct row *r = &u.peers[a - PEER_ROW];
       snprintf(peer_state, sizeof peer_state, "%s    ·    %s",
                r->automatic ? "自动接收" : "接收前询问", presence(r->peer));
-      value = peer_state;
+      value = r->forget_pending ? "待解除配对" : peer_state;
     }
     struct row *record = NULL;
     if (a >= HISTORY_ROW && a < HISTORY_ROW + HISTORY_ROWS)
@@ -329,6 +363,7 @@ static gboolean paint_control(W *widget, void *event, void *data) {
     bool selected = file && !u.outbox && u.books[a - BOOK_ROW].selected;
     bool folder = file && u.books[a - BOOK_ROW].dir;
     int reserve = paired ? 490
+                  : a == OPEN_PAGES ? (int)(width * 0.60)
                   : (a == DISCONNECT || a == CHANGE_TARGET || a == SEND_NOW)
                       ? (int)(width * 0.43)
                       : (value && *value ? 186 : 0);

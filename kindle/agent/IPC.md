@@ -2,15 +2,16 @@
 
 The KPM launcher starts a single persistent daemon (`mercury-agent --service`) with `umask 077`. The GTK 2 UI (`mercury-ui`) connects to `/pdata/mercury/mercury.sock`, a mode `0600` `AF_UNIX` / `SOCK_SEQPACKET` socket inside `/pdata/mercury` (mode `0700`, owned by the service UID). The agent holds an exclusive non-blocking `flock` on `service.lock` and verifies the client's effective UID via `SO_PEERCRED`.
 
-Each datagram is a single flat UTF-8 JSON object of at most `32,768` bytes. Outbound event writes time out after `300 ms` so a stalled UI cannot hold radio ownership. This local IPC remains protocol version `1`; network transfers use [Mercury File Protocol v2](../../protocol/README.md).
+Each datagram is a single flat UTF-8 JSON object of at most `32,768` bytes. The UI has three seconds to send its initial greeting after the agent accepts the socket. Outbound event writes time out after `300 ms` so a stalled UI cannot hold radio ownership. This local IPC remains protocol version `1`; network transfers use [Mercury File Protocol v3](../../protocol/README.md).
 
 ## Envelope and Lifecycle
 
 1. The UI opens a session with `{"v":1,"gen":0,"id":1,"op":"hello"}`.
-2. Every subsequent request carries `"v": 1`, a strictly increasing positive `"id"`, and the latest `"gen"` received from the agent (`services`, `overlay`, and `shutdown` do not require a matching `"gen"`). Unknown fields are rejected.
+2. Every subsequent request carries `"v": 1`, a strictly increasing positive `"id"`, and the latest `"gen"` received from the agent. The local preferences and shutdown requests are independent of the discovery generation. The `cancel` and `confirm_export` requests use the current `operation` instead. Unknown fields are rejected.
 3. The agent confirms each accepted request with `event: "ack"` echoing `"id"`, then publishes asynchronous state events without `"id"`. An accepted request may later fail with an `error` event.
 4. Starting a new discovery scan advances `"gen"` and invalidates prior candidate handles. Unsolicited events always carry `"v": 1` and their producing `"gen"`; clients ignore events from earlier generations.
 5. Every `scanning`, `files`, `peers`, `history`, or `recent` event replaces the corresponding page rows. Repeated `candidate` events within a scan update their existing row rather than appending duplicates.
+6. An active handoff, file exchange, or export has its own positive `operation` identifier. The agent includes it in the corresponding status events and snapshots. A delayed request naming an operation that has ended has no effect. An approved batch keeps the same operation between files.
 
 ## UI Requests (`op`)
 
@@ -30,8 +31,9 @@ The [request parser](src/ipc.rs) validates the following fields.
 | `inbox` | `page` (0-based) | Requests a 15-row page of top-level reading documents in `/mnt/us/documents/Mercury`. |
 | `delete_inbox` | `row` (u64), `page` (0-based) | Deletes a selected file from the current `inbox` page and refreshes `page`. |
 | `auto_receive` | `peer` (64-hex peer ID), `enabled` (bool) | Toggles auto-receive for a pinned peer and refreshes paired page `0`. |
-| `send_export` | `mode` (optional `"book"` or `"summary"` for reflowable books) | Starts local PDF conversion for the pending share handoff and selected recipient. |
-| `confirm_export` | `allow` (bool) | Confirms or cancels sending an exported PDF that reported damaged pages or unlocated canvases. |
+| `preview_pages` | `first` (1-based), `serial` (u64) | Requests up to nine local thumbnails for the reserved share. Supersedes the previous request regardless of scan generation. Zero releases the previews. |
+| `send_export` | Optional `pages` (hex mask) for a notebook or PDF, or `mode` (`"book"` or `"summary"`) for reflowable books | Starts local PDF conversion for the pending share and recipient. Omitting the mask sends the whole document. |
+| `confirm_export` | `operation` (from `export_warning`), `allow` (bool) | Confirms or cancels sending the identified PDF after a conversion warning. |
 | `browse` | `page` (0-based) | Requests a 16-row page of the current directory under `/mnt/us/documents`. |
 | `open_dir` | `row` (u64) | Enters a directory handle from the current browse page and returns page `0`. |
 | `up` | *(none)* | Navigates to the parent directory under `/mnt/us/documents`. |
@@ -42,11 +44,11 @@ The [request parser](src/ipc.rs) validates the following fields.
 | `send_to` | `row` (u64), `peer` (peer ID), `revision` (u64) | Connects to a trusted discovery row and sends the outbox batch after identity verification. |
 | `send_book` | `row` (u64) | Sends a single file handle from the current browse page on the active session. |
 | `accept`, `reject` | `transfer` (string from `file_offer`) | Accepts or rejects a pending incoming transfer or batch offer. |
-| `cancel` | *(none)* | Cancels active pairing, discovery, export, or file transfer. |
+| `cancel` | `operation` (from the active handoff, export, or file event) | Cancels the identified operation while it is active. |
 | `disconnect` | *(none)* | Closes the active session and returns to nearby discovery. |
 | `paired` | `page` (0-based) | Requests a 16-row page of paired peers. |
 | `rename` | `name` (string) | Updates the local device's advertised display name only. |
-| `forget` | `peer` (64-hex peer ID) | Removes a paired peer's trust record (retains received files). |
+| `forget` | `peer` (64-hex peer ID) | Queues or retries authenticated removal. The peer stays pinned until confirmation. Received files are retained. |
 | `shutdown` | *(none)* | Stops services, releases radio/overlay resources, and exits the daemon. |
 
 ## Agent Events (`event`)
@@ -59,39 +61,46 @@ The [agent](src/app.rs) and its [background tasks](src/app/tasks.rs) emit these 
 | `ack` | `id` | Confirms acceptance of request `id`. |
 | `local_name` | `name` | Updated local display name. |
 | `idle`, `closed` | *(none)* | Agent is idle (no active session/connect/export) or shutting down. |
+| `radio_blocked` | *(none)* | Radio cleanup could not be confirmed. The agent cannot start another discovery round. |
 | `services` | `wifi`, `bluetooth`, `export`, `wifi_active`, `bluetooth_active`, `exporting` | Persisted toggles plus current discovery and conversion activity. |
 | `overlay` | `enabled`, `starting`, `message` (`null` or string) | Floating share button state (`enabled: true` only after X11 readiness). |
-| `scanning` | *(none)* | New scan started; clear stale candidate rows while keeping the active tab. |
-| `candidate` | `row`, `name`, `mark` (short code), `peer` (pinned hint or `null`), `paired`, `incoming`, `enabled`, `rssi` | Discovered nearby device row. |
+| `scanning` | `ble_only` | Clear previous rows on a new generation. Without a WLAN binding, the agent discovers peers over Bluetooth and can connect over Wi-Fi Direct. A clean end of a Bluetooth-only scan renews discovery without an intervening error. |
+| `candidate` | `row`, `name`, `mark` (short code), `peer` (pinned hint or `null`), `paired`, `incoming`, `enabled`, `direct`, `rssi`, `forget_pending` | `direct` indicates a Wi-Fi Direct offer. Use `enabled` to gate selection. A LAN-only offer stays disabled during a standalone scan. Pending removal allows connection for confirmation only. |
 | `candidate_lost` | `row` | Candidate no longer visible in the active scan. |
-| `stage` | `name` (`"connecting"` or `"cleaning_up"`) | Connection lifecycle stage. |
-| `pin` | `seconds` | Prompt for 6-digit PIN entry with remaining time. |
-| `display_pin` | `code`, `seconds` | Display 6-digit PIN without input; clear on cancel, expiry, or exit. |
+| `stage` | `operation`, `name` (`"connecting"`, `"verifying"`, `"forgetting"`, `"cleaning_up"`) | Distinguishes a new connection, checking a saved pairing, pending removal and cleanup. |
+| `pin` | `operation`, `seconds` | Prompt for 6-digit PIN entry with remaining time. |
+| `display_pin` | `operation`, `code`, `seconds` | Display 6-digit PIN without input; clear on cancel, expiry, or exit. |
 | `session` | `peer`, `name`, `network`, plus on live connect: `carrier` (`"tcp"` or `"quic"`), `frequency` (MHz or `null`), `peer_uplink_mhz` (MHz or `null`) | Active authenticated session details. |
-| `waiting` | *(none)* | Outgoing offer is awaiting remote decision. |
-| `sending` | `count` | Outbox batch transfer started for `count` files. |
+| `waiting` | `operation`, `name` (string or null) | The name describes the whole batch until approval, then the active file. A reattached view sees the same scope. |
+| `sending` | `operation`, `count` | Outbox batch transfer started for `count` files. |
 | `draft` | `count`, `revision` | Outbox draft count/revision update. |
 | `selection` | `row`, `selected`, `count`, `revision` | Result of `toggle_book`. |
-| `file_offer` | `transfer`, `name`, `size` | Incoming transfer or batch awaiting `accept` / `reject`. |
-| `file_progress` | `name`, `bytes`, `size`, plus `transfer` on live updates | Byte progress for active send or receive. |
-| `file_saved` | `name` | Incoming file committed to `/mnt/us/documents/Mercury`. |
+| `file_offer` | `operation`, `transfer`, `name`, `size` | Incoming transfer or batch awaiting `accept` / `reject`. |
+| `file_preparing` | `operation`, `name`, `received` (bool) | An active file is being prepared, including after a successful local accept. |
+| `file_rejecting` | `operation` | The agent queued a local rejection and is waiting for the transfer to end. |
+| `file_batch_waiting` | `operation` | The attach snapshot is replaying an approved batch between files. |
+| `file_progress` | `transfer`, `name`, `bytes`, `size` | Byte progress for active send or receive. A full byte count does not indicate a saved file. |
+| `file_stage` | `operation`, `transfer`, `name` (string or null), `stage` (`"opening_pipe"`, `"streaming"`, `"verifying"`, or `"awaiting_receipt"`), with `bytes` and `size` during streaming | Current file state, replayed in the attach snapshot. Verification precedes publication on the receiver; awaiting receipt precedes acknowledgment on the sender. |
+| `file_saved` | `name`, `more` (bool), `operation` (number when `more` is true, otherwise null) | Incoming file committed to `/mnt/us/documents/Mercury`. The approved batch remains active when `more` is true. |
 | `file_sent` | `name` | Outgoing file confirmed saved by recipient. |
 | `file_error` | `message` | Active file transfer ended unsuccessfully. |
 | `files` | Browse: `name`, `page`, `pages`, `more`, `count`, `revision`; Outbox: `outbox: true`, `page`, `pages`, `more`, `count`, `revision` | Header for 16-row file browser or outbox page. |
 | `file_row` | Browse: `row`, `name`, `directory`, `selected`; Outbox: `row`, `name`, `missing` | Row within the current `files` page. |
 | `peers` | `page`, `pages`, `more` | Header for 16-row paired devices page. |
-| `peer` | `peer`, `name`, `resume`, `auto` | Paired device entry. |
+| `peer` | `peer`, `name`, `resume`, `auto`, `forget_pending` | Paired device entry. Pending removal disables file transfer and automatic receipt. |
+| `forgotten` | `peer` | The agent has processed a confirmed removal. Refresh the current paired page if visible. |
 | `recent` | `total`, `free` (document volume bytes), `available` (bool) | Header resetting up to 6 recent transfer rows. |
 | `recent_row` | Same fields as `history_row` | Recent transfer summary row. |
 | `history` | `page`, `pages`, `more`, plus `inbox: true` for received-files listing | Header for 15-row history or inbox page. |
 | `history_row` | `receipt`, `name`, `size`, `time` (Unix seconds), `received`, `result`, plus `peer` (history only) | History or received-file row. |
 | `export` | `name`, `pages`, `mode` | Pending share handoff ready for recipient selection (reflowable books report final pages after conversion). |
+| `page_preview` | `serial`, `token` | Only the requested serial applies. A 12-character alphanumeric token names a private `preview-<token>` directory with `0.png` through `8.png` under the agent state directory. An empty token means previews are unavailable. |
 | `export_target` | `peer`, `name` | Pinned recipient selected for share export (does not start a transfer session yet). |
-| `exporting` | `name`, optional `connecting: true` | Conversion in progress, or verified PDF waiting for the selected peer (`connecting: true`). |
-| `export_warning` | `name`, `pages` (1-based damaged list), `unlocated` (count) | Partial conversion warning awaiting `confirm_export`. |
-| `export_queued` | `name` | Checked PDF handed off to the transfer session; final outcome still requires a saved receipt. |
+| `exporting` | `operation`, `name`, optional `connecting: true` | Conversion in progress, or verified PDF waiting for the selected peer (`connecting: true`). |
+| `export_warning` | `operation`, `name`, `pages` (1-based damaged source pages for fixed layouts), `unlocated` (count) | Partial conversion warning awaiting `confirm_export`. |
+| `export_queued` | `operation` (file exchange), `name` | Checked PDF handed off to the transfer session; final outcome still requires a saved receipt. |
 | `export_error` | `message`, `reset` (bool) | Export failed or stopped (`reset: true` clears the share selection). |
-| `error` | `message` | General local display error. |
+| `error` | `message` | Display the agent's current error. |
 
 ## Security, Detach, and Export Rules
 

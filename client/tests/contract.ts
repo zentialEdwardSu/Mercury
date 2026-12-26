@@ -1,7 +1,8 @@
 import type { Page } from '@playwright/test'
-import type { Action, Snapshot } from '../src/model'
+import type { Action, RunningTransfer, Snapshot } from '../src/model'
 
 const base: Snapshot = {
+  transfer: { kind: 'idle' },
   name: '我的手机',
   android: true,
   files: [],
@@ -20,15 +21,24 @@ export const files = [
 ]
 
 interface Driver {
+  exportResult?: 'cancel' | 'fail'
+  running(): RunningTransfer
+  failedReads: number
+  holdAction?: Action['action']
+  releaseAction?: () => void
   permissions?: boolean
   pickedFolder?: string
   openAfter?: boolean
   customFolder?: string
   snapshot: Snapshot
+  snapshotReads: number
+  holdNextSnapshot?: boolean
+  releaseSnapshot?: () => void
   requests: Action[]
   windowActions: string[]
   maximized: boolean
   drag: (action: string, paths: string[]) => void
+  notify: () => void
 }
 
 declare global {
@@ -37,7 +47,7 @@ declare global {
 
 // Test-only boundary. Inject the bridge before importing the same React app
 // as the desktop and Android webviews. The production bundle has no fixtures.
-export async function launch(page: Page, override: Partial<Snapshot> = {}) {
+export async function launch(page: Page, override: Partial<Snapshot> = {}, failSubscription = false) {
   // Fulfil from the exact release files and avoid opening a listening port.
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
@@ -48,14 +58,26 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
     }
     return route.abort()
   })
-  await page.addInitScript(({ initial, files }) => {
+  await page.addInitScript(({ initial, files, failSubscription }) => {
     const callbacks: Array<(event: unknown) => void> = []
     const listeners = new Map<string, number>()
+    let revision = 0
     window.driver = {
       requests: [],
       windowActions: [],
       maximized: false,
       snapshot: initial,
+      running() {
+        if (this.snapshot.transfer.kind !== 'running') throw new Error('Expected a running operation')
+        return this.snapshot.transfer
+      },
+      failedReads: 0,
+      snapshotReads: 0,
+      notify() {
+        const event = 'mercury-change'
+        const id = listeners.get(event)
+        if (id !== undefined) callbacks[id]({ event, id, payload: ++revision })
+      },
       drag(action, paths) {
         const event = 'tauri://drag-' + action
         callbacks[listeners.get(event)!]({ event, payload: { position: { x: 0, y: 0 }, paths } })
@@ -63,13 +85,22 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
     }
     Object.assign(window, {
       isTauri: true,
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       __TAURI_INTERNALS__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback: (cb: (event: unknown) => void) => callbacks.push(cb) - 1,
         async invoke(command: string, args: { action: string; data: object; event: string; handler: number }) {
           if (command === 'plugin:event|listen') {
+            if (failSubscription && args.event === 'mercury-change') {
+              failSubscription = false
+              throw new Error('registration failed')
+            }
             listeners.set(args.event, args.handler)
             return args.handler
+          }
+          if (command === 'plugin:event|unlisten') {
+            listeners.delete(args.event)
+            return
           }
           if (command.startsWith('plugin:window|')) {
             const action = command.slice('plugin:window|'.length)
@@ -81,6 +112,18 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
               window.dispatchEvent(new Event('resize'))
             }
             return
+          }
+          const log = JSON.parse(localStorage.getItem('test-journal') ?? '{"enabled":false,"entries":[]}')
+          if (command === 'diagnostics') {
+            if (args.action === 'enable') log.enabled = true
+            if (args.action === 'disable') log.enabled = false
+            if (args.action === 'clear') log.entries = []
+            if (args.action === 'export') {
+              if (window.driver.exportResult === 'fail') throw '日志包写入失败'
+              return { saved: window.driver.exportResult !== 'cancel', records: log.entries.length }
+            }
+            localStorage.setItem('test-journal', JSON.stringify(log))
+            return { ...log, limit: 500, storageError: false }
           }
           if (command === 'preferences') {
             if (args.action === 'grant') window.driver.permissions = true
@@ -99,12 +142,20 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
           const state = window.driver.snapshot
           if (request.action !== 'snapshot') window.driver.requests.push(request)
           switch (request.action) {
-            case 'pick': state.files = files.slice(0, state.files.length + 1); break
-            case 'add': state.files = files.slice(0, request.paths.length); break
+            case 'pick':
+            case 'add':
+              state.files = files.slice(0, request.action === 'add' ? request.paths.length : state.files.length + 1)
+              if (state.transfer.kind === 'completed') state.transfer = { kind: 'idle' }
+              break
             case 'remove': state.files = state.files.filter(f => f.id !== request.id); break
             case 'rename': state.name = request.name; break
             case 'auto': state.peers.find(p => p.id === request.id)!.auto = request.value; break
-            case 'forget': state.peers = state.peers.filter(p => p.id !== request.id); break
+            case 'forget': {
+              const peer = state.peers.find(p => p.id === request.id)!
+              peer.forgetPending = true
+              peer.auto = false
+              break
+            }
             case 'deleteReceived': {
               const entry = state.history.find(r => r.id === request.id)!
               entry.status = '已删除'; entry.deletable = false
@@ -112,27 +163,55 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}) {
             }
             case 'clear': state.history = []; break
             case 'dismiss': state.error = null; break
-            case 'cancel': state.active = null; state.busy = false; break
+            case 'cancel':
+              if (state.transfer.kind === 'running' && state.transfer.id === request.id && state.transfer.canCancel)
+                state.transfer = { kind: 'idle' }
+              break
+            case 'dismissCompletion':
+              if (state.transfer.kind === 'completed' && state.transfer.completion.id === request.id)
+                state.transfer = { kind: 'idle' }
+              break
             case 'pair':
+              if (log.enabled) {
+                log.entries.unshift({ seq: 1, time: Date.now(), level: 'info', message: '开始配对' })
+                localStorage.setItem('test-journal', JSON.stringify(log))
+              }
               state.prompt = { kind: 'code', id: 'pair', code: '123456', message: '在客厅平板上输入' }
               break
             case 'respond':
+              if (state.prompt?.id !== request.id) throw new Error('请求已失效')
               if (state.prompt?.kind === 'pin' && request.value === '001234') state.peers[2].paired = true
               state.prompt = null
               break
             case 'send':
-              state.active = {
+              state.transfer = { kind: 'running', id: 'send-' + revision, stage: '正在发送', canCancel: true, active: {
                 name: state.files[0].name, bytes: 2400000, size: 4800000,
                 peer: state.peers.find(p => p.id === request.id)!.name,
-                incoming: false, index: 1, count: state.files.length,
-              }
+                incoming: false, index: 1, count: state.files.length, phase: 'sending',
+              } }
               break
           }
-          return structuredClone(state)
+          const result = { ...structuredClone(state), revision: ++revision }
+          if (window.driver.holdAction === request.action) {
+            delete window.driver.holdAction
+            await new Promise<void>(resolve => { window.driver.releaseAction = resolve })
+          }
+          if (request.action === 'snapshot') {
+            window.driver.snapshotReads++
+            if (window.driver.failedReads > 0) {
+              window.driver.failedReads--
+              throw new Error('读取状态失败')
+            }
+            if (window.driver.holdNextSnapshot) {
+              window.driver.holdNextSnapshot = false
+              await new Promise<void>(resolve => { window.driver.releaseSnapshot = resolve })
+            }
+          }
+          return result
         },
       },
     })
-  }, { initial: { ...base, ...override }, files })
+  }, { initial: { ...base, ...override }, files, failSubscription })
   await page.goto('/')
   await page.getByRole('button', { name: /修改本机名称/ }).waitFor()
 }

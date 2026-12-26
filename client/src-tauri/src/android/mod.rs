@@ -1,7 +1,10 @@
 //! Android host. All webview actions terminate here or in the shared Rust model.
+mod direct;
 mod media;
 mod transport;
+mod wifi;
 use super::*;
+pub(super) use direct::direct_lost;
 use jni::{JNIEnv, objects::JObject, sys::jboolean};
 use std::sync::OnceLock;
 use tauri::{
@@ -69,6 +72,7 @@ pub async fn preferences(app: &AppHandle, action: &str) -> Result<Value> {
 }
 
 pub(super) struct Storage {
+    app: AppHandle,
     imports: Mutex<()>,
     root: PathBuf,
 }
@@ -76,7 +80,7 @@ pub(super) struct Storage {
 // Android's foreground service can outlive a WebView. Keep the SDK and the
 // worker process-scoped and initialize them off the main thread once plugins load.
 static HOST: OnceLock<Host> = OnceLock::new();
-fn host(app: &AppHandle) -> Result<&'static Host> {
+pub(super) fn host(app: &AppHandle) -> Result<&'static Host> {
     static START: Mutex<()> = Mutex::new(());
     if let Some(host) = HOST.get() {
         return Ok(host);
@@ -85,18 +89,21 @@ fn host(app: &AppHandle) -> Result<&'static Host> {
     if let Some(host) = HOST.get() {
         return Ok(host);
     }
-    // ShareHub and the previous Android client use Context.filesDir.
+    // ShareHub hands files to the app under Context.filesDir.
     let files = app.path().data_dir().map_err(err)?.join("files");
     fs::create_dir_all(&files).map_err(err)?;
     let root = files.canonicalize().map_err(err)?;
-    let legacy = if root.join("mercury-migrated.json").exists() {
-        Value::Null
-    } else {
-        call(app, "legacy", json!({}))?
-    };
-    let mut model = outbox::load(&root, legacy)?;
+    let name = call(app, "deviceName", json!({}))?;
+    let mut model = outbox::load(&root, name["name"].as_str().unwrap_or("Android"))?;
     let staging = root.join("mercury-staging");
-    media::recover(app, &staging)?;
+    media::recover(app, &staging, &model.db)?;
+    model
+        .db
+        .reconcile_deletions("已删除", |uri| {
+            call(app, "mediaExists", json!({"uri":uri})).ok()?["exists"].as_bool()
+        })
+        .map_err(err)?;
+    model.history = persistence::history(&model.db).map_err(err)?;
     model.foreground = transport::visible();
     let shared = Arc::new(Mutex::new(model));
     let sdk = transport::open(app, shared.clone())?;
@@ -104,6 +111,7 @@ fn host(app: &AppHandle) -> Result<&'static Host> {
         shared,
         runtime: sdk.runtime().clone(),
         state: Storage {
+            app: app.clone(),
             imports: Mutex::new(()),
             root,
         },
@@ -113,23 +121,45 @@ fn host(app: &AppHandle) -> Result<&'static Host> {
         app: app.clone(),
         staging,
     };
+    host.notify_frontend(app.clone());
     host.spawn(move |ui, peer| worker::run(ui, peer, transport))
         .map_err(err)?;
-    Ok(HOST.get_or_init(|| host))
+    let host = HOST.get_or_init(|| host);
+    // Callbacks before HOST was published only updated their atomics.
+    let mut model = host.shared.lock().unwrap();
+    model.set_foreground(transport::visible());
+    model.wake();
+    Ok(host)
 }
 
 impl Host {
-    fn shares(&self, app: &AppHandle) -> Result<()> {
+    fn read_shares(&self) -> Result<()> {
+        let _guard = self.state.imports.lock().unwrap();
         let dir = self.state.root.join("sharehub");
         if !dir.join("manifest.json").is_file() && !dir.join("mercury-import.json").is_file() {
             return Ok(());
         }
-        let _guard = self.state.imports.lock().unwrap();
-        call(app, "claimShares", json!({}))?;
+        call(&self.state.app, "claimShares", json!({}))?;
         let result = outbox::consume_shares(&self.state.root);
         let mut model = self.shared.lock().unwrap();
-        model.draft.files = outbox::records(&self.state.root)?;
+        let files = outbox::pending(&model.db, &self.state.root)?;
+        if model.draft.files != files {
+            model.journal.queue(files.len());
+            model.draft(|d| d.files = files)?;
+            if !model.busy {
+                model.completion = None;
+            }
+            model.notify_view();
+        }
         result
+    }
+    fn refresh_shares(&self) {
+        if let Err(error) = self.read_shares() {
+            let mut m = self.shared.lock().unwrap();
+            m.journal.note(Code::ImportFailed);
+            m.error = Some(error);
+            m.notify_view();
+        }
     }
     fn pick(&self, app: &AppHandle) -> Result<()> {
         let paths = app
@@ -158,7 +188,14 @@ impl Host {
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).map_err(err)?;
             let item = outbox::import(&self.state.root, &hex::encode(bytes), &name, source)?;
-            self.shared.lock().unwrap().draft.files.push(item);
+            let mut model = self.shared.lock().unwrap();
+            model.draft(|d| d.files.push(item))?;
+            let count = model.draft.files.len();
+            model.journal.queue(count);
+            if !model.busy {
+                model.completion = None;
+            }
+            model.notify_view();
         }
         Ok(())
     }
@@ -189,7 +226,14 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
         let host = host(app)?;
         let id = data["id"].as_str().unwrap_or_default();
         match action.as_str() {
-            "pick" => host.pick(app)?,
+            "pick" => {
+                if let Err(error) = host.pick(app) {
+                    let mut m = host.shared.lock().unwrap();
+                    m.journal.note(Code::ImportFailed);
+                    m.notify_view();
+                    return Err(error);
+                }
+            }
             "share" => {
                 let (uri, name, size) = host.received(id)?;
                 return Ok(Outcome::Share(
@@ -199,15 +243,19 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
             }
             "deleteReceived" => {
                 let (uri, name, size) = host.received(id)?;
+                persistence::prepare_delete(&host.shared.lock().unwrap().db, id).map_err(err)?;
                 media::delete_received(app, &uri, &name, size)?;
-                host.shared.lock().unwrap().mark_deleted(id)?;
-            }
-            "snapshot" | "foreground" => {
-                // Android activity callbacks remain authoritative while JS is suspended.
-                if let Err(e) = host.shares(app) {
-                    host.shared.lock().unwrap().error = Some(e)
+                let mut m = host.shared.lock().unwrap();
+                if let Err(error) = m.mark_deleted(id) {
+                    m.notify_view();
+                    return Err(error);
                 }
             }
+            "foreground" => {
+                // Android activity callbacks remain authoritative while JS is suspended.
+                host.refresh_shares();
+            }
+            "snapshot" => {}
             _ => return host.action(&action, data).map(Outcome::Snapshot),
         }
         Ok(Outcome::Snapshot(host.shared.lock().unwrap().snapshot()))
@@ -230,6 +278,16 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
         Err(e) => return Err(format!("分享失败：{e}")),
     }
     Ok(host.shared.lock().unwrap().snapshot())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_peerconnection_transferdemo_MainActivity_shareReady(
+    _: JNIEnv,
+    _: JObject,
+) {
+    if let Some(host) = HOST.get() {
+        tauri::async_runtime::spawn_blocking(move || host.refresh_shares());
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -11,6 +11,11 @@ use peer_platform_windows::{
 use peer_runtime::bootstrap::{P2pClientMode, WifiDirectOptions};
 use std::{sync::Arc, time::Instant};
 
+mod lan_watch;
+mod radio;
+pub(in crate::host) use lan_watch::direct_lost;
+pub(super) use lan_watch::watch_lan;
+
 pub struct SelectedLan {
     pub lease: Arc<dyn LocalInterfaceLease>,
     pub prefix: u8,
@@ -94,7 +99,8 @@ impl Station {
                 ui,
                 json!({"kind":"confirm","message":"此操作将暂时断开当前 Wi-Fi，是否继续？"}),
                 deadline,
-                &|| false,
+                None,
+                false,
             )? != "yes"
         {
             return Err(io::ErrorKind::Interrupted.into());
@@ -166,22 +172,97 @@ pub fn automatic_lan() -> Option<SelectedLan> {
                 .map(|lease| SelectedLan { lease, prefix })
         })
 }
-/// Prefer an idle hardware Wi-Fi adapter, avoiding a WLAN interruption when possible.
-pub fn automatic_adapter() -> Option<WindowsPhysicalAdapter> {
-    let states = windows_ready_wlan_interfaces().ok()?;
-    let mut devices: Vec<_> = windows_physical_adapters()
-        .ok()?
-        .into_iter()
-        .filter(|adapter| adapter.is_wifi && states.contains_key(&adapter.guid))
-        .collect();
-    devices.sort_by_key(|adapter| {
-        (
-            states[&adapter.guid] == WindowsWlanState::Connected,
-            adapter.index,
-        )
-    });
-    devices.into_iter().next()
+
+// Without a LAN the SDK requires a default route even for BLE discovery.
+// Only the role authorizer can supply an operational driver after selection.
+pub fn discovery_only() -> WifiDirectOptions {
+    use peer_platform::{WifiCapabilities, WirelessDriver, WirelessImpact, WirelessLease};
+    struct DiscoveryOnly;
+    impl WirelessDriver for DiscoveryOnly {
+        fn capabilities(&self) -> WifiCapabilities {
+            WifiCapabilities::default()
+        }
+        fn preflight(&self, _: &WirelessPlan) -> Result<WirelessImpact> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn prepare(&self, _: &WirelessAttempt, _: &WirelessPlan) -> Result<Arc<dyn WirelessLease>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+    WifiDirectOptions::new(Arc::new(DiscoveryOnly))
 }
+
+pub(in crate::host) enum DirectAdapter {
+    Ready(WindowsPhysicalAdapter),
+    Off,
+    Unavailable,
+}
+
+const WIFI_OFF: &str =
+    "电脑的 Wi-Fi 已关闭，无法使用 Wi-Fi Direct。请在 Windows 设置中开启 Wi-Fi 后重试。";
+const WIFI_UNAVAILABLE: &str = "电脑的无线网卡暂不可用，请检查 Wi-Fi 是否已开启后重试。";
+
+impl DirectAdapter {
+    pub fn for_handoff(&self) -> Result<&WindowsPhysicalAdapter> {
+        match self {
+            Self::Ready(device) => Ok(device),
+            Self::Off => Err(io::Error::new(io::ErrorKind::NetworkDown, WIFI_OFF)),
+            Self::Unavailable => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                WIFI_UNAVAILABLE,
+            )),
+        }
+    }
+
+    pub fn connection_issue(&self, error: &peer_runtime::Error) -> Option<&'static str> {
+        use peer_runtime::Error;
+        // The switch can change while pairing or joining the group. Don't
+        // reinterpret a refusal, a cancelled prompt or a bad pairing code.
+        let network_failure = match error.root_cause() {
+            Error::Io(e) => e.kind() != io::ErrorKind::Interrupted,
+            Error::Timeout | Error::Disconnected => true,
+            _ => false,
+        };
+        if !network_failure {
+            return None;
+        }
+        match self {
+            Self::Off => Some(WIFI_OFF),
+            Self::Unavailable => Some(WIFI_UNAVAILABLE),
+            Self::Ready(device) => radio::is_off(device.guid).then_some(WIFI_OFF),
+        }
+    }
+}
+
+pub fn automatic_adapter() -> DirectAdapter {
+    let states = windows_ready_wlan_interfaces().unwrap_or_default();
+    select_adapter(
+        windows_physical_adapters().unwrap_or_default(),
+        &states,
+        radio::is_off,
+    )
+}
+
+fn select_adapter(
+    devices: Vec<WindowsPhysicalAdapter>,
+    states: &std::collections::BTreeMap<[u8; 16], WindowsWlanState>,
+    is_off: impl Fn([u8; 16]) -> bool,
+) -> DirectAdapter {
+    let mut fallback = DirectAdapter::Unavailable;
+    let selected = devices
+        .into_iter()
+        .filter(|a| a.is_wifi)
+        .filter(|device| {
+            if is_off(device.guid) {
+                fallback = DirectAdapter::Off;
+                return false;
+            }
+            states.contains_key(&device.guid)
+        })
+        .min_by_key(|a| (states[&a.guid] == WindowsWlanState::Connected, a.index));
+    selected.map_or(fallback, DirectAdapter::Ready)
+}
+
 pub fn automatic_go(
     platform: &WindowsPlatform,
     adapter: &WindowsPhysicalAdapter,
@@ -192,4 +273,64 @@ pub fn automatic_go(
         WifiRole::P2pGo,
         false,
     )?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_runtime::Error;
+    use std::collections::BTreeMap;
+
+    fn wifi(id: u8) -> WindowsPhysicalAdapter {
+        WindowsPhysicalAdapter {
+            name: String::new(),
+            index: id.into(),
+            guid: [id; 16],
+            is_wifi: true,
+        }
+    }
+
+    #[test]
+    fn wired_lan_does_not_hide_a_disabled_direct_adapter() {
+        let ethernet = WindowsPhysicalAdapter {
+            is_wifi: false,
+            ..wifi(1)
+        };
+        // An off adapter can also disappear from the SDK's ready list.
+        for states in [
+            BTreeMap::new(),
+            BTreeMap::from([([2; 16], WindowsWlanState::Disconnected)]),
+        ] {
+            let adapter =
+                select_adapter(vec![ethernet.clone(), wifi(2)], &states, |id| id == [2; 16]);
+            let error = Error::Io(adapter.for_handoff().unwrap_err());
+            assert_eq!(adapter.connection_issue(&error), Some(WIFI_OFF));
+            assert_eq!(adapter.connection_issue(&Error::Cancelled), None);
+            assert_eq!(
+                adapter.connection_issue(&Error::Rejected {
+                    code: 1,
+                    message: String::new()
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_idle_wifi_but_never_prefers_an_off_adapter() {
+        let states = BTreeMap::from([
+            ([1; 16], WindowsWlanState::Disconnected),
+            ([2; 16], WindowsWlanState::Connected),
+        ]);
+        for (off, expected) in [(false, 1), (true, 2)] {
+            let adapter =
+                select_adapter(vec![wifi(1), wifi(2)], &states, |id| off && id == [1; 16]);
+            assert_eq!(adapter.for_handoff().unwrap().index, expected);
+        }
+        let missing = select_adapter(vec![wifi(3)], &states, |_| false);
+        assert_eq!(
+            missing.connection_issue(&Error::Disconnected),
+            Some(WIFI_UNAVAILABLE)
+        );
+    }
 }

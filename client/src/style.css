@@ -331,8 +331,17 @@ input:focus { border-bottom-color: var(--accent); }
 .preferences .option[aria-checked=true] span { background: var(--ok-ink); }
 .pref-detail { color: var(--soft); padding-bottom: 14px; font-size: .91rem; }
 .grant { margin: 0 0 10px auto; background: var(--ink); color: var(--paper); border-radius: 24px; padding-inline: 18px; }
-.log { overflow: auto; max-height: 32vh; }
-.log li { padding: 6px 0; color: var(--ink); }
+.log-tools { display: flex; gap: 12px; align-items: center; }
+.log-tools button:first-child { margin-right: auto; }
+.log-tools [aria-pressed=true] { color: var(--accent); font-weight: 600; }
+.log { overflow: auto; max-height: 36vh; overscroll-behavior: contain; }
+.log li { padding: 10px 0; color: var(--ink); border-top: 1px solid var(--line); }
+.log li > div { display: flex; align-items: center; justify-content: space-between; }
+.log small { display: block; color: var(--soft); }
+.log pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .8rem/1.5 var(--mono); user-select: text; }
+.log strong { font-size: .8rem; color: var(--soft); }
+.log [data-level=success] strong { color: var(--ok-ink); }
+.log [data-level=warning] strong, .log [data-level=error] strong { color: var(--accent); }
 .log time { display: inline-block; font: .84rem var(--mono); margin-right: 14px; color: var(--soft); }
 .surface > .notice {
   position: absolute;

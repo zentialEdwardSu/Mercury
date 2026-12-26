@@ -1,10 +1,30 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { logAction, logChanges } from './diagnostics'
 import type { Action, Dispatch, Snapshot } from './model'
 
 type Update = (next: Snapshot, previous: Snapshot | undefined) => void
+type ViewSnapshot = Snapshot & { revision: number }
+
+// Only registration and background synchronization can be retried safely.
+// A late subscription must release its own listener after its deadline.
+function syncDeadline<T>(request: Promise<T>, disposeLate?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let expired = false
+    const timer = window.setTimeout(() => {
+      expired = true
+      reject(new Error('状态同步超时，请重试'))
+    }, 5_000)
+    request.then(value => {
+      window.clearTimeout(timer)
+      if (expired) disposeLate?.(value)
+      else resolve(value)
+    }, error => {
+      window.clearTimeout(timer)
+      reject(error)
+    })
+  })
+}
 
 function errorText(error: unknown) {
   if (typeof error === 'string' && error.trim()) return error
@@ -18,49 +38,60 @@ export function useMercury(onUpdate: Update) {
   const [dragging, setDragging] = useState(false)
   const [working, setWorking] = useState(false)
   const pending = useRef(new Set<string>())
-  const latest = useRef<Snapshot | undefined>(undefined)
+  const pendingResponses = useRef(new Set<string>())
+  const latest = useRef<ViewSnapshot | undefined>(undefined)
   const sequence = useRef(0)
   const applied = useRef(0)
-  const pollError = useRef(false)
+  const refreshError = useRef(false)
+  const retrySync = useRef<() => void>(() => {})
 
   const dispatch: Dispatch = useCallback(async ({ action, ...data }: Action) => {
-    const locked = pending.current
     const background = action === 'snapshot' || action === 'foreground'
-    // Sending or pairing may take more than one poll. Keep the prompt and
-    // cancel paths available, but never submit a second copy of an action.
-    if (!background && locked.has(action)) return false
+    // An outstanding reply belongs to its prompt or operation. It cannot
+    // prevent responding to a different one that arrived in the meantime.
+    const scoped = action === 'respond' || action === 'cancel' || action === 'dismissCompletion'
+    const locked = scoped ? pendingResponses.current : pending.current
+    const id = 'id' in data ? data.id : ''
+    const key = scoped ? action + '/' + id : action
+    if (!background && locked.has(key)) return false
     if (!background) {
-      locked.add(action)
-      setWorking(true)
+      locked.add(key)
+      refreshError.current = false
+      if (!scoped) setWorking(true)
       setFailure('')
     }
     const ticket = ++sequence.current
     try {
-      const next = await invoke<Snapshot>('mercury', { action, data })
-      if (ticket > applied.current) {
-        applied.current = ticket
-        if (pollError.current) {
+      const request = invoke<ViewSnapshot>('mercury', { action, data })
+      const next = await (background ? syncDeadline(request) : request)
+      if (next.revision > (latest.current?.revision ?? -1)) {
+        applied.current = Math.max(ticket, applied.current)
+        if (refreshError.current) {
           setFailure('')
-          pollError.current = false
+          refreshError.current = false
         }
-        logChanges(next, latest.current)
         onUpdate(next, latest.current)
         latest.current = next
         setSnapshot(next)
+        if (next.prompt || next.transfer.kind === 'running') setDragging(false)
       }
-      logAction(action, false)
-      return !next.error
+      return true
     } catch (error) {
-      logAction(action, true)
-      if (!background || ticket > applied.current) {
-        pollError.current = background
+      const current = latest.current
+      const view = current?.transfer
+      const relevant = action === 'respond' ? current?.prompt?.id === id
+        : action === 'cancel' ? view?.kind === 'running' && view.id === id
+        : action === 'dismissCompletion' ? view?.kind === 'completed' && view.completion.id === id
+        : !background || ticket > applied.current
+      if (relevant) {
+        refreshError.current = background
         setFailure(errorText(error))
       }
       return false
     } finally {
       if (!background) {
-        locked.delete(action)
-        setWorking(locked.size > 0)
+        locked.delete(key)
+        if (!scoped) setWorking(locked.size > 0)
       }
     }
   }, [onUpdate])
@@ -70,28 +101,83 @@ export function useMercury(onUpdate: Update) {
       setFailure('请在 Mercury 应用中打开')
       return
     }
-    let polling = false
-    function poll() {
-      if (document.hidden || polling) return
-      polling = true
-      void dispatch({ action: 'snapshot' }).finally(() => { polling = false })
-    }
-    function visibility() {
-      setDragging(false)
-      void dispatch({ action: 'foreground', value: !document.hidden })
-    }
-    visibility()
-    let last = 0
-    const timer = window.setInterval(() => {
-      if (latest.current?.busy || latest.current?.active || performance.now() - last >= 500) {
-        last = performance.now()
-        poll()
+    let stopped = false
+    let unsubscribe: (() => void) | undefined
+    let syncing = false
+    let visibilityPending = true
+    let pendingRevision = -1
+    let timer: number | undefined
+    let failures = 0
+    const backoff = [150, 500, 1500]
+
+    // Subscribe before the first read. A notification can arrive during
+    // registration, a foreground change or a read, including the final one.
+    async function sync() {
+      if (stopped || syncing || timer !== undefined) return
+      syncing = true
+      try {
+        if (!unsubscribe) {
+          const listener = getCurrentWebview().listen<number>('mercury-change', ({ payload }) => {
+            pendingRevision = Math.max(pendingRevision, payload)
+            void sync()
+          })
+          unsubscribe = await syncDeadline(listener, unlisten => unlisten())
+          if (stopped) return unsubscribe()
+        }
+        while (!stopped) {
+          if (visibilityPending) {
+            visibilityPending = false
+            if (!await dispatch({ action: 'foreground', value: !document.hidden })) {
+              visibilityPending = true
+              break
+            }
+          } else if (!document.hidden && pendingRevision > (latest.current?.revision ?? -1)) {
+            if (!await dispatch({ action: 'snapshot' })) break
+          } else {
+            failures = 0
+            return
+          }
+        }
+      } catch {
+        if (!stopped) {
+          refreshError.current = true
+          setFailure('无法接收状态更新')
+        }
+      } finally {
+        syncing = false
       }
-    }, 180)
+      // Only retry failed IPC. A healthy subscription has no polling timer.
+      if (!stopped && failures < backoff.length) {
+        timer = window.setTimeout(() => {
+          timer = undefined
+          void sync()
+        }, backoff[failures++])
+      }
+    }
+
+    function visibility() {
+      window.clearTimeout(timer)
+      timer = undefined
+      failures = 0
+      visibilityPending = true
+      setDragging(false)
+      void sync()
+    }
+
+    function focus() {
+      if (!document.hidden) visibility()
+    }
+
+    retrySync.current = visibility
+    void sync()
     document.addEventListener('visibilitychange', visibility)
+    window.addEventListener('focus', focus)
     return () => {
-      window.clearInterval(timer)
+      stopped = true
+      window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', visibility)
+      window.removeEventListener('focus', focus)
+      unsubscribe?.()
     }
   }, [dispatch])
 
@@ -101,8 +187,9 @@ export function useMercury(onUpdate: Update) {
     let stopped = false
     const unsubscribe = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (stopped) return
-      const available = !latest.current?.prompt && !latest.current?.active &&
-        !latest.current?.busy && !document.querySelector('dialog[open]')
+      const current = latest.current
+      const available = !!current && !current.prompt && current.transfer.kind !== 'running' &&
+        !document.querySelector('dialog[open]')
       setDragging(available && (payload.type === 'enter' || payload.type === 'over'))
       if (available && payload.type === 'drop' && payload.paths.length) {
         void dispatch({ action: 'add', paths: payload.paths })
@@ -118,7 +205,8 @@ export function useMercury(onUpdate: Update) {
 
   function dismiss() {
     setFailure('')
-    if (snapshot?.error) void dispatch({ action: 'dismiss' })
+    if (refreshError.current || !snapshot) retrySync.current()
+    else if (snapshot.error) void dispatch({ action: 'dismiss' })
   }
 
   return { snapshot, dispatch, error: failure || snapshot?.error, dismiss, working, dragging }

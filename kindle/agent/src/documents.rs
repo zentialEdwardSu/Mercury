@@ -1,5 +1,8 @@
-use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use demo_core::database::{
+    SqliteStore,
+    sql::{self, params},
+};
+use std::os::unix::fs::MetadataExt;
 use std::{fs::File, io, os::fd::OwnedFd, path::Path};
 
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
@@ -35,7 +38,7 @@ pub struct Page<'a> {
 
 // Keep only validated path components and file identity between sends.
 // A retry always opens a new handle at offset zero, rooted at documents.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Item {
     pub folder: Vec<String>,
     pub name: String,
@@ -101,44 +104,72 @@ pub struct Draft {
     pub revision: u64,
 }
 impl Draft {
-    pub fn load(home: &Path) -> io::Result<Self> {
-        use std::io::Read;
-        let f = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(home.join("outbox.json"))
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
-        let mut bytes = Vec::new();
-        f.take(600_000).read_to_end(&mut bytes)?;
-        let items: Vec<Item> = serde_json::from_slice(&bytes)?;
+    pub fn load(db: &SqliteStore) -> io::Result<Self> {
+        let items: Vec<Item> = db.read(|db| {
+            db.prepare(
+                "SELECT path,name,device,inode,size,modified,nanos
+            FROM draft ORDER BY position LIMIT 65",
+            )?
+            .query_map([], |row| {
+                let path: String = row.get(0)?;
+                Ok(Item {
+                    folder: if path.is_empty() {
+                        vec![]
+                    } else {
+                        path.split('/').map(str::to_owned).collect()
+                    },
+                    name: row.get(1)?,
+                    dev: row.get::<_, i64>(2)? as u64,
+                    inode: row.get::<_, i64>(3)? as u64,
+                    size: row.get(4)?,
+                    modified: (row.get(5)?, row.get(6)?),
+                })
+            })?
+            .collect()
+        })?;
         if items.len() > 64 || !items.iter().all(Item::valid) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Self { items, revision: 0 })
     }
-    fn save(&mut self, home: &Path, items: Vec<Item>) -> io::Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(home)?;
-        serde_json::to_writer(&mut tmp, &items)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(home.join("outbox.json")).map_err(|e| e.error)?;
+
+    pub(crate) fn write(tx: &sql::Transaction<'_>, items: &[Item]) -> sql::Result<()> {
+        tx.execute("DELETE FROM draft", [])?;
+        let mut insert = tx.prepare(
+            "INSERT INTO draft(position,path,name,device,inode,size,modified,nanos)
+            VALUES(?,?,?,?,?,?,?,?)",
+        )?;
+        for (pos, item) in items.iter().enumerate() {
+            insert.execute(params![
+                pos,
+                item.folder.join("/"),
+                item.name,
+                item.dev as i64,
+                item.inode as i64,
+                item.size,
+                item.modified.0,
+                item.modified.1
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, db: &SqliteStore, items: Vec<Item>) -> io::Result<()> {
+        db.write(|tx| Self::write(tx, &items))?;
         self.items = items;
         self.revision += 1;
-        File::open(home)?.sync_all()
+        Ok(())
     }
     pub fn index(&self, folder: &[String], name: &str) -> Option<usize> {
         self.items
             .iter()
             .position(|i| i.name == name && i.folder == folder)
     }
-    pub fn toggle(&mut self, home: &Path, browser: &Browser, row: u64) -> io::Result<bool> {
+    pub fn toggle(&mut self, db: &SqliteStore, browser: &Browser, row: u64) -> io::Result<bool> {
         let folder = browser.folder();
         let (name, file) = browser.book(row)?;
         if let Some(index) = self.index(&folder, &name) {
-            self.remove(home, index)?;
+            self.remove(db, index)?;
             return Ok(false);
         }
         if self.items.len() >= 64 {
@@ -146,16 +177,16 @@ impl Draft {
         }
         let mut list = self.items.clone();
         list.push(Item::capture(folder, name, &file)?);
-        self.save(home, list)?;
+        self.save(db, list)?;
         Ok(true)
     }
-    pub fn remove(&mut self, home: &Path, index: usize) -> io::Result<()> {
+    pub fn remove(&mut self, db: &SqliteStore, index: usize) -> io::Result<()> {
         if index >= self.items.len() {
             return Err(io::ErrorKind::NotFound.into());
         }
         let mut list = self.items.clone();
         list.remove(index);
-        self.save(home, list)
+        self.save(db, list)
     }
 }
 
@@ -211,7 +242,16 @@ impl Inbox {
         Ok((selected, pages, entries))
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, root: &Path, id: u64) -> io::Result<(String, u64, String)> {
+        self.remove_with(root, id, |_, _, _| Ok(()))
+    }
+    pub fn remove_with(
+        &mut self,
+        root: &Path,
+        id: u64,
+        prepare: impl FnOnce(&str, u64, &str) -> io::Result<()>,
+    ) -> io::Result<(String, u64, String)> {
         let mut browser = Browser::open(root)?;
         browser.rows = std::mem::take(&mut self.visible);
         let (name, file) = browser.book(id)?;
@@ -223,6 +263,8 @@ impl Inbox {
             .stat;
         let parent = &browser.stack[0].fd;
         let meta = file.metadata()?;
+        let stamp = format!("{:?}", meta.modified()?);
+        prepare(&name, meta.len(), &stamp)?;
         let current = fs::statat(parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(current.st_mode) != FileType::RegularFile
             || current.st_dev != expected.st_dev
@@ -235,7 +277,6 @@ impl Inbox {
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let stamp = format!("{:?}", meta.modified()?);
         fs::unlinkat(parent, name.as_str(), AtFlags::empty())?;
         Ok((name, meta.len(), stamp))
     }
@@ -501,23 +542,25 @@ mod tests {
             std::fs::write(root.join(dir).join("same.txt"), b"original").unwrap();
         }
         let mut b = Browser::open(root).unwrap();
-        let mut d = Draft::load(root).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let db = SqliteStore::open(state.path()).unwrap();
+        let mut d = Draft::load(&db).unwrap();
         for dir in ["a", "b"] {
             let p = b.page(0).unwrap();
             assert_eq!(p.rows.len(), 2);
             let folder = p.rows.iter().find(|r| r.name == dir).unwrap().id;
             b.enter(folder).unwrap();
             let row = b.page(0).unwrap().rows[0].id;
-            assert!(d.toggle(root, &b, row).unwrap());
+            assert!(d.toggle(&db, &b, row).unwrap());
             b.up();
         }
-        let mut d = Draft::load(root).unwrap();
+        let mut d = Draft::load(&db).unwrap();
         assert_eq!(d.items.len(), 2);
         assert!(d.items[1].open(&b).is_ok());
-        d.remove(root, 0).unwrap();
+        d.remove(&db, 0).unwrap();
         std::fs::rename(root.join("b"), root.join("old")).unwrap();
         symlink("old", root.join("b")).unwrap();
-        let d = Draft::load(root).unwrap();
+        let d = Draft::load(&db).unwrap();
         assert_eq!(d.items.len(), 1);
         assert_eq!(d.items[0].folder, ["b"]);
         assert!(d.items[0].open(&b).is_err());

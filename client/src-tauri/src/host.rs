@@ -5,22 +5,27 @@ pub(crate) mod android;
 #[cfg(windows)]
 #[path = "desktop/mod.rs"]
 pub(crate) mod desktop;
+#[path = "diagnostics.rs"]
+pub(crate) mod diagnostics;
 #[cfg(any(target_os = "android", test))]
 #[path = "outbox.rs"]
 mod outbox;
 #[path = "worker.rs"]
 mod worker;
+use diagnostics::{Code, Journal, Metrics};
 use peer_runtime::PeerRuntime;
-use serde::{Deserialize, Serialize};
+#[path = "persistence.rs"]
+mod persistence;
+use demo_core::database::{DeviceSettings as Preference, DeviceStore, SqliteStore};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tauri::{Emitter, EventTarget};
 
 #[cfg(target_os = "android")]
 use android::Storage;
@@ -36,6 +41,23 @@ struct Host {
     runtime: PeerRuntime,
 }
 impl Host {
+    fn notify_frontend(&self, app: tauri::AppHandle) {
+        let mut logs = self.shared.lock().unwrap().journal.changed.subscribe();
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while logs.changed().await.is_ok() {
+                let _ = handle.emit_to(EventTarget::webview("main"), "mercury-log", ());
+            }
+        });
+        let mut changes = self.shared.lock().unwrap().view_changed.subscribe();
+        tauri::async_runtime::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let revision = *changes.borrow_and_update();
+                let _ = app.emit_to(EventTarget::webview("main"), "mercury-change", revision);
+            }
+        });
+    }
+
     fn spawn(
         &self,
         run: impl FnOnce(Shared, PeerRuntime) + Send + 'static,
@@ -48,7 +70,16 @@ impl Host {
     }
     fn action(&self, action: &str, data: Value) -> Result<Value> {
         let mut model = self.shared.lock().unwrap();
-        model.act(action, data, &self.runtime)?;
+        if let Err(error) = model.act(action, data, &self.runtime) {
+            // An action may have changed the model before a persistence error.
+            model.notify_view();
+            return Err(error);
+        }
+        if !matches!(action, "snapshot" | "foreground") {
+            // A delayed command reply must not be the only way the WebView
+            // can learn that a prompt or completion has been consumed.
+            model.notify_view();
+        }
         Ok(model.snapshot())
     }
 }
@@ -71,14 +102,7 @@ fn id() -> String {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
 }
-#[derive(Default, Serialize, Deserialize, Clone)]
-#[serde(default)]
-struct Preference {
-    broadcast: String,
-    automatic: bool,
-    platform: String,
-}
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq)]
 struct Item {
     id: String,
     path: PathBuf,
@@ -117,32 +141,28 @@ fn modified(m: &fs::Metadata) -> u64 {
         .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |v| v.as_millis() as u64)
 }
-#[derive(Default, Serialize, Deserialize, Clone)]
+#[derive(Default, Clone)]
 struct Draft {
     name: String,
     files: Vec<Item>,
-}
-fn read<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> io::Result<T> {
-    match fs::read(path) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(e),
-    }
-}
-fn save(path: PathBuf, data: &impl Serialize) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(err)?;
-    serde_json::to_writer(&mut tmp, data).map_err(err)?;
-    tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(path).map_err(err)?;
-    Ok(())
 }
 fn valid(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 48 && !name.chars().any(demo_core::book::invisible)
 }
 struct Model {
+    journal: Journal,
+    changed: tokio::sync::watch::Sender<()>,
+    view_changed: tokio::sync::watch::Sender<u64>,
+    #[cfg(all(test, windows))]
+    probe_lan: Option<peer_runtime::ConnectedPeer>,
+    view_revision: u64,
+    wake_blocking: Arc<Condvar>,
+    #[cfg(any(test, target_os = "android"))]
     root: PathBuf,
+    db: SqliteStore,
     draft: Draft,
     preferences: BTreeMap<String, Preference>,
+    forget: demo_core::ForgetQueue,
     history: Vec<Value>,
     #[cfg(windows)]
     open_after: bool,
@@ -157,12 +177,19 @@ struct Model {
     attention: Option<tauri::AppHandle>,
     restart: bool,
     request: Option<(String, bool)>,
+    recovery: demo_core::Recovery,
+    reconnect: Option<worker::Reconnect>,
     cancel: bool,
     busy: bool,
+    closing: bool,
+    #[cfg(target_os = "android")]
+    wifi_issue: Option<String>,
+    operation_id: String,
     prompt_generation: u64,
     prompt: Option<Value>,
     response: Option<String>,
     active: Option<Value>,
+    completion: Option<Value>,
     error: Option<String>,
 }
 impl Model {
@@ -177,24 +204,28 @@ impl Model {
         )
     }
     fn load_named(root: &Path, fallback: String) -> io::Result<Self> {
-        let mut draft: Draft = read(root.join("mercury-draft.json"))?;
-        if !valid(&draft.name) {
-            draft.name = fallback;
-            save(root.join("mercury-draft.json"), &draft).map_err(io::Error::other)?;
-        }
-        let history=fs::read_to_string(root.join("mercury-history.jsonl")).unwrap_or_default().lines().rev()
-            .filter_map(|line|serde_json::from_str::<Value>(line).ok()).map(|v|{
-                if v.get("incoming").is_some(){return v}
-                let incoming=v["direction"]=="Received";
-                let status=match v["result"].as_str(){Some("Saved") if incoming=>"已接收",Some("Saved")=>"已发送",Some("Rejected")=>"已拒绝",_=>"未完成"};
-                json!({"id":id(),"name":v["name"],"size":v["size"],"peer":v["remote"],"incoming":incoming,
-                      "time":v["time"].as_u64().unwrap_or(0)*1000,"status":status})
-            }).collect();
+        let db = SqliteStore::open(root)?;
+        #[cfg(windows)]
+        db.reconcile_deletions("已删除", |location| {
+            demo_core::database::file_exists(Path::new(location))
+        })?;
+        let mut draft = persistence::draft(&db, fallback)?;
+        let history = persistence::history(&db)?;
+        let suppressed = persistence::cleanup(&db)?;
+        draft.files.retain(|item| !suppressed.contains(&item.id));
         Ok(Self {
+            journal: Journal::open(db.clone())?,
+            db: db.clone(),
+            changed: tokio::sync::watch::channel(()).0,
+            view_changed: tokio::sync::watch::channel(0).0,
+            view_revision: 0,
+            wake_blocking: Arc::default(),
+            #[cfg(any(test, target_os = "android"))]
             root: root.into(),
             draft,
             history,
-            preferences: read(root.join("mercury-devices.json"))?,
+            preferences: db.devices()?,
+            forget: demo_core::ForgetQueue::with_store(Arc::new(db.clone()))?,
             stopping: false,
             foreground: true,
             #[cfg(windows)]
@@ -202,47 +233,77 @@ impl Model {
             #[cfg(windows)]
             attention: None,
             #[cfg(windows)]
-            open_after: read(root.join("mercury-open-folder.json"))?,
+            open_after: db.get("open_after")?.unwrap_or(false),
             stage: "正在查找设备",
             last_seen: BTreeMap::new(),
             peers: vec![],
             restart: false,
             request: None,
+            recovery: demo_core::Recovery::default(),
+            reconnect: None,
             cancel: false,
             busy: false,
+            closing: false,
+            #[cfg(target_os = "android")]
+            wifi_issue: None,
+            operation_id: id(),
             prompt_generation: 0,
             prompt: None,
             response: None,
             active: None,
+            completion: None,
+            #[cfg(all(test, windows))]
+            probe_lan: None,
             error: None,
         })
     }
-    fn persist_prefs(&self) -> Result<()> {
-        save(self.root.join("mercury-devices.json"), &self.preferences)
+    fn persist_pref(&self, id: &str) -> Result<()> {
+        self.db.put_device(id, &self.preferences[id]).map_err(err)
     }
     fn draft(&mut self, change: impl FnOnce(&mut Draft)) -> Result<()> {
         let mut draft = self.draft.clone();
         change(&mut draft);
-        // Android's durable queue is the private outbox itself, including
-        // files staged by earlier releases. Never restore paths from JSON.
-        #[cfg(target_os = "android")]
-        if self.draft.name != draft.name {
-            save(
-                self.root.join("mercury-draft.json"),
-                &Draft {
-                    name: draft.name.clone(),
-                    files: vec![],
-                },
-            )?;
-        }
-        #[cfg(windows)]
-        save(self.root.join("mercury-draft.json"), &draft)?;
+        persistence::save_draft(&self.db, &draft).map_err(err)?;
         self.draft = draft;
         Ok(())
     }
     fn history(&mut self, name: &str, size: u64, peer: &str, incoming: bool, status: &str) {
         let value = json!({"id":id(),"time":millis(),"name":name,"size":size,"peer":peer,"incoming":incoming,"status":status});
         self.append(value);
+    }
+    fn sent(&mut self, item: &Item, peer: &str) {
+        let receipt = json!({"id":id(),"time":millis(),"name":item.name,"size":item.size,
+            "peer":peer,"incoming":false,"status":"已发送"});
+        let saved = persistence::append(
+            &self.db,
+            &receipt,
+            Some(persistence::Completion::Sent(&item.id)),
+        );
+        self.draft.files.retain(|file| file.id != item.id);
+        if saved.is_err() {
+            // Preserve evidence of a confirmed send if only the draft write failed.
+            let fallback = persistence::append(
+                &self.db,
+                &receipt,
+                Some(persistence::Completion::Suppress(&item.id)),
+            );
+            self.journal.note(Code::QueueFailed);
+            self.error = Some(
+                if fallback.is_err() {
+                    "文件已发送，回执未保存，请勿重复发送"
+                } else {
+                    "文件已发送，无法更新待发清单"
+                }
+                .into(),
+            );
+        } else {
+            #[cfg(target_os = "android")]
+            if outbox::finish_cleanup(&self.db, &self.root, item).is_err() {
+                self.journal.note(Code::QueueFailed);
+                self.error = Some("文件已发送，待清理本地副本".into());
+            }
+        }
+        self.remember(receipt);
     }
     fn published(&mut self, p: demo_core::Publication, peer: &str) {
         self.append(json!({"id":id(),"time":millis(),"name":p.name,"size":p.size,
@@ -254,39 +315,65 @@ impl Model {
             .iter_mut()
             .find(|r| r["id"] == target && r["incoming"] == true)
             .ok_or("收件记录不存在")?;
+        persistence::mark_deleted(&self.db, target).map_err(err)?;
         if let Some(record) = item.as_object_mut() {
+            record.remove("stamp");
             record.remove("uri");
             record.remove("shareable");
         }
         item["deletable"] = false.into();
         item["status"] = "已删除".into();
-        self.rewrite_history()
-    }
-    fn rewrite_history(&self) -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.root).map_err(err)?;
-        for record in self.history.iter().rev() {
-            writeln!(tmp, "{record}").map_err(err)?;
-        }
-        tmp.as_file().sync_data().map_err(err)?;
-        tmp.persist(self.root.join("mercury-history.jsonl"))
-            .map_err(err)?;
         Ok(())
     }
+    fn complete_transfer(&mut self, name: &str, peer: &str, incoming: bool, count: usize) {
+        self.journal.record(
+            if incoming {
+                Code::ReceiveDone
+            } else {
+                Code::SendDone
+            },
+            Metrics {
+                count: Some(count as u64),
+                ..Default::default()
+            },
+        );
+        let name = if count > 1 {
+            format!("{count} 个文件")
+        } else {
+            name.into()
+        };
+        self.completion = Some(json!({"id":id(),"name":name,"peer":peer,"incoming":incoming}));
+    }
     fn append(&mut self, value: Value) {
-        let written = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("mercury-history.jsonl"))
-            .and_then(|mut f| {
-                writeln!(f, "{value}")?;
-                f.sync_data()
-            });
-        if written.is_err() {
+        if persistence::append(&self.db, &value, None).is_err() {
+            self.journal.note(Code::History);
             self.error = Some("无法保存记录".into());
         }
+        self.remember(value);
+    }
+    fn remember(&mut self, value: Value) {
+        let code = match value["status"].as_str() {
+            Some("已发送") => Code::Sent,
+            Some("已接收") => Code::Saved,
+            Some("已取消") => Code::Cancelled,
+            Some("已拒绝") => Code::Rejected,
+            Some("保存结果未知") => Code::Unknown,
+            Some("对方已保存，回执异常") => Code::Teardown,
+            _ => Code::Failed,
+        };
+        let mut metrics = self
+            .active
+            .as_ref()
+            .map(Metrics::active)
+            .unwrap_or_default();
+        metrics.size = value["size"].as_u64();
+        self.journal.record(code, metrics);
         self.history.insert(0, value);
     }
-    fn snapshot(&self) -> Value {
+    fn snapshot(&mut self) -> Value {
+        // Order replies by the point where the host reads the model. IPC
+        // replies can reach the webview in a different order.
+        self.view_revision += 1;
         let files: Vec<_> = self
             .draft
             .files
@@ -306,8 +393,62 @@ impl Model {
                 v
             })
             .collect();
-        json!({"stage":self.stage,"android":cfg!(target_os="android"),"name":self.draft.name,"files":files,"peers":self.peers,"history":history,
-            "active":self.active,"prompt":self.prompt,"busy":self.busy,"error":self.error})
+        // Only one view of the exchange is valid at a time. A saved item in
+        // the history is not a receipt for a batch that is still running.
+        let transfer = if self.busy {
+            json!({"kind":"running","id":self.operation_id,"stage":self.stage,
+                "active":self.active.as_ref().filter(|_| !self.closing),"canCancel":self.can_cancel()})
+        } else if let Some(receipt) = &self.completion {
+            json!({"kind":"completed","completion":receipt})
+        } else {
+            json!({"kind":"idle"})
+        };
+        json!({"revision":self.view_revision,"transfer":transfer,"android":cfg!(target_os="android"),
+            "name":self.draft.name,"files":files,"peers":self.peers,"history":history,
+            "prompt":self.prompt,"error":self.error})
+    }
+
+    fn notify_view(&mut self) {
+        self.view_revision += 1;
+        self.view_changed.send_replace(self.view_revision);
+    }
+
+    fn set_stage(&mut self, stage: &'static str) {
+        if self.stage != stage {
+            self.stage = stage;
+            self.notify_view();
+        }
+    }
+    fn begin_operation(&mut self) {
+        self.journal.begin();
+        self.operation_id = id();
+        self.busy = true;
+        self.closing = false;
+        self.completion = None;
+        self.error = None;
+    }
+    fn can_cancel(&self) -> bool {
+        self.busy && !self.cancel && !self.stopping && !self.closing
+    }
+    fn close_operation(&mut self) {
+        // A request queued during receipt drain and a pending retry still
+        // belong to live operations. Only retire the finished exchange.
+        if self.busy && !self.closing && self.request.is_none() && self.reconnect.is_none() {
+            self.closing = true;
+            self.journal.note(Code::Closing);
+            self.stage = "正在关闭连接";
+            self.prompt_generation += 1;
+            self.prompt = None;
+            self.response = None;
+            self.wake();
+            self.notify_view();
+        }
+    }
+    // UI actions and native lifecycle callbacks update predicates under the
+    // same mutex. Wake both the async worker and synchronous SDK callbacks.
+    fn wake(&self) {
+        self.changed.send_replace(());
+        self.wake_blocking.notify_all();
     }
     fn set_foreground(&mut self, visible: bool) {
         // WebView visibility events may arrive after WM_CLOSE.
@@ -325,6 +466,8 @@ impl Model {
                 self.response = Some("no".into());
             }
             self.restart = true;
+            self.wake();
+            self.notify_view();
         }
     }
     #[cfg(windows)]
@@ -343,13 +486,19 @@ impl Model {
             desktop::tray::pending(app, p["id"].as_str().unwrap().to_owned());
         }
         self.prompt = Some(p);
+        self.wake();
+        self.notify_view();
     }
     #[cfg(windows)]
     fn add(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         let items = paths
             .into_iter()
             .map(Item::new)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .inspect_err(|_| self.journal.note(Code::ImportFailed))?;
         self.draft(|d| {
             for item in items {
                 if let Some(old) = d.files.iter_mut().find(|old| old.path == item.path) {
@@ -358,13 +507,26 @@ impl Model {
                     d.files.push(item)
                 }
             }
-        })
+        })?;
+        self.journal.queue(self.draft.files.len());
+        if !self.busy {
+            self.completion = None;
+        }
+        Ok(())
     }
     fn remove(&mut self, target: &str) -> Result<()> {
         #[cfg(target_os = "android")]
-        if let Some(file) = self.draft.files.iter().find(|f| f.id == target) {
-            outbox::remove(&self.root, file)?;
+        {
+            if let Some(file) = self.draft.files.iter().find(|f| f.id == target).cloned() {
+                persistence::withdraw(&self.db, target).map_err(err)?;
+                self.draft.files.retain(|f| f.id != target);
+                if outbox::finish_cleanup(&self.db, &self.root, &file).is_err() {
+                    self.error = Some("已移除，待清理本地副本".into());
+                }
+            }
+            Ok(())
         }
+        #[cfg(windows)]
         self.draft(|d| d.files.retain(|f| f.id != target))
     }
     fn act(&mut self, action: &str, data: Value, runtime: &PeerRuntime) -> Result<()> {
@@ -378,26 +540,46 @@ impl Model {
                 self.received_action(target, action == "deleteReceived")?
             }
             "dismiss" => self.error = None,
+            "dismissCompletion" => {
+                if !self.busy && self.completion.as_ref().is_some_and(|c| c["id"] == target) {
+                    self.completion = None;
+                }
+            }
             "cancel" => {
+                if !self.can_cancel() || target != self.operation_id {
+                    return Ok(());
+                }
+                self.journal.note(Code::Cancel);
                 self.cancel = true;
+                self.prompt = None;
                 self.response = Some("no".into());
                 self.request = None;
+                self.wake();
             }
             "respond" => {
                 if self.prompt.as_ref().is_none_or(|p| p["id"] != target) {
                     return Err("请求已失效".into());
                 }
                 self.response = Some(data["value"].as_str().unwrap_or("no").into());
+                if self.prompt.as_ref().is_some_and(|p| p["kind"] == "receive")
+                    && data["value"] == "yes"
+                {
+                    self.journal.note(Code::Accepted);
+                }
                 if self.prompt.as_ref().is_some_and(|p| p["kind"] == "code") {
                     self.cancel = true;
                 }
                 self.prompt = None;
+                self.wake();
             }
             "clear" => {
-                fs::File::create(self.root.join("mercury-history.jsonl")).map_err(err)?;
+                persistence::clear(&self.db).map_err(err)?;
                 self.history.clear();
             }
-            "refresh" => self.restart = true,
+            "refresh" => {
+                self.restart = true;
+                self.wake();
+            }
             _ if self.busy || self.prompt.is_some() => return Err("请等待当前操作完成".into()),
             "rename" => {
                 let name = data["name"].as_str().unwrap_or("").trim();
@@ -406,17 +588,29 @@ impl Model {
                 }
                 self.draft(|d| d.name = name.to_owned())?;
                 self.restart = true;
+                self.wake();
             }
             #[cfg(windows)]
             "add" => self.add(serde_json::from_value(data["paths"].clone()).map_err(err)?)?,
-            "remove" => self.remove(target)?,
+            "remove" => {
+                self.remove(target)?;
+                self.journal.queue(self.draft.files.len());
+            }
             "pair" | "send" => {
                 let sending = action == "send";
+                if self
+                    .peers
+                    .iter()
+                    .any(|p| p["id"] == target && p["forgetPending"] == true)
+                {
+                    return Err("正在等待对方确认解除配对".into());
+                }
                 if !self
                     .peers
                     .iter()
                     .any(|p| p["id"] == target && p["paired"] == sending && p["online"] == true)
                 {
+                    self.journal.note(Code::Offline);
                     return Err("设备已离线，请重新选择".into());
                 }
                 if sending {
@@ -424,14 +618,17 @@ impl Model {
                         return Err("请先选择文件".into());
                     }
                     if let Some(file) = self.draft.files.iter().find(|f| f.missing()) {
+                        self.journal.note(Code::SourceMissing);
                         return Err(format!("请重新选择 {}", file.name));
                     }
                 }
                 self.stage = "正在查找设备";
                 self.request = Some((target.into(), sending));
-                self.busy = true;
+                self.begin_operation();
+                self.journal
+                    .note(if sending { Code::Send } else { Code::Pair });
                 self.cancel = false;
-                self.error = None;
+                self.wake();
             }
             "auto" | "forget" => {
                 let mut pin = [0u8; 32];
@@ -440,14 +637,22 @@ impl Model {
                     return Err("设备未配对".into());
                 }
                 if action == "forget" {
-                    tauri::async_runtime::block_on(runtime.revoke(pin)).map_err(err)?;
-                    self.preferences.remove(target);
-                    self.peers.retain(|p| p["id"] != target);
+                    self.forget.request(pin).map_err(err)?;
+                    for p in &mut self.peers {
+                        if p["id"] == target {
+                            p["forgetPending"] = true.into();
+                            p["auto"] = false.into();
+                        }
+                    }
                     self.restart = true;
+                    self.wake();
                 } else {
+                    if self.forget.pending(pin) {
+                        return Err("正在等待对方确认解除配对".into());
+                    }
                     let before = self.preferences.clone();
                     self.preferences.entry(target.into()).or_default().automatic = value;
-                    if let Err(e) = self.persist_prefs() {
+                    if let Err(e) = self.persist_pref(target) {
                         self.preferences = before;
                         return Err(e);
                     }
@@ -458,10 +663,85 @@ impl Model {
                     }
                     return Ok(());
                 }
-                self.persist_prefs()?;
             }
             _ => return Err("不支持的操作".into()),
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_receipt_can_be_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = PeerRuntime::open(dir.path().join("peer")).unwrap();
+        let mut model = Model::load(dir.path()).unwrap();
+        assert_eq!(model.snapshot()["transfer"], json!({"kind":"idle"}));
+        model.begin_operation();
+        let running = model.snapshot()["transfer"].clone();
+        assert_eq!(running["kind"], "running");
+        assert_eq!(running["id"], model.operation_id);
+        assert_eq!(running["canCancel"], true);
+        assert!(running["active"].is_null());
+        model.ask(json!({"kind":"receive"}));
+        let prompt = model.prompt.clone().unwrap();
+        model
+            .act("cancel", json!({"id":running["id"]}), &runtime)
+            .unwrap();
+        assert!(model.snapshot()["prompt"].is_null());
+        assert!(
+            model
+                .act(
+                    "respond",
+                    json!({"id":prompt["id"],"value":"yes"}),
+                    &runtime
+                )
+                .is_err()
+        );
+        assert_eq!(model.response.as_deref(), Some("no"));
+        assert_eq!(model.snapshot()["transfer"]["canCancel"], false);
+
+        // The final publication can win a cancellation race. The receipt is
+        // exposed when the exchange finishes, independently of a log warning.
+        model.complete_transfer("old", "pc", true, 1);
+        let in_flight = model.snapshot();
+        assert!(in_flight["transfer"].get("completion").is_none());
+        model.busy = false;
+        model.error = Some("无法保存记录".into());
+        let old = model.snapshot()["transfer"]["completion"].clone();
+        assert_eq!(old["name"], "old");
+        model.complete_transfer("new", "pc", true, 1);
+        model
+            .act("dismissCompletion", json!({"id":old["id"]}), &runtime)
+            .unwrap();
+        let current = model.snapshot()["transfer"].clone();
+        assert_eq!(current["kind"], "completed");
+        assert_eq!(current["completion"]["name"], "new");
+        model
+            .act(
+                "dismissCompletion",
+                json!({"id":current["completion"]["id"]}),
+                &runtime,
+            )
+            .unwrap();
+        assert_eq!(model.snapshot()["transfer"], json!({"kind":"idle"}));
+        assert!(model.error.is_some());
+    }
+
+    #[test]
+    fn only_a_successful_new_selection_replaces_the_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::load(dir.path()).unwrap();
+        model.complete_transfer("book", "pc", false, 1);
+        model.add(vec![]).unwrap();
+        let path = dir.path().join("next.txt");
+        assert!(model.add(vec![path.clone()]).is_err());
+        assert_eq!(model.snapshot()["transfer"]["kind"], "completed");
+        fs::write(&path, "data").unwrap();
+        model.add(vec![path]).unwrap();
+        assert_eq!(model.snapshot()["transfer"]["kind"], "idle");
     }
 }

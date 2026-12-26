@@ -1,4 +1,5 @@
 //! Publish verified Rust staging files into Android Downloads.
+use demo_core::database::SqliteStore;
 use demo_core::{Offer, PendingPublication, Publication, ReceiveDestination, book};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -11,12 +12,16 @@ use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_fs::{FsExt, OpenOptions};
 
 pub struct MediaStore {
+    db: SqliteStore,
     app: AppHandle,
 }
 
 impl MediaStore {
-    pub fn new(app: &AppHandle) -> Self {
-        Self { app: app.clone() }
+    pub fn new(app: &AppHandle, db: SqliteStore) -> Self {
+        Self {
+            db,
+            app: app.clone(),
+        }
     }
 }
 
@@ -92,7 +97,15 @@ fn copy_checked(
     Ok(hex::encode(digest.finalize()))
 }
 
+fn release_row(db: &SqliteStore, uri: &str) -> io::Result<()> {
+    db.write(|tx| {
+        tx.execute("DELETE FROM pending_downloads WHERE uri=?", [uri])
+            .map(drop)
+    })
+}
+
 struct PendingRow {
+    db: SqliteStore,
     app: AppHandle,
     publication: Publication,
     committed: bool,
@@ -100,12 +113,15 @@ struct PendingRow {
 
 impl Drop for PendingRow {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = super::call(
+        if !self.committed
+            && super::call(
                 &self.app,
                 "mediaDiscard",
                 json!({"uri":self.publication.uri}),
-            );
+            )
+            .is_ok()
+        {
+            let _ = release_row(&self.db, &self.publication.uri);
         }
     }
 }
@@ -119,6 +135,9 @@ impl PendingPublication for PendingRow {
         )
         .map_err(media_error)?;
         self.committed = true;
+        // The system has published the file. A failed cleanup can be retried
+        // on startup and must not change an acknowledged publication.
+        let _ = release_row(&self.db, &self.publication.uri);
         Ok(self.publication.clone())
     }
 }
@@ -146,6 +165,7 @@ impl ReceiveDestination for MediaStore {
         .map_err(media_error)?;
         let uri = row["uri"].as_str().ok_or("io")?.to_owned();
         let pending = PendingRow {
+            db: self.db.clone(),
             app: self.app.clone(),
             publication: Publication {
                 name: row["name"].as_str().unwrap_or_default().to_owned(),
@@ -154,6 +174,15 @@ impl ReceiveDestination for MediaStore {
             },
             committed: false,
         };
+        self.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO pending_downloads VALUES(?)",
+                    [&pending.publication.uri],
+                )
+                .map(drop)
+            })
+            .map_err(io_error)?;
         let name = &pending.publication.name;
         let kindle = offer.kind != "file";
         book::canonical(name, kindle)?;
@@ -184,7 +213,19 @@ impl ReceiveDestination for MediaStore {
     }
 }
 
-pub fn recover(app: &AppHandle, staging: &Path) -> Result<(), String> {
+pub fn recover(app: &AppHandle, staging: &Path, db: &SqliteStore) -> Result<(), String> {
+    let rows: Vec<String> = db
+        .read(|db| {
+            db.prepare("SELECT uri FROM pending_downloads")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })
+        .map_err(super::err)?;
+    for uri in rows {
+        if super::call(app, "mediaDiscard", json!({"uri":uri})).is_ok() {
+            release_row(db, &uri).map_err(super::err)?;
+        }
+    }
     super::call(app, "mediaRecover", json!({}))?;
     fs::create_dir_all(staging).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(staging).map_err(|e| e.to_string())? {

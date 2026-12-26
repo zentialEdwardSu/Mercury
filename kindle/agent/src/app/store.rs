@@ -1,7 +1,12 @@
-//! Execute short transactions with the reader's SQLite binary. No shell, plaintext
-//! filenames in argv or loaded database engine while Mercury is in standby.
+//! Mercury writes its own SQLite store directly. The reader's CLI is only
+//! used for read-only inspection of native Kindle document databases.
 use super::{HOME, aliases};
+use demo_core::database::{
+    DeviceStore, SqliteStore,
+    sql::{self, params},
+};
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::{
     fmt::Write as _,
     io::{self, Write},
@@ -25,9 +30,6 @@ pub(super) fn literal(text: &str) -> String {
     out
 }
 
-fn query(sql: &str) -> io::Result<String> {
-    sqlite(&Path::new(HOME).join("mercury.sqlite"), sql, false)
-}
 pub(super) fn sqlite(path: &Path, sql: &str, readonly: bool) -> io::Result<String> {
     let mut sqlite = Command::new("/usr/bin/sqlite3");
     if readonly {
@@ -49,95 +51,108 @@ pub(super) fn sqlite(path: &Path, sql: &str, readonly: bool) -> io::Result<Strin
     String::from_utf8(out.stdout).map_err(io::Error::other)
 }
 
+static DB: OnceLock<SqliteStore> = OnceLock::new();
+
 pub(super) fn init() -> io::Result<()> {
-    query(
-        "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-           CREATE TABLE IF NOT EXISTS automatic(peer TEXT PRIMARY KEY);
-           CREATE TABLE IF NOT EXISTS saved_files(receipt INTEGER PRIMARY KEY, modified TEXT NOT NULL);
-           CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-             size INTEGER NOT NULL, peer TEXT NOT NULL, received INTEGER NOT NULL,
-             time INTEGER NOT NULL, result TEXT NOT NULL);",
-    )
-    .map(drop)
-}
-pub(super) fn overlay_enabled() -> io::Result<bool> {
-    match query("SELECT value FROM preferences WHERE key='share_button';")?.trim() {
-        "" | "1" => Ok(true),
-        "0" => Ok(false),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+    if DB.get().is_none() {
+        let db = SqliteStore::open(Path::new(HOME))?;
+        db.reconcile_deletions("deleted", |name| {
+            let dir = Path::new(super::INBOX);
+            if Path::new(name).file_name()? != name || !dir.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            demo_core::database::file_exists(&dir.join(name))
+        })?;
+        let _ = DB.set(db);
     }
+    Ok(())
+}
+
+pub(super) fn db() -> &'static SqliteStore {
+    DB.get()
+        .expect("Mercury initializes storage before opening the agent")
+}
+
+pub(super) fn overlay_enabled() -> io::Result<bool> {
+    Ok(db().get("share_button")?.unwrap_or(true))
 }
 pub(super) fn set_overlay(enabled: bool) -> io::Result<()> {
     set_preference("share_button", enabled)
 }
 
 pub(super) fn set_preference(key: &str, enabled: bool) -> io::Result<()> {
-    query(&format!(
-        "INSERT OR REPLACE INTO preferences VALUES ({},{});",
-        literal(key),
-        u8::from(enabled)
-    ))
-    .map(drop)
+    db().set(key, enabled)
 }
 
 pub(super) fn services() -> io::Result<super::services::Services> {
-    let mut settings = super::services::Services {
-        wifi: true,
-        bluetooth: true,
-        export: true,
-    };
-    for row in query("SELECT key, value FROM preferences WHERE key IN ('standby_wifi','standby_bluetooth','export');")?.lines() {
-        let (key,value) = row.split_once('|').ok_or(io::ErrorKind::InvalidData)?;
-        match key {
-            "standby_wifi" => settings.wifi = value == "1",
-            "standby_bluetooth" => settings.bluetooth = value == "1",
-            "export" => settings.export = value == "1",
-            _ => {}
-        }
-    }
-    Ok(settings)
+    Ok(super::services::Services {
+        wifi: db().get("standby_wifi")?.unwrap_or(true),
+        bluetooth: db().get("standby_bluetooth")?.unwrap_or(true),
+        export: db().get("export")?.unwrap_or(true),
+    })
 }
 
 pub(super) fn automatic() -> io::Result<std::collections::BTreeSet<String>> {
-    let rows = query("SELECT peer FROM automatic;")?;
-    Ok(rows
-        .lines()
-        .filter(|s| aliases::parse(s).is_some())
-        .map(str::to_owned)
+    Ok(db()
+        .devices()?
+        .into_iter()
+        .filter_map(|(peer, device)| {
+            (device.automatic && aliases::parse(&peer).is_some()).then_some(peer)
+        })
         .collect())
 }
 pub(super) fn set_auto(peer: &str, enable: bool) -> io::Result<()> {
-    let key = literal(peer);
-    let sql = if enable {
-        format!("INSERT OR IGNORE INTO automatic VALUES ({key});")
-    } else {
-        format!("DELETE FROM automatic WHERE peer={key};")
-    };
-    query(&sql).map(drop)
+    db().write(|tx| {
+        tx.execute(
+            "INSERT INTO devices(peer,automatic) VALUES(?,?)
+        ON CONFLICT(peer) DO UPDATE SET automatic=excluded.automatic",
+            params![peer, enable],
+        )
+        .map(drop)
+    })
 }
+
+fn insert(
+    tx: &sql::Transaction<'_>,
+    t: &Transfer,
+    result: &str,
+    stamp: Option<&str>,
+) -> sql::Result<()> {
+    tx.execute(
+        "INSERT INTO transfers(time,name,size,peer,incoming,status,stamp)
+        VALUES(unixepoch(),?,?,?,?,?,?)",
+        params![t.name, t.size, t.peer, t.received, result, stamp],
+    )?;
+    Ok(())
+}
+
 pub(super) fn append(t: Transfer, result: &str) -> io::Result<()> {
-    let stamp = if t.received && result == "saved" {
-        fingerprint(Path::new(super::INBOX), &t.name, t.size)
-            .map(|s| {
-                format!(
-                    "INSERT OR REPLACE INTO saved_files VALUES(last_insert_rowid(),{});",
-                    literal(&s)
-                )
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    query(&format!(
-        "BEGIN; INSERT INTO history(name,size,peer,received,time,result)
-      VALUES ({},{},{},{},unixepoch(),{}); {stamp} COMMIT;",
-        literal(&t.name),
-        t.size,
-        literal(&t.peer),
-        u8::from(t.received),
-        literal(result)
-    ))
-    .map(drop)
+    let stamp = (t.received && result == "saved")
+        .then(|| fingerprint(Path::new(super::INBOX), &t.name, t.size).ok())
+        .flatten();
+    db().write(|tx| insert(tx, &t, result, stamp.as_deref()))
+}
+
+// Only advance the in-memory queue after both writes commit.
+pub(super) fn sent(
+    db: &SqliteStore,
+    draft: &mut crate::documents::Draft,
+    transfer: &Transfer,
+) -> io::Result<()> {
+    let (first, remaining) = draft
+        .items
+        .split_first()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if first.name != transfer.name || transfer.received {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    db.write(|tx| {
+        insert(tx, transfer, "sent", None)?;
+        crate::documents::Draft::write(tx, remaining)
+    })?;
+    draft.items.remove(0);
+    draft.revision += 1;
+    Ok(())
 }
 fn fingerprint(dir: &Path, name: &str, size: u64) -> io::Result<String> {
     let path = Path::new(name);
@@ -152,57 +167,113 @@ fn fingerprint(dir: &Path, name: &str, size: u64) -> io::Result<String> {
 }
 
 pub(super) fn delete_received(receipt: u64) -> io::Result<()> {
-    let data = query(&format!(
-        "SELECT json_array(name,size,modified) FROM history JOIN saved_files ON id=receipt WHERE id={receipt} AND received=1 AND result='saved';"
-    ))?;
-    let (name, size, stamp): (String, u64, String) = serde_json::from_str(&data)?;
+    let (name,size,stamp):(String,u64,String)=db().read(|db| db.query_row(
+        "SELECT name,size,stamp FROM transfers WHERE receipt=? AND incoming=1 AND status='saved' AND stamp IS NOT NULL",
+        [receipt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
     let dir = Path::new(super::INBOX);
+    prepare_delete(&name, size, &stamp)?;
     if fingerprint(dir, &name, size)? != stamp {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    std::fs::remove_file(dir.join(name))?;
-    query(&format!("BEGIN; UPDATE history SET result='deleted' WHERE id={receipt}; DELETE FROM saved_files WHERE receipt={receipt}; COMMIT;")).map(drop)
+    std::fs::remove_file(dir.join(&name))?;
+    mark_deleted(&name, size, &stamp)
 }
 
-// Old files may have no receipt. Mark only receipts for this exact saved copy.
+pub(super) fn prepare_delete(name: &str, size: u64, stamp: &str) -> io::Result<()> {
+    db().write(|tx| {
+        tx.execute(
+            "UPDATE transfers SET deleting=1
+        WHERE incoming=1 AND status='saved' AND name=? AND size=? AND stamp=?",
+            params![name, size, stamp],
+        )
+        .map(drop)
+    })
+}
+
 pub(super) fn mark_deleted(name: &str, size: u64, stamp: &str) -> io::Result<()> {
-    query(&format!(
-        "BEGIN; UPDATE history SET result='deleted'
-         WHERE received=1 AND result='saved' AND name={} AND size={size}
-           AND id IN (SELECT receipt FROM saved_files WHERE modified={});
-         DELETE FROM saved_files WHERE receipt IN (SELECT id FROM history WHERE result='deleted');
-         COMMIT;",
-        literal(name),
-        literal(stamp)
-    ))
-    .map(drop)
+    db().write(|tx| {
+        tx.execute(
+            "UPDATE transfers SET status='deleted',stamp=NULL,deleting=0
+        WHERE deleting=1 AND name=? AND size=? AND stamp=?",
+            params![name, size, stamp],
+        )
+        .map(drop)
+    })
 }
 
 pub(super) fn clear() -> io::Result<()> {
-    query("BEGIN; DELETE FROM saved_files; DELETE FROM history; COMMIT;").map(drop)
+    db().write(|tx| tx.execute("DELETE FROM transfers", []).map(drop))
 }
 pub(super) const HISTORY_ROWS: usize = 15;
 pub(super) fn page(page: usize) -> io::Result<(usize, Vec<Value>)> {
     let skip = page
         .checked_mul(HISTORY_ROWS)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let rows=query(&format!("BEGIN; SELECT count(*) FROM history; SELECT json_object('receipt',coalesce((SELECT receipt FROM saved_files WHERE receipt=history.id),0),'name',name,'size',size,'peer',peer,
-        'received',json(CASE received WHEN 1 THEN 'true' ELSE 'false' END),'time',time,'result',result)
-        FROM history ORDER BY id DESC LIMIT {HISTORY_ROWS} OFFSET {skip}; COMMIT;"))?;
-    let mut lines = rows.lines();
-    let count: usize = lines
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let rows = lines
-        .map(|line| serde_json::from_str(line).map_err(io::Error::from))
-        .collect::<io::Result<Vec<_>>>()?;
-    Ok((count.div_ceil(HISTORY_ROWS).max(1), rows))
+    db().read(|db| {
+        let tx=db.unchecked_transaction()?;
+        let count:usize=tx.query_row("SELECT count(*) FROM transfers",[],|r|r.get(0))?;
+        let rows=tx.prepare("SELECT CASE WHEN stamp IS NULL THEN 0 ELSE receipt END,
+            name,size,peer,incoming,time,status FROM transfers ORDER BY receipt DESC LIMIT ? OFFSET ?")?
+            .query_map(params![HISTORY_ROWS,skip],|r|Ok(serde_json::json!({
+                "receipt":r.get::<_,u64>(0)?,"name":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,
+                "peer":r.get::<_,String>(3)?,"received":r.get::<_,bool>(4)?,
+                "time":r.get::<_,u64>(5)?,"result":r.get::<_,String>(6)?
+            })))?.collect::<sql::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok((count.div_ceil(HISTORY_ROWS).max(1), rows))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sent_receipt_and_selection_roll_back_together() {
+        use crate::documents::{Browser, Draft};
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("book.txt"), b"test").unwrap();
+        let mut browser = Browser::open(root.path()).unwrap();
+        let row = browser.page(0).unwrap().rows[0].id;
+        let db = SqliteStore::open(state.path()).unwrap();
+        let mut draft = Draft::load(&db).unwrap();
+        draft.toggle(&db, &browser, row).unwrap();
+        let revision = draft.revision;
+        let transfer = Transfer {
+            name: "book.txt".into(),
+            size: 4,
+            peer: "Phone".into(),
+            received: false,
+        };
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER fail_remove BEFORE DELETE ON draft
+            BEGIN SELECT RAISE(ABORT,'busy'); END;",
+            )
+        })
+        .unwrap();
+        assert!(sent(&db, &mut draft, &transfer).is_err());
+        assert_eq!(draft.revision, revision);
+        assert_eq!(draft.items.len(), 1);
+        drop(db);
+        let db = SqliteStore::open(state.path()).unwrap();
+        let mut draft = Draft::load(&db).unwrap();
+        let count = || {
+            db.read(|c| {
+                c.query_row("SELECT count(*) FROM transfers", [], |r| {
+                    r.get::<_, usize>(0)
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(count(), 0);
+        assert_eq!(draft.items.len(), 1);
+        sent(&db, &mut draft, &transfer).unwrap();
+        assert_eq!(count(), 1);
+        assert!(draft.items.is_empty());
+        assert!(Draft::load(&db).unwrap().items.is_empty());
+    }
+
     #[test]
     #[ignore]
     fn device_history() {

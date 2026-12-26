@@ -1,19 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Icon } from './Icons'
-import { clearLog, logging, readLog, setLogging } from './diagnostics'
+import { Diagnostics } from './DiagnosticsPanel'
 
 type Operation = 'status' | 'grant' | 'settings' | 'radios' | 'firewall' | 'pickInbox' | 'resetInbox' | 'enableOpen' | 'disableOpen'
 type Info = { version: string; missing?: string[]; inbox?: string; customInbox?: boolean; openAfter?: boolean }
-const time = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-})
 
 export function Preferences({ android, close }: { android: boolean; close: () => void }) {
   const [info, setInfo] = useState<Info>()
   const [problem, setProblem] = useState('')
-  const [enabled, setEnabled] = useState(logging)
-  const [entries, setEntries] = useState(readLog)
   const [part, setPart] = useState<'update' | 'log' | null>(null)
   const choosing = useRef(false)
   const revision = useRef(0)
@@ -38,22 +33,14 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
 
   useEffect(() => {
     function refresh() { if (!document.hidden) void open('status') }
-    function sync() { setEntries(readLog()) }
     refresh()
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
-    window.addEventListener('mercury-log', sync)
     return () => {
       window.removeEventListener('focus', refresh)
       document.removeEventListener('visibilitychange', refresh)
-      window.removeEventListener('mercury-log', sync)
     }
   }, [])
-  function storage(change: () => void) {
-    try { change(); setProblem('') }
-    catch { setProblem('本机日志存储不可用') }
-    setEnabled(logging())
-  }
   const missing = info?.missing ?? []
   return (
     <section className="preferences">
@@ -85,19 +72,7 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
         <button className="pref-row" onClick={() => void open('radios')}>无线设备权限<Icon name="next" /></button>
         <button className="pref-row" onClick={() => void open('firewall')}>防火墙与网络保护<Icon name="next" /></button>
       </>}
-      <button className="pref-row option" role="switch" aria-checked={enabled}
-        onClick={() => storage(() => setLogging(!enabled))}>记录诊断日志<span /></button>
-      <button className="pref-row" aria-expanded={part === 'log'} onClick={() => setPart(part === 'log' ? null : 'log')}>
-        查看日志<span>{entries.length || ''}<Icon name="fold" /></span>
-      </button>
-      {part === 'log' && <div className="pref-detail">
-        {!entries.length ? '暂无日志' : <>
-          <ol className="log">{entries.map((line, i) => (
-            <li key={i}><time>{time.format(line.time)}</time>{line.event}</li>
-          ))}</ol>
-          <button className="subtle" onClick={() => storage(clearLog)}>清空日志</button>
-        </>}
-      </div>}
+      <Diagnostics expanded={part === 'log'} toggle={() => setPart(part === 'log' ? null : 'log')} />
       {problem && <div role="alert" className="alert">{problem}</div>}
     </section>
   )

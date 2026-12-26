@@ -28,6 +28,13 @@ def main():
                CC_armv7_unknown_linux_musleabihf="clang", AR_armv7_unknown_linux_musleabihf="llvm-ar",
                ZIG_GLOBAL_CACHE_DIR=str(stage / "zig-global"), ZIG_LOCAL_CACHE_DIR=str(stage / "zig-local"))
     env["CARGO_TARGET_DIR"] = str(project / "target")
+    # Clang targets musl for bundled SQLite. Use the matching headers from Zig.
+    include = Path(zig).parent / "lib" / "libc" / "include"
+    headers = ("arm-linux-musl", "generic-musl", "arm-linux-any", "any-linux-any")
+    if (include / "generic-musl").is_dir():
+        flags = " ".join(f'-isystem "{(include / name).as_posix()}"' for name in headers)
+        env["CFLAGS_armv7_unknown_linux_musleabihf"] = flags
+        env["CC_SHELL_ESCAPED_FLAGS"] = "1"
 
     def run(*cmd):
         subprocess.run(cmd, cwd=project, env=env, check=True)

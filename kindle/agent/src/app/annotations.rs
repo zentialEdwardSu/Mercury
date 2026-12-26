@@ -19,7 +19,7 @@ fn bad() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-pub(super) fn locate(path: &Path, book: bool) -> Result<Notes, &'static str> {
+pub(super) fn locate(path: &Path, book: bool) -> Result<Option<Notes>, &'static str> {
     let missing = "无法核对原文和笔迹";
     let name = literal(path.to_str().ok_or(missing)?);
     let sql = format!(
@@ -38,6 +38,9 @@ pub(super) fn locate(path: &Path, book: bool) -> Result<Notes, &'static str> {
         return Err(missing);
     }
     let ink = Path::new("/mnt/us/.notebooks").join(format!("{key}!!PDOC!!notebook/nbk"));
+    if !book && fs::symlink_metadata(&ink).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
     if !ink.is_file() || fs::canonicalize(&ink).ok().as_ref() != Some(&ink) {
         return Err("未找到本机手写批注");
     }
@@ -51,7 +54,7 @@ pub(super) fn locate(path: &Path, book: bool) -> Result<Notes, &'static str> {
         io::ErrorKind::WouldBlock => "请等待批注保存完成",
         _ => "无法核对批注位置",
     })?;
-    Ok(notes)
+    Ok(Some(notes))
 }
 
 impl Notes {

@@ -4,6 +4,7 @@ use peer_platform_windows::WindowsKeyProtection;
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 mod network;
+pub(super) use network::{DirectAdapter, direct_lost};
 mod state;
 pub(super) mod transport;
 pub(crate) mod tray;
@@ -60,6 +61,10 @@ impl Model {
         {
             return Err("文件已变更，未删除".into());
         }
+        persistence::prepare_delete(&self.db, target).map_err(err)?;
+        if item["stamp"] != Self::stamp(&path)? {
+            return Err("文件已变更，未删除".into());
+        }
         fs::remove_file(&path).map_err(err)?;
         self.mark_deleted(target)
     }
@@ -71,8 +76,8 @@ fn shutdown(ui: &Shared, thread: std::thread::JoinHandle<()>) {
         m.stopping = true;
         m.attention = None;
         m.cancel = true;
+        m.wake();
     }
-    thread.thread().unpark();
     let _ = thread.join();
 }
 pub(super) type Storage = Arc<state::State>;
@@ -107,6 +112,7 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
     if tray_ready {
         shared.lock().unwrap().attention = Some(app.handle().clone());
     }
+    app.state::<Host>().notify_frontend(app.handle().clone());
     let window = main.clone();
     let stop = shared.clone();
     let thread = app
@@ -167,12 +173,13 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
             }
             // Config holds a snapshot of the inbox. Retire any idle session.
             m.restart = true;
+            m.wake();
         }
         let open_after = {
             let mut m = host.shared.lock().unwrap();
             if matches!(action.as_str(),"enableOpen"|"disableOpen") {
                 let value=action=="enableOpen";
-                save(m.root.join("mercury-open-folder.json"), &value)?;
+                m.db.set("open_after", value).map_err(err)?;
                 m.open_after=value;
             }
             m.open_after

@@ -4,9 +4,11 @@ use rustix::{fs, io::FdFlags, net};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::unix::AsyncFd;
+use tokio::time::{Instant, timeout_at};
 use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: usize = 32_768;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Ipc(AsyncFd<OwnedFd>);
 
@@ -99,8 +101,14 @@ pub enum Op {
     },
     SendExport {
         mode: Option<String>,
+        pages: Option<String>,
+    },
+    PreviewPages {
+        first: u32,
+        serial: u64,
     },
     ConfirmExport {
+        operation: u64,
         allow: bool,
     },
     Browse {
@@ -138,7 +146,9 @@ pub enum Op {
     Reject {
         transfer: String,
     },
-    Cancel {},
+    Cancel {
+        operation: u64,
+    },
     Disconnect {},
     Paired {
         page: usize,
@@ -240,6 +250,7 @@ pub struct Server {
     _lock: std::fs::File,
     listener: AsyncFd<OwnedFd>,
     client: Option<Ipc>,
+    hello_deadline: Instant,
     broken: std::cell::Cell<bool>,
     pub ready: bool,
 }
@@ -279,6 +290,7 @@ impl Server {
             _lock: lock,
             listener: unsafe { AsyncFd::register(socket)? },
             client: None,
+            hello_deadline: Instant::now(),
             broken: false.into(),
             ready: false,
         })
@@ -308,9 +320,17 @@ impl Server {
                     continue;
                 }
                 self.client = Some(Ipc::open(fd)?);
+                self.hello_deadline = Instant::now() + HELLO_TIMEOUT;
             }
         }
-        self.client.as_ref().unwrap().recv().await
+        let request = self.client.as_ref().unwrap().recv();
+        if self.ready {
+            request.await
+        } else {
+            timeout_at(self.hello_deadline, request)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+        }
     }
     pub async fn event(&self, generation: u64, event: &str, fields: Value) -> io::Result<()> {
         if self.ready
@@ -346,7 +366,36 @@ mod tests {
                 .op,
             Op::Overlay { enabled: true }
         ));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":5,"op":"cancel","operation":12}"#)
+                .unwrap()
+                .op,
+            Op::Cancel { operation: 12 }
+        ));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":6,"op":"confirm_export","operation":20,"allow":false}"#)
+                .unwrap()
+                .op,
+            Op::ConfirmExport {
+                operation: 20,
+                allow: false
+            }
+        ));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":7,"op":"preview_pages","first":10,"serial":2}"#)
+                .unwrap().op,
+            Op::PreviewPages { first: 10, serial: 2 }
+        ));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":8,"op":"send_export","pages":"508"}"#)
+                .unwrap().op,
+            Op::SendExport { mode: None, pages: Some(mask) } if mask == "508"
+        ));
         for invalid in [
+            r#"{"v":1,"gen":0,"id":7,"op":"preview_pages","first":1,"serial":3,"path":"x"}"#,
+            r#"{"v":1,"gen":0,"id":8,"op":"send_export","pages":[1,2]}"#,
+            r#"{"v":1,"gen":0,"id":5,"op":"cancel"}"#,
+            r#"{"v":1,"gen":0,"id":6,"op":"confirm_export","allow":true}"#,
             r#"{"v":1,"gen":0,"id":4,"op":"overlay","enabled":true,"path":"other"}"#,
             r#"{"v":1,"gen":0,"id":4,"op":"overlay","enabled":1}"#,
             r#"{"v":1,"gen":0,"id":4,"op":"discover","network":"lan"}"#,
@@ -392,6 +441,42 @@ mod tests {
             server.detach();
         }
     }
+    #[tokio::test]
+    async fn client_that_never_sends_hello_cannot_block_next_attach() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut server = Server::start(tmp.path()).unwrap();
+        let addr = net::SocketAddrUnix::new(tmp.path().join("mercury.sock")).unwrap();
+        let connect = || {
+            let fd =
+                net::socket(net::AddressFamily::UNIX, net::SocketType::SEQPACKET, None).unwrap();
+            net::connect(&fd, &addr).unwrap();
+            fd
+        };
+        let _stalled = connect();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), server.recv())
+                .await
+                .is_err()
+        );
+        assert!(server.client.is_some());
+        server.hello_deadline = Instant::now();
+        let Err(timed_out) = server.recv().await else {
+            panic!("expected handshake timeout")
+        };
+        assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);
+        server.detach();
+        let next = connect();
+        net::send(
+            &next,
+            br#"{"v":1,"gen":0,"id":1,"op":"hello"}"#,
+            net::SendFlags::empty(),
+        )
+        .unwrap();
+        assert!(matches!(server.recv().await.unwrap().op, Op::Hello {}));
+    }
+
     #[tokio::test]
     async fn rejects_truncation_and_keeps_packet_boundaries() {
         let (a, b) = net::socketpair(

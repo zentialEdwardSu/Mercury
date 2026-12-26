@@ -9,6 +9,7 @@ import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
   private var requested = false
+  private external fun shareReady()
   override fun onCreate(savedInstanceState: Bundle?) {
     normalizeShare(intent)
     enableEdgeToEdge()
@@ -17,7 +18,10 @@ class MainActivity : TauriActivity() {
 
   override fun onNewIntent(intent: Intent) {
     normalizeShare(intent)
-    try { super.onNewIntent(intent) }
+    try {
+      super.onNewIntent(intent)
+      if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) shareReady()
+    }
     catch (_: SecurityException) { Toast.makeText(this, "分享源未授权读取文件", Toast.LENGTH_SHORT).show() }
   }
 

@@ -1,276 +1,118 @@
+//! File effects. Each operation returns its result to the session actor. No
+//! operation changes protocol state or starts the following phase.
 use super::*;
+use peer_runtime::Pipe;
+use recovery::Partial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub(super) struct Source {
+    pipe: Pipe,
+    file: tokio::fs::File,
+    digest: Sha256,
+    pub offset: u64,
+}
+
 impl App {
-    pub(super) fn incoming(
-        self: &Arc<Self>,
-        v: Value,
+    pub(super) async fn offer(&self, o: &Offer, resume: bool) -> Result<Option<Value>> {
+        let mut v = serde_json::to_value(o).unwrap();
+        v["v"] = 3.into();
+        v["op"] = if resume { "file.resume" } else { "file.offer" }.into();
+        let accepted = match rpc(&self.peer, v, 70).await {
+            Ok(v) => v,
+            Err("unknown_id") if resume => return Err("resume_unavailable"),
+            Err(e) => return Err(e),
+        };
+        if resume && accepted["state"] == "saved" {
+            return if saved(&accepted, o) {
+                Ok(None)
+            } else {
+                Err("mismatch")
+            };
+        }
+        Ok(Some(accepted))
+    }
+
+    pub(super) async fn open_source(
+        &self,
+        file: File,
         id: &str,
-        jobs: &mut JoinSet<bool>,
-        violations: &mut u8,
-    ) -> std::result::Result<Value, oneshot::Receiver<Value>> {
-        let mut l = self.ledger();
-        let op = v["op"].as_str().unwrap();
-        if op == "batch.offer" {
-            return self.incoming_batch(&mut l, &v, id, jobs);
-        }
-        match op {
-            "file.status" | "file.cancel" => return Ok(l.status(id, op == "file.cancel")),
-            "file.offer" => {}
-            _ => {
-                *violations += 1;
-                return Ok(wire::fail(id, wire::BAD));
+        resume: bool,
+        accepted: Value,
+    ) -> Result<Source> {
+        // Dropping the pending effect also stops a blocking prefix reader.
+        let (_lifetime, stop) = watch::channel(());
+        let offset = accepted["offset"].as_u64().unwrap_or(0);
+        let name = format!("{PIPE}{id}");
+        let opening = self.network(15, self.peer.open_pipe(&name));
+        // Rebuild the standard SHA-256 state locally. Never trust a peer's offset
+        // without checking that the source prefix matches the retained bytes.
+        let source = async {
+            if !resume {
+                return Ok((tokio::fs::File::from_std(file), Sha256::new()));
             }
-        }
-        if l.find(id).is_some() {
-            return Ok(wire::fail(id, "conflict"));
-        }
-        if let Some(s) = l.active.as_ref().filter(|s| s.id == id) {
-            let same = s.offer.as_ref().is_some_and(|o| {
-                serde_json::from_value::<Offer>(v.clone()).ok().as_ref() == Some(o)
-            });
-            return Ok(wire::fail(id, if same { "busy" } else { "conflict" }));
-        }
-        let offer: Offer = serde_json::from_value(v).expect("validated offer");
-        // The peer cannot bypass the reader policy by declaring a generic kind.
-        if let Err(e) =
-            book::check_offer(&offer.name, &offer.kind, offer.size, self.c.kindle_route())
-        {
-            return Ok(wire::fail(id, e));
-        }
-        if l.active.is_some() {
-            return Ok(wire::fail(id, "busy"));
-        }
-        let authorized = match l.authorize_item(&offer) {
-            Ok(value) => value,
-            Err(e) => {
-                self.update(Update::TransferError(e.into()));
-                return Ok(wire::fail(id, e));
-            }
-        };
-        let (ask, decision) = oneshot::channel();
-        let ask = if authorized {
-            let _ = ask.send(true);
-            None
-        } else {
-            Some(ask)
-        };
-        let (mut cancel, commit) = match l.reserve(id, Some(offer.clone()), ask) {
-            Ok(x) => x,
-            Err(e) => return Ok(wire::fail(id, e)),
-        };
-        let (answer, rx) = oneshot::channel();
-        let app = self.clone();
-        self.update(if authorized {
-            Update::Receiving(offer.clone())
-        } else {
-            Update::Offer(offer.clone())
-        });
-        jobs.spawn(async move {
-            let mut answer = Some(answer);
-            let mut pipe = None;
-            let mut stage = None;
-            let result = tokio::select! {
-                biased;
-                _ = cancel.changed() => Err("cancelled"),
-                r = app.receive(&offer, decision, &mut answer, &mut pipe, &mut stage) => r,
-            };
-            let mut result = match result {
-                Ok(()) => {
-                    let conf = app.c.clone();
-                    let offered = offer.clone();
-                    let guard = commit.clone();
-                    let destination = app.destination.clone();
-                    // Once verification begins the commit guard serializes cancel vs. publication.
-                    let tmp = stage.take().unwrap();
-                    tokio::task::spawn_blocking(move || {
-                        storage::publish(tmp, &conf, &offered, &guard, destination.as_deref())
-                    })
-                    .await
-                    .unwrap_or(Err("io"))
-                }
-                Err(e) => Err(e),
-            };
-            if result.is_err() && commit.check().is_err() {
-                result = Err("cancelled");
-            }
-            drop(stage.take());
-            {
-                let mut ledger = app.ledger();
-                if result.is_err() {
-                    ledger.batch = None;
-                } else if let Some(batch) = &mut ledger.batch {
-                    batch.since = Instant::now();
-                }
-                ledger.active.take();
-                let status = terminal(&offer, result.as_ref().map(|_| ()).map_err(|e| *e));
-                ledger.record(&offer.id, status);
-                // Queue the terminal event before a new offer can claim this slot.
-                match result {
-                    Ok(SavedDestination::File(path)) => app.update(Update::Saved(path)),
-                    Ok(SavedDestination::Published(publication)) => {
-                        app.update(Update::Published(publication))
-                    }
-                    Err(e) => {
-                        if let Some(tx) = answer {
-                            let _ = tx.send(wire::fail(&offer.id, e));
+            let prefix = accepted["prefix"].as_str().ok_or("mismatch")?.to_owned();
+            step(
+                verification_timeout(offset),
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Read;
+                    let mut file = file;
+                    let mut hash = Sha256::new();
+                    let mut buf = vec![0; book::CHUNK];
+                    let mut left = offset;
+                    while left != 0 {
+                        if stop.has_changed().is_err() {
+                            return Err("cancelled");
                         }
-                        app.update(Update::TransferError(e.into()));
+                        let n = left.min(buf.len() as u64) as usize;
+                        file.read_exact(&mut buf[..n]).map_err(|_| "io")?;
+                        hash.update(&buf[..n]);
+                        left -= n as u64;
                     }
-                }
-            }
-            if let Some(mut p) = pipe {
-                let _ = timeout(30 * SECOND, p.finish()).await;
-            }
-            false
-        });
-        Err(rx)
-    }
-
-    pub(super) fn command(self: &Arc<Self>, cmd: Command, jobs: &mut JoinSet<bool>) -> Result<()> {
-        let app = self.clone();
-        let mut l = self.ledger();
-        match cmd {
-            Command::Accept(ref id) | Command::Reject(ref id) => {
-                let tx = l
-                    .active
-                    .as_mut()
-                    .filter(|s| s.id == *id)
-                    .and_then(|s| s.decision.take())
-                    .ok_or("unknown_id")?;
-                tx.send(matches!(cmd, Command::Accept(_)))
-                    .map_err(|_| "expired")?;
-            }
-            Command::Cancel => {
-                let s = l.active.as_ref().ok_or("unknown_id")?;
-                if *s.cancel.borrow() {
-                    return Ok(());
-                }
-                if s.commit.cancel() {
-                    return Ok(());
-                }
-                s.cancel.send_replace(true);
-                let id = s.id.clone();
-                if s.offer.is_some() {
-                    jobs.spawn(async move {
-                        let _ = rpc(&app.peer, json!({"v":2,"op":"file.cancel","id":id}), 5).await;
-                        false
-                    });
-                }
-            }
-            batch @ (Command::Batch(_) | Command::BatchHandles(_)) => {
-                let id = wire::hex_id();
-                let (mut cancel, _) = l.reserve(&id, None, None)?;
-                jobs.spawn(async move {
-                    let result = tokio::select! {
-                        biased;
-                        _ = cancel.changed() => Err("cancelled"),
-                        r = app.send_batch(batch, &id) => r,
-                    };
-                    let current = app.ledger().active.take().unwrap().id;
-                    if let Err(reason) = result {
-                        let _ =
-                            rpc(&app.peer, json!({"v":2,"op":"file.cancel","id":current}), 5).await;
-                        app.update(Update::TransferError(reason.into()));
+                    if hex::encode(hash.clone().finalize()) != prefix {
+                        return Err("mismatch");
                     }
-                    false
-                });
-            }
-            source => {
-                let id = wire::hex_id();
-                let (mut cancel, _) = l.reserve(&id, None, None)?;
-                jobs.spawn(async move {
-                    let mut offered = None;
-                    let result = tokio::select! {
-                        biased;
-                        _ = cancel.changed() => Err("cancelled"),
-                        r = app.send(source, &id, &mut offered) => r,
-                    };
-                    let result = match (result, &offered) {
-                        (
-                            Err(e @ ("cancelled" | "expired" | "io" | "length" | "hash")),
-                            Some(o),
-                        ) => {
-                            let cancel = json!({"v":2,"op":"file.cancel","id":id});
-                            match rpc(&app.peer, cancel, 5).await {
-                                Ok(v) if saved(&v, o) => Err("saved_with_teardown_error"),
-                                Ok(v) if v["state"] == "failed" => {
-                                    Err(wire::error(&v).unwrap_or("io"))
-                                }
-                                Ok(_) => Err(e),
-                                Err(_) => Err("outcome_unknown"),
-                            }
-                        }
-                        _ => result,
-                    };
-                    {
-                        let mut l = app.ledger();
-                        l.active.take();
-                        l.record(&id, Value::Null);
-                        match result {
-                            Ok(()) => app.update(Update::Sent(offered.unwrap().name)),
-                            Err(e) => app.update(Update::TransferError(e.into())),
-                        }
-                    }
-                    false
-                });
-            }
-        }
-        Ok(())
-    }
-
-    async fn send(&self, source: Command, id: &str, offered: &mut Option<Offer>) -> Result<()> {
-        let kindle = self.c.kindle_route();
-        let (file, mut o) = tokio::task::spawn_blocking(move || {
-            let (name, mut f) = match source {
-                Command::File(p) => storage::source(&p)?,
-                Command::Handle(name, f) => (name, f),
-                Command::PreparedKindle(pdf) if kindle => return pdf.into_parts(),
-                Command::PreparedKindle(_) => return Err("unsupported_file_type"),
-                _ => unreachable!(),
-            };
-            let offer = book::validate_for(&name, &mut f, kindle)?;
-            Ok::<_, &'static str>((f, offer))
+                    Ok((tokio::fs::File::from_std(file), hash))
+                }),
+            )
+            .await?
+        };
+        // Pipe admission and local prefix validation are independent. Sending
+        // any payload requires both to have succeeded.
+        let (pipe, (file, digest)) = tokio::try_join!(opening, source)?;
+        Ok(Source {
+            pipe,
+            file,
+            digest,
+            offset,
         })
-        .await
-        .map_err(|_| "io")??;
-        o.id = id.into();
-        *offered = Some(o.clone());
-        self.update(Update::Waiting);
-        self.send_prepared(file, &o).await
     }
 
-    pub(super) async fn send_prepared(&self, file: File, o: &Offer) -> Result<()> {
-        let id = &o.id;
-        {
-            let mut ledger = self.ledger();
-            let slot = ledger.active.as_mut().ok_or("cancelled")?;
-            slot.id.clone_from(id);
-            slot.size = o.size;
-            slot.bytes = 0;
-        }
-        let mut v = serde_json::to_value(&o).unwrap();
-        v["v"] = 2.into();
-        v["op"] = "file.offer".into();
-        rpc(&self.peer, v, 70).await?;
-        let mut pipe = step(15, self.peer.open_pipe(&format!("{PIPE}{id}"))).await?;
-        let mut buf = vec![0; book::CHUNK];
-        let mut file = tokio::fs::File::from_std(file);
-        let mut n = 0;
+    pub(super) async fn send_data(&self, o: &Offer, source: Source) -> Result<Pipe> {
+        let Source {
+            mut pipe,
+            mut file,
+            mut digest,
+            offset,
+        } = source;
+        let mut n = offset;
         let mut progress = None;
-        let mut digest = Sha256::new();
-        loop {
-            let bytes = step(30, file.read(&mut buf)).await?;
-            if bytes == 0 {
-                break;
-            }
+        let mut buf = vec![0; book::CHUNK];
+        let mut next = vec![0; book::CHUNK];
+        let mut bytes = step(30, file.read(&mut buf)).await?;
+        while bytes != 0 {
             n += bytes as u64;
             if n > o.size {
                 return Err("length");
             }
             digest.update(&buf[..bytes]);
-            step(30, pipe.write_all(&buf[..bytes])).await?;
-            // Local I/O progress does not acknowledge remote receipt.
+            // Tokio's filesystem pool reads ahead while the current block is
+            // in flight. Two fixed buffers bound memory and preserve byte order.
+            let (_, read) = tokio::try_join!(
+                self.network(DATA_IDLE, pipe.write_all(&buf[..bytes])),
+                step(30, file.read(&mut next)),
+            )?;
+            std::mem::swap(&mut buf, &mut next);
+            bytes = read;
             if n == o.size
                 || progress.is_none_or(|p: Instant| p.elapsed() >= Duration::from_millis(200))
             {
@@ -288,103 +130,230 @@ impl App {
         if hex::encode(digest.finalize()) != o.sha256 {
             return Err("hash");
         }
-        step(30, pipe.finish()).await?;
-        if step(verification_timeout(o.size), pipe.read_into(&mut buf)).await? != 0 {
-            return Err("mismatch");
-        }
-        timeout(30 * SECOND, async {
-            loop {
-                let v = rpc(&self.peer, json!({"v":2,"op":"file.status","id":id}), 5).await?;
-                match v["state"].as_str() {
-                    Some("saved") if saved(&v, &o) => return Ok(()),
-                    Some("failed") => return Err(wire::error(&v)?),
-                    Some("cancelled") => return Err("cancelled"),
-                    Some("verifying" | "receiving") => tokio::time::sleep(SECOND).await,
-                    _ => return Err("mismatch"),
-                }
-            }
-        })
-        .await
-        .map_err(|_| "expired")?
+        Ok(pipe)
     }
 
-    async fn receive(
+    pub(super) async fn finish_data(&self, mut pipe: Pipe) -> Result<Pipe> {
+        self.network(DATA_IDLE, pipe.finish()).await?;
+        Ok(pipe)
+    }
+
+    pub(super) async fn receipt(&self, o: &Offer, mut pipe: Pipe) -> Result<()> {
+        // One deadline covers verification, a possibly fragmented receipt and
+        // reverse FIN. A peer cannot extend it by trickling individual bytes.
+        let mut receipt = [0u8; wire::MAX_RECEIPT + 1];
+        let used = self
+            .network(verification_timeout(o.size) + RECEIPT_IO, async {
+                let mut used = 0;
+                while used < receipt.len() {
+                    let n = pipe.read_into(&mut receipt[used..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    used += n;
+                }
+                Ok::<_, peer_runtime::Error>(used)
+            })
+            .await?;
+        wire::receipt(&receipt[..used], o)
+    }
+
+    pub(super) async fn network<T, E>(
         &self,
-        o: &Offer,
-        decision: oneshot::Receiver<bool>,
-        answer: &mut Option<oneshot::Sender<Value>>,
-        pipe: &mut Option<peer_runtime::Pipe>,
-        stage: &mut Option<tempfile::NamedTempFile>,
-    ) -> Result<()> {
-        if !step(60, decision).await? {
-            return Err("rejected");
-        }
-        let (c, offer) = (self.c.clone(), o.clone());
+        limit: u32,
+        f: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        step(limit, f).await.map_err(|e| {
+            if self.recovery.is_some() {
+                "interrupted"
+            } else {
+                e
+            }
+        })
+    }
+
+    pub(super) async fn stage(
+        &self,
+        offer: Offer,
+        retained: Option<Partial>,
+        until: Instant,
+    ) -> Result<(Partial, File)> {
+        let c = self.c.clone();
         let destination = self.destination.clone();
-        let (tmp, file) = tokio::task::spawn_blocking(move || {
-            let f = storage::stage(&c, &offer, destination.as_deref())?;
-            let handle = f.as_file().try_clone().map_err(|_| "io")?;
-            Ok::<_, &'static str>((f, handle))
+        prepare_until(until, move || {
+            let part = match retained {
+                Some(part) => {
+                    storage::check_remaining(&c, offer.size, part.bytes, destination.as_deref())?;
+                    if part.file.as_file().metadata().map_err(|_| "io")?.len() != part.bytes {
+                        return Err("length");
+                    }
+                    part
+                }
+                None => Partial {
+                    file: storage::stage(&c, &offer, destination.as_deref())?,
+                    bytes: 0,
+                    digest: Sha256::new(),
+                },
+            };
+            let handle = part.file.as_file().try_clone().map_err(|_| "io")?;
+            Ok::<_, &'static str>((part, handle))
         })
         .await
-        .map_err(|_| "io")??;
-        *stage = Some(tmp);
-        let (tx, rx) = oneshot::channel();
-        self.ledger().active.as_mut().unwrap().pipe = Some(tx);
-        answer
-            .take()
-            .unwrap()
-            .send(wire::ok(&o.id))
-            .map_err(|_| "io")?;
-        *pipe = Some(step(15, step(15, rx).await?.accept()).await?);
-        let stream = pipe.as_mut().unwrap();
+    }
+
+    pub(super) async fn receive_data(
+        &self,
+        o: &Offer,
+        stream: &mut Pipe,
+        file: File,
+        part: &mut Partial,
+        mut disconnected: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<()> {
+        let resume = part.bytes > 0;
         let mut file = tokio::fs::File::from_std(file);
         let mut buf = vec![0; book::CHUNK];
-        let mut n = 0;
-        let mut digest = Sha256::new();
+        let mut next = vec![0; book::CHUNK];
         let mut prefix = Vec::new();
         let mut progress = None;
+        let first = if resume {
+            DATA_IDLE.max(verification_timeout(part.bytes))
+        } else {
+            DATA_IDLE
+        };
+        // Race link loss against reads only. The current disk write must
+        // finish and update the digest before its prefix can be retained.
+        let mut read = tokio::select! {
+            biased;
+            _ = &mut disconnected => Err("interrupted"),
+            read = self.network(first, stream.read_into(&mut buf)) => read,
+        };
         loop {
-            let bytes = step(30, stream.read_into(&mut buf)).await?;
-            if bytes == 0 {
-                break;
-            }
-            n += bytes as u64;
-            if n > o.size {
+            let bytes = match read {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    // Includes only bytes handed to the file writer, never read-ahead.
+                    step(30, file.flush()).await?;
+                    if self.recovery.is_some() {
+                        step(30, file.sync_data()).await?;
+                    }
+                    return Err(e);
+                }
+            };
+            if part.bytes + bytes as u64 > o.size {
                 return Err("length");
             }
-            if prefix.len() < 78 {
+            if prefix.len() < 78 && o.kind != "file" {
                 prefix.extend_from_slice(&buf[..bytes.min(78 - prefix.len())]);
                 if prefix.len() == 78 {
                     book::header(&o.kind, &prefix)?;
                 }
             }
-            digest.update(&buf[..bytes]);
-            step(30, file.write_all(&buf[..bytes])).await?;
-            if n == o.size
-                || progress.is_none_or(|p: Instant| p.elapsed() >= Duration::from_millis(250))
-            {
-                progress = Some(Instant::now());
-                self.progress(Update::Progress {
-                    id: o.id.clone(),
-                    bytes: n,
-                    size: o.size,
-                });
-                let message = json!({"v":2,"op":"file.progress","id":o.id,"bytes":n});
-                let _ = timeout(SECOND, self.peer.notify(message.to_string().into_bytes())).await;
-            }
+            let write = async {
+                step(30, file.write_all(&buf[..bytes])).await?;
+                part.digest.update(&buf[..bytes]);
+                part.bytes += bytes as u64;
+                let n = part.bytes;
+                if n == o.size
+                    || progress.is_none_or(|p: Instant| p.elapsed() >= Duration::from_millis(250))
+                {
+                    progress = Some(Instant::now());
+                    self.progress(Update::Progress {
+                        id: o.id.clone(),
+                        bytes: n,
+                        size: o.size,
+                    });
+                    self.progress_tx.send_replace(Some((o.id.clone(), n)));
+                }
+                Ok::<_, &'static str>(())
+            };
+            // A disk failure stops the read immediately. A network failure
+            // must let the in-flight write finish before saving the prefix.
+            let read_ahead = async {
+                Ok(tokio::select! {
+                    biased;
+                    _ = &mut disconnected => Err("interrupted"),
+                    read = self.network(DATA_IDLE, stream.read_into(&mut next)) => read,
+                })
+            };
+            let ((), following) = tokio::try_join!(write, read_ahead)?;
+            std::mem::swap(&mut buf, &mut next);
+            read = following;
         }
-        if n != o.size {
+        if part.bytes != o.size {
             return Err("length");
         }
-        if hex::encode(digest.finalize()) != o.sha256 {
+        if hex::encode(part.digest.clone().finalize()) != o.sha256 {
             return Err("hash");
         }
         step(30, file.flush()).await?;
-        self.ledger().active.as_mut().unwrap().verifying = true;
         Ok(())
     }
+
+    pub(super) async fn publish(
+        &self,
+        offer: Offer,
+        part: Partial,
+        commit: Commit,
+    ) -> Result<SavedDestination> {
+        let conf = self.c.clone();
+        let guard = commit.clone();
+        let destination = self.destination.clone();
+        let budget = verification_timeout(offer.size) * SECOND;
+        let (started, recovery_offer) = (Instant::now(), offer.clone());
+        let mut publication = tokio::task::spawn_blocking(move || {
+            storage::publish(part.file, &conf, &offer, &guard, destination.as_deref())
+        });
+        match timeout(budget, &mut publication).await {
+            Ok(done) => done.unwrap_or(Err("io")),
+            Err(_) if commit.try_cancel() => Err("expired"),
+            Err(_) => {
+                // The platform operation has started and may still save the
+                // file. Stop waiting on the link and retain any eventual receipt.
+                if let Some(recovery) = self.recovery.clone() {
+                    let peer = self.peer.peer_id();
+                    let inbox = self.c.inbox.clone();
+                    let external = self.destination.is_some();
+                    tokio::spawn(async move {
+                        if matches!(publication.await, Ok(Ok(_))) {
+                            recovery.remember_late_saved(
+                                peer,
+                                inbox,
+                                external,
+                                recovery_offer,
+                                started,
+                            );
+                        }
+                    });
+                }
+                Err("outcome_unknown")
+            }
+        }
+    }
+
+    pub(super) async fn send_receipt(&self, mut pipe: Pipe, status: Value) {
+        let sent = timeout(RECEIPT_IO * SECOND, async {
+            pipe.write_all(&status.to_string().into_bytes()).await?;
+            pipe.finish().await?;
+            // A rejected or cancelled stream can still have bytes in flight.
+            // Dropping on the first byte resets TCP and can erase the reverse
+            // receipt. Drain to FIN or abandonment under the original deadline.
+            if status["state"] != "saved" {
+                let mut discard = [0; 8192];
+                while let Ok(1..) = pipe.read_into(&mut discard).await {}
+            }
+            Ok::<_, peer_runtime::Error>(())
+        })
+        .await;
+        if status["state"] == "saved" && !matches!(sent, Ok(Ok(()))) {
+            self.peer.close();
+        }
+    }
 }
+
+// Per network operation, never a wall-clock limit on the file.
+const DATA_IDLE: u32 = 60;
+const RECEIPT_IO: u32 = 5;
 async fn step<T, E>(limit: u32, f: impl Future<Output = std::result::Result<T, E>>) -> Result<T> {
     timeout(limit * SECOND, f)
         .await
@@ -397,6 +366,6 @@ fn verification_timeout(size: u64) -> u32 {
     30 + (size / (2 * 1024 * 1024)).min(3600) as u32
 }
 
-fn saved(v: &Value, o: &Offer) -> bool {
+pub(super) fn saved(v: &Value, o: &Offer) -> bool {
     v["state"] == "saved" && v["size"] == o.size && v["sha256"] == o.sha256
 }

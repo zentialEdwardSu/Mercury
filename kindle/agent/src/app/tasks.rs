@@ -1,18 +1,17 @@
 use super::{App, HOME, TRANSFER_BUDGET, aliases, export, store};
 use demo_core::Command;
+use peer_platform_kindle::KindleTransferGuard;
 use serde_json::json;
 use std::{
     fs::File,
     io,
     path::Path,
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
+
+const EXPORT_CONNECT_BUDGET: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 #[path = "slow_export.rs"]
@@ -25,21 +24,35 @@ pub(super) struct Ready {
     since: Instant,
 }
 
+struct DeferredSend {
+    active: store::Transfer,
+    operation: Option<u64>,
+    outgoing: std::collections::VecDeque<store::Transfer>,
+    draft: bool,
+    pdf: Option<tempfile::TempDir>,
+}
+
 pub(super) struct Tasks {
+    pub preview_worker: Option<JoinHandle<Option<tempfile::TempDir>>>,
+    preview_dir: Option<tempfile::TempDir>,
+    preview_serial: u64,
     pub worker: Option<JoinHandle<Result<export::Product, &'static str>>>,
     worker_name: Option<String>,
-    stop: Arc<AtomicBool>,
+    stop: watch::Sender<bool>,
     source: Option<export::Source>,
     target: Option<peer_runtime::PeerId>,
     warning: Option<export::Product>,
     pub ready: Option<Ready>,
+    pub export_operation: Option<u64>,
     sending: Option<tempfile::TempDir>,
     pub selected: crate::documents::Draft,
     pub send_after_connect: Option<(peer_runtime::PeerId, u64)>,
     pub sending_draft: bool,
     pub outgoing: std::collections::VecDeque<store::Transfer>,
     pub active: Option<store::Transfer>,
-    pub lease_started: Instant,
+    pub file_operation: Option<u64>,
+    deferred_send: Option<DeferredSend>,
+    lease: Option<(KindleTransferGuard, Instant)>,
     pub share_check: Instant,
     pub progress: u64,
     pub recent_dirty: bool,
@@ -47,20 +60,26 @@ pub(super) struct Tasks {
 impl Default for Tasks {
     fn default() -> Self {
         Self {
+            preview_worker: None,
+            preview_dir: None,
+            preview_serial: 0,
             worker: None,
             worker_name: None,
-            stop: Arc::default(),
+            stop: watch::channel(false).0,
             source: None,
             target: None,
             warning: None,
             ready: None,
+            export_operation: None,
             sending: None,
             selected: Default::default(),
             sending_draft: false,
             send_after_connect: None,
             outgoing: Default::default(),
             active: None,
-            lease_started: Instant::now(),
+            file_operation: None,
+            deferred_send: None,
+            lease: None,
             share_check: Instant::now(),
             progress: 0,
             recent_dirty: false,
@@ -78,19 +97,60 @@ impl Tasks {
         self.source.is_some() && !self.reserved()
     }
     pub fn detach(&mut self) {
+        self.stop_preview();
         // Approved work owns its own snapshot and recipient.
         self.target = None;
         self.source = None;
         self.send_after_connect = None;
     }
     pub fn clear_export(&mut self) {
+        self.stop_preview();
         self.target = None;
         self.warning = None;
         self.ready = None;
+        self.export_operation = None;
         self.cancel_worker();
     }
     pub fn cancel_worker(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.send_replace(true);
+    }
+
+    fn stop_preview(&mut self) {
+        if let Some(worker) = self.preview_worker.take() {
+            // Dropping run_tool's child stops the converter as well.
+            worker.abort();
+        }
+        self.preview_dir = None;
+    }
+
+    pub fn release_export_lease(&mut self) {
+        self.lease = None;
+    }
+
+    pub fn has_export_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    pub fn defer_send(&mut self) {
+        self.deferred_send = Some(DeferredSend {
+            active: self.active.take().expect("queued transfer metadata"),
+            operation: self.file_operation.take(),
+            outgoing: std::mem::take(&mut self.outgoing),
+            draft: std::mem::take(&mut self.sending_draft),
+            pdf: self.sending.take(),
+        });
+    }
+
+    pub fn restore_send(&mut self) -> bool {
+        let Some(send) = self.deferred_send.take() else {
+            return false;
+        };
+        self.active = Some(send.active);
+        self.file_operation = send.operation;
+        self.outgoing = send.outgoing;
+        self.sending_draft = send.draft;
+        self.sending = send.pdf;
+        true
     }
 }
 pub(super) fn show_window() {
@@ -107,26 +167,51 @@ pub(super) fn show_window() {
 impl App {
     pub(super) fn identity(&self) -> io::Result<(String, String)> {
         let peer = self
-            .live
-            .as_ref()
+            .radio
+            .connected()
             .ok_or(io::ErrorKind::NotConnected)?
+            .link
             .live
             .info()
             .peer_id;
         Ok((aliases::format(peer), self.aliases.name(peer)))
     }
+    pub(super) fn record_draft_sent(&mut self) -> io::Result<()> {
+        let transfer = self.tasks.active.take().ok_or(io::ErrorKind::InvalidData)?;
+        self.tasks.sending = None;
+        self.tasks.progress = 0;
+        self.tasks.recent_dirty = true;
+        store::sent(store::db(), &mut self.tasks.selected, &transfer)
+    }
+
     pub(super) fn record(&mut self, result: &str) {
         if let Some(t) = self.tasks.active.take() {
             self.tasks.sending = None;
-            self.tasks.recent_dirty = true;
-            if store::append(t, result).is_err() {
-                eprintln!("Mercury history write failed")
-            }
+            self.write_history(t, result);
         }
         self.tasks.progress = 0;
     }
+
+    pub(super) fn record_deferred_send(&mut self, result: &str) {
+        if let Some(send) = self.tasks.deferred_send.take() {
+            self.write_history(send.active, result);
+        }
+    }
+
+    fn write_history(&mut self, transfer: store::Transfer, result: &str) {
+        self.tasks.recent_dirty = true;
+        if store::append(transfer, result).is_err() {
+            eprintln!("Mercury history write failed")
+        }
+    }
+
     pub(super) fn can_edit(&self) -> io::Result<()> {
         if self.tasks.sending_draft
+            || self
+                .tasks
+                .deferred_send
+                .as_ref()
+                .is_some_and(|send| send.draft)
             || self.tasks.send_after_connect.is_some()
             || self.tasks.reserved()
         {
@@ -151,10 +236,7 @@ impl App {
     }
 
     pub(super) async fn send_selected(&mut self) -> io::Result<()> {
-        if self.tasks.active.is_some()
-            || self.tasks.reserved()
-            || self.tasks.selected.items.is_empty()
-        {
+        if self.file_busy() || self.tasks.reserved() || self.tasks.selected.items.is_empty() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let (_, peer) = self.identity()?;
@@ -179,12 +261,15 @@ impl App {
         self.tasks.sending_draft = true;
         self.tasks.active = list.pop_front();
         self.tasks.outgoing = list;
-        self.event("sending", json!({"count":self.tasks.selected.items.len()}))
-            .await
+        self.event(
+            "sending",
+            json!({"count":self.tasks.selected.items.len(),"operation":self.tasks.file_operation}),
+        )
+        .await
     }
 
     pub(super) fn send_file(&mut self, name: String, file: File) -> io::Result<()> {
-        if self.tasks.active.is_some() || self.tasks.reserved() {
+        if self.file_busy() || self.tasks.reserved() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let (_, peer) = self.identity()?;
@@ -260,42 +345,69 @@ impl App {
         }
         Ok(())
     }
+    pub(super) async fn publish_waiting(&self) -> io::Result<()> {
+        let name = self.tasks.active.as_ref().map(|t| &t.name);
+        self.event(
+            "waiting",
+            json!({"name":name,"operation":self.tasks.file_operation}),
+        )
+        .await
+    }
+
     pub(super) async fn snapshot(&mut self) -> io::Result<()> {
         self.event("hello", json!({"version":env!("CARGO_PKG_VERSION"),"name":self.local_name,"count":self.tasks.selected.items.len(),"revision":self.tasks.selected.revision})).await?;
         self.tasks.recent_dirty = true;
-        if let Some(link) = &self.live {
+        if let Some(connected) = self.radio.connected() {
             let (peer, name) = self.identity()?;
             self.event(
                 "session",
-                json!({"peer":peer,"name":name,"network":link.network.name()}),
+                json!({"peer":peer,"name":name,"network":connected.link.network.name()}),
             )
             .await?;
-        } else if self.connecting.is_none() && !self.tasks.reserved() {
-            self.event("idle", json!({})).await?;
+        } else if self.radio.handing_off() {
+            self.publish_handoff().await?;
+        } else if self.radio.blocked() || !self.tasks.reserved() {
+            self.publish_unlinked_radio().await?;
         }
-        if let Some(t) = &self.tasks.active {
-            if let Some(id) = &self.pending_offer {
+        if let Some(connected) = self.radio.connected().filter(|c| c.file.busy()) {
+            let file = &connected.file;
+            if let Some((id, t)) = file.offer_id().zip(self.tasks.active.as_ref()) {
                 self.event(
                     "file_offer",
-                    json!({"transfer":id,"name":t.name,"size":t.size}),
+                    json!({"transfer":id,"name":t.name,"size":t.size,"operation":self.tasks.file_operation}),
                 )
                 .await?;
-            } else {
+            } else if let Some(stage) = self.file_stage() {
+                self.event("file_stage", stage).await?;
+            } else if file.awaiting_batch_file() {
                 self.event(
-                    "file_progress",
-                    json!({"name":t.name,"size":t.size,"bytes":self.tasks.progress}),
+                    "file_batch_waiting",
+                    json!({"operation":self.tasks.file_operation}),
+                )
+                .await?;
+            } else if file.waiting_for_approval() {
+                self.publish_waiting().await?;
+            } else if file.has_lease() {
+                self.publish_file_preparing().await?;
+            } else if file.rejecting() {
+                self.event(
+                    "file_rejecting",
+                    json!({"operation":self.tasks.file_operation}),
                 )
                 .await?;
             }
         } else if let Some(ready) = &self.tasks.ready {
             self.event(
                 "exporting",
-                json!({"name":ready.product.source.name, "connecting":true}),
+                json!({"name":ready.product.source.name, "connecting":true,"operation":self.tasks.export_operation}),
             )
             .await?;
         } else if self.tasks.worker.is_some() {
-            self.event("exporting", json!({"name":self.tasks.worker_name}))
-                .await?;
+            self.event(
+                "exporting",
+                json!({"name":self.tasks.worker_name,"operation":self.tasks.export_operation}),
+            )
+            .await?;
         } else if let Some(p) = &self.tasks.warning {
             self.warning(p).await?;
         } else {
@@ -304,10 +416,9 @@ impl App {
         Ok(())
     }
     pub(super) async fn stop_export(&mut self) -> io::Result<()> {
-        if self.tasks.ready.is_some()
-            && let Some(connector) = &self.connecting
-        {
-            connector.cancel();
+        if self.tasks.ready.is_some() && self.radio.handing_off() {
+            self.radio.cancel_handoff();
+            self.publish_handoff().await?;
         }
         let pending = self.tasks.reserved() || self.tasks.source.is_some();
         self.tasks.clear_export();
@@ -322,7 +433,7 @@ impl App {
         if !self.services.export {
             return Ok(());
         }
-        if self.tasks.reserved() || self.tasks.active.is_some() || self.connecting.is_some() {
+        if self.tasks.reserved() || self.file_busy() || self.radio.handing_off() {
             return Ok(());
         }
         if Path::new(HOME).join("share.json").exists() {
@@ -345,8 +456,8 @@ impl App {
                 json!({"name":doc.name,"pages":doc.pages,"mode":doc.mode}),
             )
             .await?;
-            if let Some(link) = &self.live {
-                let id = link.live.info().peer_id;
+            if let Some(connected) = self.radio.connected() {
+                let id = connected.link.live.info().peer_id;
                 self.export_target(id, self.aliases.name(id)).await?;
             }
         }
@@ -360,15 +471,23 @@ impl App {
     ) -> io::Result<()> {
         if !self.tasks.choosing_recipient()
             || !self.runtime.is_pinned(peer)
-            || self.tasks.active.is_some()
+            || self.forget_queue.pending(peer)
+            || self.file_busy()
         {
             return Err(io::ErrorKind::NotFound.into());
         }
         // This also covers a just-completed first pairing and a share opened
         // on an existing idle connection. Do not hold either for the converter.
-        if self.live.is_some() {
-            self.close_radio().await?;
+        if self.radio.connected().is_some() {
+            let closed = self.close_radio().await;
             self.next_retry = Instant::now();
+            self.publish_unlinked_radio().await?;
+            if let Err(error) = closed {
+                self.error(&error).await?;
+                if self.radio.blocked() {
+                    return self.export_error("无线连接未能释放，请重新分享").await;
+                }
+            }
         }
         self.tasks.target = Some(peer);
         self.event(
@@ -378,13 +497,61 @@ impl App {
         .await
     }
 
-    pub(super) async fn convert(&mut self, mode: Option<String>) -> io::Result<()> {
+    pub(super) fn preview_pages(&mut self, first: u32, serial: u64) -> io::Result<()> {
+        self.tasks.stop_preview();
+        if first == 0 {
+            return Ok(());
+        }
+        let source = self
+            .tasks
+            .source
+            .as_ref()
+            .filter(|s| {
+                self.services.export
+                    && self.tasks.target.is_some()
+                    && self.tasks.worker.is_none()
+                    && s.mode != "book"
+                    && first <= s.pages
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .clone();
+        self.tasks.preview_serial = serial;
+        self.tasks.preview_worker = Some(tokio::spawn(
+            async move { source.preview(first).await.ok() },
+        ));
+        Ok(())
+    }
+
+    pub(super) async fn finish_preview(
+        &mut self,
+        dir: Option<tempfile::TempDir>,
+    ) -> io::Result<()> {
+        self.tasks.preview_worker = None;
+        self.tasks.preview_dir = dir;
+        let token = self
+            .tasks
+            .preview_dir
+            .as_ref()
+            .and_then(|d| d.path().file_name()?.to_str()?.strip_prefix("preview-"))
+            .unwrap_or_default();
+        self.event(
+            "page_preview",
+            json!({"serial": self.tasks.preview_serial, "token": token}),
+        )
+        .await
+    }
+
+    pub(super) async fn convert(
+        &mut self,
+        mode: Option<String>,
+        pages: Option<String>,
+    ) -> io::Result<()> {
         if !self.services.export {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        if self.tasks.active.is_some()
-            || self.live.is_some()
-            || self.connecting.is_some()
+        if self.file_busy()
+            || self.radio.connected().is_some()
+            || self.radio.handing_off()
             || self.tasks.worker.is_some()
         {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -400,22 +567,41 @@ impl App {
             .as_ref()
             .ok_or(io::ErrorKind::NotFound)?
             .clone();
-        self.transfer = Some(self.power.acquire_transfer(TRANSFER_BUDGET)?);
-        self.tasks.target = None;
-        self.tasks.lease_started = Instant::now();
-        let stop = Arc::new(AtomicBool::new(false));
-        self.tasks.stop = stop.clone();
+        let operation = self.new_operation()?;
+        self.tasks.stop_preview();
+        self.tasks.lease = Some((
+            self.power.acquire_transfer(TRANSFER_BUDGET)?,
+            Instant::now(),
+        ));
+        self.tasks.export_operation = Some(operation);
+        let (cancel, stop) = watch::channel(false);
+        self.tasks.stop = cancel;
         self.tasks.worker_name = Some(src.name.clone());
         self.tasks.worker = Some(tokio::task::spawn_blocking(move || {
-            src.convert(peer, stop, mode)
+            src.convert(peer, stop, mode, pages)
         }));
-        self.event("exporting", json!({"name":self.tasks.worker_name}))
-            .await
+        self.event(
+            "exporting",
+            json!({"name":self.tasks.worker_name,"operation":operation}),
+        )
+        .await
+    }
+
+    pub(super) fn renew_export_lease(&mut self) {
+        if self
+            .tasks
+            .lease
+            .as_ref()
+            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(10 * 60))
+            && let Ok(lease) = self.power.acquire_transfer(TRANSFER_BUDGET)
+        {
+            self.tasks.lease = Some((lease, Instant::now()));
+        }
     }
     async fn warning(&self, p: &export::Product) -> io::Result<()> {
         self.event(
             "export_warning",
-            json!({"name":p.source.name,"pages":p.damaged,"unlocated":p.unlocated}),
+            json!({"name":p.source.name,"pages":p.damaged,"unlocated":p.unlocated,"operation":self.tasks.export_operation}),
         )
         .await
     }
@@ -425,12 +611,11 @@ impl App {
     ) -> io::Result<()> {
         self.tasks.worker = None;
         self.tasks.worker_name = None;
-        self.transfer = None;
-        let result = if !self.services.export || self.tasks.stop.load(Ordering::Relaxed) {
-            Err("已取消导出")
-        } else {
-            result
-        };
+        self.tasks.release_export_lease();
+        let recipient = self.tasks.target.take();
+        if !self.services.export || *self.tasks.stop.borrow() {
+            return self.export_error("已取消导出").await;
+        }
         match result {
             Ok(p) => {
                 if !p.damaged.is_empty() || p.unlocated != 0 {
@@ -441,16 +626,22 @@ impl App {
                 }
             }
             Err(message) => {
-                self.event(
-                    "export_error",
-                    json!({"message":message,"reset":self.tasks.source.is_none()}),
-                )
-                .await?
+                self.tasks.export_operation = None;
+                self.tasks.target = recipient.filter(|peer| self.runtime.is_pinned(*peer));
+                let reset = self.tasks.source.is_none() || self.tasks.target.is_none();
+                if reset {
+                    self.tasks.source = None;
+                }
+                self.event("export_error", json!({"message":message,"reset":reset}))
+                    .await?
             }
         }
         Ok(())
     }
-    pub(super) async fn confirm(&mut self, allow: bool) -> io::Result<()> {
+    pub(super) async fn confirm(&mut self, operation: u64, allow: bool) -> io::Result<()> {
+        if self.tasks.export_operation != Some(operation) {
+            return Ok(());
+        }
         if allow && !self.services.export {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -470,7 +661,7 @@ impl App {
         self.tasks.source = None;
         self.event(
             "exporting",
-            json!({"name":product.source.name,"connecting":true}),
+            json!({"name":product.source.name,"connecting":true,"operation":self.tasks.export_operation}),
         )
         .await?;
         self.tasks.ready = Some(Ready {
@@ -484,33 +675,46 @@ impl App {
         let Some(ready) = &self.tasks.ready else {
             return Ok(());
         };
-        if self.connecting.is_some() {
+        if self.radio.handing_off() {
             return Ok(());
         }
         let target = ready.product.recipient;
         if !self.runtime.is_pinned(target) {
             return self.export_error("配对已失效，请重新配对").await;
         }
-        if ready.since.elapsed() >= Duration::from_secs(30) || self.scan_cleanup_failed {
+        if ready.since.elapsed() >= EXPORT_CONNECT_BUDGET || self.radio.blocked() {
             return self
                 .export_error("PDF 已生成，未找到接收设备，请重新分享")
                 .await;
         }
-        let row = self.scan.as_ref().and_then(|scan| {
+        let row = self.radio.scan().and_then(|scan| {
             scan.rows.iter().find(|d| {
                 matches!(d.authentication(), super::D1Authentication::Resume(peer) if peer == target)
             })
         });
-        if let Some(row) = row
-            && self.select(row.id().1).is_err()
-        {
-            return self.export_error("无法连接接收设备，请重新分享").await;
+        if let Some(row) = row {
+            if self.select(row.id().1).is_err() {
+                return self.export_error("无法连接接收设备，请重新分享").await;
+            }
+            self.publish_handoff().await?;
         }
         Ok(())
     }
 
+    pub(super) fn export_deadline(&self) -> Option<Instant> {
+        if self.radio.handing_off() {
+            return None;
+        }
+        self.tasks
+            .ready
+            .as_ref()
+            .map(|ready| ready.since + EXPORT_CONNECT_BUDGET)
+    }
+
     pub(super) async fn export_error(&mut self, message: &str) -> io::Result<()> {
         self.tasks.ready = None;
+        self.tasks.warning = None;
+        self.tasks.export_operation = None;
         self.tasks.source = None;
         self.event("export_error", json!({"message":message,"reset":true}))
             .await
@@ -518,9 +722,10 @@ impl App {
 
     pub(super) async fn send_export(&mut self) -> io::Result<()> {
         let peer = self
-            .live
-            .as_ref()
+            .radio
+            .connected()
             .ok_or(io::ErrorKind::NotConnected)?
+            .link
             .live
             .info()
             .peer_id;
@@ -542,8 +747,12 @@ impl App {
             return self.export_error("无法发送 PDF，请重新分享").await;
         }
         self.tasks.sending = Some(product.dir);
-        self.event("export_queued", json!({"name":pending.name}))
-            .await?;
+        self.tasks.export_operation = None;
+        self.event(
+            "export_queued",
+            json!({"name":pending.name,"operation":self.tasks.file_operation}),
+        )
+        .await?;
         self.tasks.active = Some(pending);
         Ok(())
     }

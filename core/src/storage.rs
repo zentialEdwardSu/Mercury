@@ -48,16 +48,27 @@ enum Phase {
     #[default]
     Pending,
     Cancelled,
-    Saved,
+    Publishing,
 }
 impl Commit {
-    pub fn cancel(&self) -> bool {
+    pub fn try_cancel(&self) -> bool {
         let mut phase = self.0.lock().unwrap();
-        if matches!(*phase, Phase::Saved) {
-            return true;
+        if matches!(*phase, Phase::Publishing) {
+            return false;
         }
         *phase = Phase::Cancelled;
-        false
+        true
+    }
+
+    // Claim the publication before invoking a filesystem or platform call.
+    // The session actor must be able to arbitrate cancellation during that call.
+    fn begin_publication(&self) -> Result<()> {
+        let mut phase = self.0.lock().unwrap();
+        if matches!(*phase, Phase::Cancelled) {
+            return Err("cancelled");
+        }
+        *phase = Phase::Publishing;
+        Ok(())
     }
     pub fn check(&self) -> Result<()> {
         if matches!(*self.0.lock().unwrap(), Phase::Cancelled) {
@@ -166,6 +177,15 @@ pub(crate) fn check_space(
     size: u64,
     destination: Option<&dyn ReceiveDestination>,
 ) -> Result<()> {
+    check_remaining(c, size, 0, destination)
+}
+
+pub(crate) fn check_remaining(
+    c: &Config,
+    size: u64,
+    retained: u64,
+    destination: Option<&dyn ReceiveDestination>,
+) -> Result<()> {
     plain(&c.inbox)?;
     fs::create_dir_all(&c.inbox).map_err(|_| "io")?;
     plain(&c.inbox)?;
@@ -184,6 +204,7 @@ pub(crate) fn check_space(
         } else {
             1
         })
+        .and_then(|n| n.checked_sub(retained))
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
         .ok_or("no_space")?;
     if available(&c.inbox)? < space {
@@ -222,19 +243,14 @@ pub(crate) fn publish(
             ..offer.clone()
         };
         let mut pending = destination.prepare(tmp.path(), &offer, &|| commit.check().is_err())?;
-        let result = {
-            let mut phase = commit.0.lock().unwrap();
-            if matches!(*phase, Phase::Cancelled) {
-                return Err("cancelled");
-            }
-            let publication = pending.commit()?;
-            *phase = Phase::Saved;
-            SavedDestination::Published(publication)
-        };
-        return Ok(result);
+        commit.begin_publication()?;
+        return pending.commit().map(SavedDestination::Published);
     }
     let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
     plain(&c.inbox)?;
+    if !c.kindle {
+        commit.begin_publication()?;
+    }
     for i in 0..10000 {
         commit.check()?;
         let candidate = if i == 0 {
@@ -288,12 +304,7 @@ pub(crate) fn publish(
                 }
                 #[cfg(windows)]
                 drop(out);
-                let mut phase = commit.0.lock().unwrap();
-                if matches!(*phase, Phase::Cancelled) {
-                    return Err("cancelled");
-                }
-                *phase = Phase::Saved;
-                Ok(())
+                commit.begin_publication()
             })();
             if let Err(e) = copied {
                 let _ = fs::remove_file(&dest);
@@ -303,15 +314,8 @@ pub(crate) fn publish(
             drop(tmp);
             return Ok(SavedDestination::File(dest));
         }
-        let mut phase = commit.0.lock().unwrap();
-        if matches!(*phase, Phase::Cancelled) {
-            return Err("cancelled");
-        }
         match tmp.persist_noclobber(&dest) {
-            Ok(_) => {
-                *phase = Phase::Saved;
-                return Ok(SavedDestination::File(dest));
-            }
+            Ok(_) => return Ok(SavedDestination::File(dest)),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => tmp = e.file,
             Err(_) => return Err("io"),
         }
@@ -363,7 +367,7 @@ mod tests {
             assert!(!cancelled());
             self.calls.prepare.fetch_add(1, Ordering::SeqCst);
             if let Some(commit) = &self.cancel_during_prepare {
-                assert!(!commit.cancel());
+                assert!(commit.try_cancel());
                 assert!(cancelled());
             }
             Ok(Box::new(Pending {
@@ -462,7 +466,7 @@ mod tests {
                 calls.discard.load(Ordering::SeqCst),
                 usize::from(!bad_hash && (cancelled || fail_commit))
             );
-            assert_eq!(commit.cancel(), !bad_hash && !cancelled && !fail_commit);
+            assert_eq!(commit.try_cancel(), bad_hash || cancelled);
             assert_eq!(fs::read_dir(&config.inbox).unwrap().count(), 0);
         }
     }

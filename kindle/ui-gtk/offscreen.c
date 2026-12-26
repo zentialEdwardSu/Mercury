@@ -1,5 +1,6 @@
 // Firmware layout smoke test. Synthetic events only. No foreground window,
-// sockets, service, book data, input capture or radio operations.
+// service, book data, input capture or radio operations.
+#define PREVIEW_ROOT "."
 #define main app_main
 #include "main.c"
 #undef main
@@ -177,6 +178,32 @@ int main(int argc, char **argv) {
   feed("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"手写笔记.pdf\","
        "\"pages\":16,\"mode\":\"notebook\"}");
   save_screen("send.png");
+  // Optional synthetic thumbnails in ./preview-Synthetic123/{0..8}.png.
+  int ends[2];
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ends) == 0);
+  channel = ends[0];
+  CLICK(OPEN_PAGES);
+  feed("{\"v\":1,\"gen\":1,\"event\":\"page_preview\",\"serial\":1,"
+       "\"token\":\"Synthetic123\"}");
+  CLICK(PAGE_TILE + 1);
+  save_screen("page-single.png");
+  CLICK(PAGE_MODE);
+  save_screen("page-mode.png");
+  CLICK(PAGE_TILE + 3);
+  CLICK(PAGE_TILE + 7);
+  save_screen("page-multi.png");
+  CLICK(PAGE_ALL);
+  save_screen("page-all.png");
+  CLICK(PAGE_ALL);
+  CLICK(PAGE_TILE + 1);
+  CLICK(PAGE_TILE + 3);
+  CLICK(PAGE_TILE + 7);
+  CLICK(PAGE_OK);
+  assert(picker.saved.count == 3 && u.page == SESSION);
+  save_screen("page-confirmed.png");
+  close(ends[0]);
+  close(ends[1]);
+  channel = -1;
   feed("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"阅读笔记.pdf\","
        "\"pages\":0,\"mode\":\"book\"}");
   save_screen("book.png");
@@ -195,10 +222,11 @@ int main(int argc, char **argv) {
        "\"01234567890123456789012345678901\",\"name\":\"读书笔记.pdf\","
        "\"size\":3623549}");
   save_screen("receive.png");
-  u.active_transfer = true;
+  u.file_active = true;
   clear_offer();
-  feed("{\"v\":1,\"gen\":1,\"event\":\"file_progress\",\"name\":\"读书笔记."
-       "pdf\",\"size\":3623549,\"bytes\":2152000}");
+  feed("{\"v\":1,\"gen\":1,\"event\":\"file_stage\",\"stage\":\"streaming\","
+       "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"读书笔记.pdf\","
+       "\"size\":3623549,\"bytes\":2152000}");
   save_screen("progress.png");
   feed(
       "{\"v\":1,\"gen\":1,\"event\":\"file_saved\",\"name\":\"读书笔记.pdf\"}");

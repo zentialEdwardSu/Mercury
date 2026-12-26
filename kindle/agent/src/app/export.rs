@@ -6,13 +6,12 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, runtime::Handle, sync::watch};
+#[path = "../../../selection.rs"]
+mod selection;
 #[cfg(test)]
 const TOOL: &str = "./mercury-kfx";
 #[cfg(not(test))]
@@ -138,17 +137,23 @@ fn read(path: &Path) -> Result<Source, &'static str> {
     }
     let mut title = h.name;
     let source = match h.kind.as_str() {
-        "notebook" if uuid(&h.source) => Path::new("/mnt/us/.notebooks").join(h.source).join("nbk"),
+        "notebook" if uuid(&h.source) => {
+            #[cfg(not(test))]
+            let root = Path::new("/mnt/us/.notebooks");
+            // Device tests use a synthetic KDF without touching the user's notebooks.
+            #[cfg(test)]
+            let root = std::env::current_dir().map_err(|_| bad)?.join(".notebooks");
+            root.join(h.source).join("nbk")
+        }
         "book" if valid_relative(&h.source) => Path::new(DOCUMENTS).join(&h.source),
         _ => return Err(bad),
     };
     let snapshot = stamp(&source).map_err(|_| bad)?;
     let inspect = |op: &str| -> Result<serde_json::Value, &'static str> {
-        let info = Command::new(TOOL)
-            .arg(op)
-            .arg(&source)
-            .output()
-            .map_err(|_| "导出工具不可用")?;
+        let mut tool = Command::new(TOOL);
+        tool.arg(op).arg(&source);
+        let (_cancel, stop) = watch::channel(false);
+        let info = Handle::current().block_on(run_tool(tool, stop, Duration::from_secs(30)))?;
         if !info.status.success() {
             return Err(failure(&info.stderr));
         }
@@ -167,6 +172,21 @@ fn read(path: &Path) -> Result<Source, &'static str> {
             return Err("页数不一致，请保存后重试");
         }
         ("notebook", pages)
+    } else if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        let count = inspect("inspect-pdf")?["pages"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or(bad)?;
+        title = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or(bad)?
+            .into();
+        ("pdf", count)
     } else {
         let (mode, pages) = match inspect("inspect-kfx")?["pdf_resources"].as_u64() {
             Some(1) => {
@@ -185,14 +205,19 @@ fn read(path: &Path) -> Result<Source, &'static str> {
             _ => return Err("原文不唯一"),
         };
         let linked = annotations::locate(&source, mode == "book")?;
-        if !linked.title.is_empty() {
-            title = linked.title.clone();
-        } else if let Some(stem) = source.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = source.file_stem().and_then(|s| s.to_str()) {
             title = stem.into()
         }
-        let note_version = stamp(&linked.path).map_err(|_| bad)?;
-        notes = Some((linked, note_version));
-        (mode, pages)
+        if let Some(linked) = linked {
+            if !linked.title.is_empty() {
+                title = linked.title.clone();
+            }
+            let note_version = stamp(&linked.path).map_err(|_| bad)?;
+            notes = Some((linked, note_version));
+            (mode, pages)
+        } else {
+            ("pdf", pages)
+        }
     };
     Ok(Source {
         name: filename(&title),
@@ -203,6 +228,47 @@ fn read(path: &Path) -> Result<Source, &'static str> {
         stamp: snapshot,
     })
 }
+// Both pipes must be drained while the tool runs. A full pipe otherwise
+// prevents the very exit that the export worker is waiting to observe.
+async fn run_tool(
+    tool: Command,
+    mut stop: watch::Receiver<bool>,
+    budget: Duration,
+) -> Result<Output, &'static str> {
+    if *stop.borrow() {
+        return Err("导出已取消");
+    }
+    let mut child = tokio::process::Command::from(tool)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "导出工具不可用")?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (mut report, mut errors) = (Vec::new(), Vec::new());
+    let result = tokio::select! {
+        biased;
+        _ = stop.wait_for(|cancelled| *cancelled) => Err("导出已取消"),
+        _ = tokio::time::sleep(budget) => Err("导出超时"),
+        result = async {
+            tokio::try_join!(child.wait(), stdout.read_to_end(&mut report), stderr.read_to_end(&mut errors))
+        } => result.map(|(status, _, _)| status).map_err(|_| "转换失败"),
+    };
+    match result {
+        Ok(status) => Ok(Output {
+            status,
+            stdout: report,
+            stderr: errors,
+        }),
+        Err(reason) => {
+            let _ = child.kill().await;
+            Err(reason)
+        }
+    }
+}
+
 fn failure(stderr: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(stderr);
     if s.contains("PENDING") {
@@ -216,6 +282,53 @@ fn failure(stderr: &[u8]) -> &'static str {
     }
 }
 impl Source {
+    fn tool(
+        &self,
+        op: &str,
+        out: &Path,
+    ) -> Result<(Command, Option<tempfile::NamedTempFile>), &'static str> {
+        let mut tool = Command::new(TOOL);
+        tool.arg(op).arg(&self.path);
+        let mut index = None;
+        if let Some((notes, _)) = &self.notes {
+            use std::io::Write;
+            // Keep the annotation index on private storage, outside the book volume.
+            let mut tmp = tempfile::NamedTempFile::new_in(HOME).map_err(|_| "索引暂存失败")?;
+            tmp.write_all(notes.map.as_bytes())
+                .map_err(|_| "索引暂存失败")?;
+            tool.arg(&notes.path).arg(tmp.path());
+            index = Some(tmp);
+        }
+        tool.arg(out);
+        Ok((tool, index))
+    }
+
+    pub async fn preview(self, first: u32) -> Result<tempfile::TempDir, &'static str> {
+        let bad = "预览不可用";
+        if !(1..=self.pages).contains(&first) || !self.unchanged() {
+            return Err(bad);
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("preview-")
+            .rand_bytes(12)
+            .tempdir_in(HOME)
+            .map_err(|_| bad)?;
+        let (mut tool, _index) = self.tool(self.mode, &dir.path().join("preview.pdf"))?;
+        tool.arg("--preview")
+            .arg(self.pages.to_string())
+            .arg(first.to_string());
+        let (_cancel, stop) = watch::channel(false);
+        let info = run_tool(tool, stop, Duration::from_secs(60)).await?;
+        if !info.status.success() || !self.unchanged() {
+            return Err(bad);
+        }
+        let report: Report = serde_json::from_slice(&info.stdout).map_err(|_| bad)?;
+        if report.pages != (self.pages - first + 1).min(selection::TILES as u32) {
+            return Err(bad);
+        }
+        Ok(dir)
+    }
+
     fn unchanged(&self) -> bool {
         stamp(&self.path).is_ok_and(|s| s == self.stamp)
             && self
@@ -234,9 +347,14 @@ impl Source {
     pub fn convert(
         mut self,
         recipient: peer_runtime::PeerId,
-        stop: Arc<AtomicBool>,
+        stop: watch::Receiver<bool>,
         mode: Option<String>,
+        pages: Option<String>,
     ) -> Result<Product, &'static str> {
+        let selected = pages
+            .as_deref()
+            .map(|mask| selection::decode_pages(self.pages as usize, mask).ok_or("请重新选择页面"))
+            .transpose()?;
         let changed = "笔记已更改，请重新分享";
         if !self.current() {
             return Err(changed);
@@ -255,6 +373,7 @@ impl Source {
             .map_err(|_| "空间不足")?;
         let out = dir.path().join("output.pdf");
         let op = match (self.mode, mode.as_deref()) {
+            ("pdf", None) => "pdf",
             ("notebook", None) => "notebook",
             ("annotated", None) => "annotated",
             ("book", Some("book")) => "book",
@@ -264,38 +383,12 @@ impl Source {
             }
             _ => return Err("请重新选择导出方式"),
         };
-        let mut tool = Command::new(TOOL);
-        tool.arg(op).arg(&self.path);
-        let mut index = None;
-        if let Some((notes, _)) = &self.notes {
-            use std::io::Write;
-            // Keep the annotation index on private storage, outside the book volume.
-            let mut tmp = tempfile::NamedTempFile::new_in(HOME).map_err(|_| "索引暂存失败")?;
-            tmp.write_all(notes.map.as_bytes())
-                .map_err(|_| "索引暂存失败")?;
-            tool.arg(&notes.path).arg(tmp.path());
-            index = Some(tmp);
+        let (mut tool, index) = self.tool(op, &out)?;
+        if let Some(mask) = pages {
+            tool.arg("--pages").arg(self.pages.to_string()).arg(mask);
         }
-        let mut child = tool
-            .arg(&out)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| "导出工具不可用")?;
-        let started = Instant::now();
-        loop {
-            if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(1800) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("导出已取消");
-            }
-            if child.try_wait().map_err(|_| "转换失败")?.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        let info = child.wait_with_output().map_err(|_| "转换失败")?;
+        let info =
+            Handle::current().block_on(run_tool(tool, stop.clone(), Duration::from_secs(1800)))?;
         drop(index);
         if !info.status.success() {
             return Err(failure(&info.stderr));
@@ -305,7 +398,8 @@ impl Source {
         }
         let report: Report = serde_json::from_slice(&info.stdout).map_err(|_| "无法核对 PDF")?;
         if report.pages == 0
-            || (self.mode != "book" && report.pages != self.pages)
+            || (self.mode != "book"
+                && report.pages != selected.as_ref().map_or(self.pages, |s| s.len() as u32))
             || report
                 .damaged
                 .iter()
@@ -324,7 +418,12 @@ impl Source {
         let damaged = report
             .damaged
             .iter()
-            .map(u32::to_string)
+            .map(|p| {
+                selected
+                    .as_ref()
+                    .map_or(*p, |s| s[*p as usize - 1] as u32 + 1)
+                    .to_string()
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if damaged.len() > 380 {
@@ -337,15 +436,14 @@ impl Source {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&out)
             .map_err(|_| "无法读取 PDF")?;
-        let pdf =
-            demo_core::book::PreparedKindle::new(&self.name, file, || stop.load(Ordering::Relaxed))
-                .map_err(|e| {
-                    if e == "cancelled" {
-                        "已取消导出"
-                    } else {
-                        "无法核对 PDF"
-                    }
-                })?;
+        let pdf = demo_core::book::PreparedKindle::new(&self.name, file, || *stop.borrow())
+            .map_err(|e| {
+                if e == "cancelled" {
+                    "已取消导出"
+                } else {
+                    "无法核对 PDF"
+                }
+            })?;
         Ok(Product {
             pdf,
             dir,
@@ -372,6 +470,43 @@ pub(super) fn fixture(path: &Path) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_report_and_diagnostics_cannot_block_export_exit() {
+        let mut tool = Command::new("/bin/sh");
+        tool.arg("-c").arg("i=0; while [ $i -lt 256 ]; do printf '%1024s' a; printf '%1024s' b >&2; i=$((i+1)); done");
+        let (_cancel, stop) = watch::channel(false);
+        let output = run_tool(tool, stop, Duration::from_secs(5)).await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 256 * 1024);
+        assert_eq!(output.stderr.len(), 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn export_worker_observes_both_cancellation_and_timeout() {
+        for cancel in [false, true] {
+            let mut tool = Command::new("/bin/sh");
+            tool.arg("-c").arg("exec sleep 20");
+            let (signal, stop) = watch::channel(false);
+            let budget = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(50)
+            };
+            let (result, ()) = tokio::join!(biased; run_tool(tool, stop, budget), async {
+                if cancel { signal.send_replace(true); }
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                if cancel {
+                    "导出已取消"
+                } else {
+                    "导出超时"
+                }
+            );
+        }
+    }
+
     #[test]
     fn identity() {
         assert!(uuid("ff003322-1222-0000-0123-0000ABCDEF21"));
@@ -385,11 +520,13 @@ mod tests {
 #[cfg(test)]
 mod reader_tests {
     use super::*;
-    /// Opt in on a reader only. The setup supplies one real handoff in a
+    /// Supply share.json, .notebooks/<uuid>/nbk and the converter in a
     /// private scratch directory. All generated products are owned by TempDir.
     #[test]
     #[ignore]
     fn device_handoff() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
         assert!(
             std::env::current_dir()
                 .unwrap()
@@ -400,15 +537,30 @@ mod reader_tests {
         );
         let src = take().expect("inspect").expect("missing test request");
         assert!(take().unwrap().is_none());
+        if src.pages > 1 {
+            let dir = runtime.block_on(src.clone().preview(1)).expect("preview");
+            let first = dir.path().join("0.png");
+            assert!(fs::read(&first).unwrap().starts_with(b"\x89PNG"));
+            drop(dir);
+            assert!(!first.exists());
+            let (_cancel, stop) = watch::channel(false);
+            let mut mask = "0".repeat((src.pages as usize).div_ceil(4));
+            mask.replace_range(..1, "2");
+            let excerpt = src.clone().convert([1; 32], stop, None, Some(mask)).expect("second page");
+            assert_eq!(excerpt.source.pages, 1);
+            assert!(excerpt.authorized([1; 32]));
+            assert!(excerpt.damaged.is_empty() || excerpt.damaged == "2");
+        }
         let modes = if src.mode == "book" {
             vec![Some("book".into()), Some("summary".into())]
         } else {
             vec![None]
         };
         for mode in modes {
+            let (_cancel, stop) = watch::channel(false);
             let p = src
                 .clone()
-                .convert([1; 32], Arc::default(), mode)
+                .convert([1; 32], stop, mode, None)
                 .expect("real conversion");
             assert!(!p.authorized([2; 32]));
             assert!(p.authorized([1; 32]));

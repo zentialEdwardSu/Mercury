@@ -2,7 +2,7 @@ use peer_platform::KeyProtection;
 use std::{
     ffi::{OsString, c_void},
     fs::{self, File, OpenOptions},
-    io::{self, Read as _, Write as _},
+    io,
     mem::{MaybeUninit, size_of},
     os::windows::{
         ffi::{OsStrExt as _, OsStringExt as _},
@@ -39,7 +39,7 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 const MAX_BLOB: u64 = 256 * 1024;
-const PENDING: &str = "pending-wlan.bin";
+const PENDING: &str = "pending_wlan";
 
 fn denied() -> io::Error {
     io::Error::new(
@@ -222,6 +222,7 @@ fn create_private(path: &Path, descriptor: &Local) -> io::Result<File> {
 }
 
 pub struct State {
+    db: demo_core::database::SqliteStore,
     root: PathBuf,
     _guards: Vec<File>,
     _lock: File,
@@ -276,6 +277,7 @@ impl State {
         )?;
         guards.push(create_private(&root.join("runtime"), &descriptor)?);
         Ok(Self {
+            db: demo_core::database::SqliteStore::open(&root)?,
             root,
             _guards: guards,
             _lock: lock,
@@ -294,25 +296,15 @@ impl State {
 
     // The settings view must still work when a removable drive is offline.
     pub fn inbox_override(&self) -> io::Result<Option<PathBuf>> {
-        let path = self.root.join("mercury-inbox.json");
-        match fs::read(path) {
-            Ok(bytes) => {
-                let inbox: PathBuf = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                if !inbox.is_absolute() {
-                    return Err(denied());
-                }
-                Ok(Some(inbox))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        let inbox = self.db.get::<String>("inbox")?.map(PathBuf::from);
+        if inbox.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(denied());
         }
+        Ok(inbox)
     }
+
     pub fn reset_inbox(&self) -> io::Result<()> {
-        match fs::remove_file(self.root.join("mercury-inbox.json")) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.db.unset("inbox")
     }
 
     pub fn set_inbox(&self, inbox: &Path) -> io::Result<()> {
@@ -325,12 +317,7 @@ impl State {
             .prefix(".mercury-")
             .tempfile_in(inbox)?
             .close()?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&mut temp, inbox).map_err(io::Error::other)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.root.join("mercury-inbox.json"))
-            .map_err(|e| e.error)?;
-        Ok(())
+        self.db.set("inbox", inbox.to_str().ok_or_else(denied)?)
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -341,21 +328,11 @@ impl State {
     }
 
     pub fn pending(&self, platform: &impl KeyProtection) -> io::Result<Option<[u8; 16]>> {
-        let file = match open_checked(
-            &self.root.join(PENDING),
-            OpenOptions::new().read(true),
-            false,
-        ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = self.db.get::<Vec<u8>>(PENDING)? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_BLOB + 1).read_to_end(&mut bytes)?;
         let plain = Zeroizing::new(platform.unprotect(bounded(&bytes)?)?);
-        serde_json::from_slice(&plain)
-            .map(Some)
-            .map_err(io::Error::other)
+        Ok(Some(plain.as_slice().try_into().map_err(|_| denied())?))
     }
 
     pub fn pending_begin(
@@ -363,15 +340,8 @@ impl State {
         platform: &impl KeyProtection,
         adapter: [u8; 16],
     ) -> io::Result<()> {
-        let plain = Zeroizing::new(serde_json::to_vec(&adapter).map_err(io::Error::other)?);
-        let encrypted = platform.protect(&plain)?;
-        let blob = bounded(&encrypted)?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-        temp.write_all(blob)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.root.join(PENDING))
-            .map_err(|error| error.error)?;
-        Ok(())
+        let encrypted = platform.protect(&adapter)?;
+        self.db.set(PENDING, bounded(&encrypted)?)
     }
 
     pub fn pending_clear(
@@ -380,7 +350,7 @@ impl State {
         adapter: [u8; 16],
     ) -> io::Result<()> {
         if self.pending(platform)? == Some(adapter) {
-            fs::remove_file(self.root.join(PENDING))?;
+            self.db.unset(PENDING)?;
         }
         Ok(())
     }

@@ -26,15 +26,45 @@ enum page {
   PEERS,
   HISTORY,
   EXPORT_CONFIRM,
+  PAGE_PICKER,
   PAGES
 };
+#define PAGE_TILES 9
+#define PAGE_LIMIT 100000
+struct page_set {
+  unsigned count;
+  unsigned char bits[PAGE_LIMIT / 4];
+};
+struct picker {
+  W *main, *view, *open, *mode, *title, *ok, *all, *position;
+  W *tiles[PAGE_TILES];
+  void *images[PAGE_TILES];
+  struct page_set saved, draft;
+  unsigned start;
+  Number serial;
+  bool multi, loading;
+  char range[100];
+};
+static struct picker picker;
+static void page_caption(void);
+static void picker_action(int action);
+static void picker_preview(const Packet *p);
+static void clear_preview(void);
+static gboolean paint_tile(W *widget, void *event, void *data);
 struct row {
   Number id;
-  int used, enabled, dir, automatic, incoming, selected;
+  int used, enabled, dir, automatic, incoming, selected, forget_pending;
   char outcome[40], info[360];
   char label[520], peer[65], marker[24];
 };
 enum section { TRANSFERS, PAIRED, RECEIVED, LOG, SECTIONS };
+enum file_stage {
+  FILE_PREPARING,
+  FILE_OPENING_PIPE,
+  FILE_STREAMING,
+  FILE_VERIFYING,
+  FILE_AWAITING_RECEIPT
+};
 struct recent_list {
   W *rows[RECENT], *empty, *more;
 };
@@ -51,7 +81,7 @@ struct ui {
   struct recent_list recent_view[2];
   struct row recent[RECENT];
   unsigned recent_n;
-  bool scanning, connecting, display_pin, recent_ok;
+  bool scanning, ble_only, connecting, radio_blocked, display_pin, recent_ok;
   char connected_id[65];
   Number free_bytes, capacity;
   long long scan_begin;
@@ -66,6 +96,7 @@ struct ui {
   unsigned warn_page, warn_total;
   char warnings[8][224];
   Number receipt, prior_bytes;
+  enum file_stage file_stage;
   bool inbox;
   W *history_title;
   char version[36];
@@ -77,13 +108,13 @@ struct ui {
   struct row nearby[32], books[ROWS], peers[ROWS];
   unsigned near_page, book_page, peer_page, books_n, peers_n;
   bool auto_checked;
-  bool active_transfer, more_books, more_peers, connected, editing, forget,
+  bool file_active, more_books, more_peers, connected, editing, forget,
       closing, done, keyboard;
   enum page page;
-  char pin[7], ticket[33], peer[65], alias[256], feedback[600];
+  char pin[7], ticket[33], file_id[33], peer[65], alias[256], feedback[600];
   struct row history_data[HISTORY_ROWS];
   unsigned history_page, history_n;
-  bool more_history, scan_started, exporting, export_pending, export_book,
+  bool more_history, exporting, export_pending, export_book,
       clear_history_pending;
   char export_name[256], connected_name[256];
   Number export_pages;
@@ -93,6 +124,7 @@ struct ui {
   bool suppress_click, sidebar_touch, scan_pending, service_pending;
   W *page_number[PAGES];
   Number chosen, revision;
+  Number file_operation, handoff_operation, export_operation;
   bool outbox, pairing;
   W *draft[2], *send_now, *up, *near_title;
   unsigned visible_near[32], visible_n;
@@ -106,6 +138,7 @@ struct cairo_api {
   void (*destroy)(cairo_t *);
   void (*set_source_rgb)(cairo_t *, double, double, double);
   void (*set_line_width)(cairo_t *, double);
+  void (*rectangle)(cairo_t *, double, double, double, double);
   void (*move_to)(cairo_t *, double, double);
   void (*line_to)(cairo_t *, double, double);
   void (*curve_to)(cairo_t *, double, double, double, double, double, double);
@@ -127,6 +160,13 @@ struct cairo_api {
   void (*stop_emission)(void *, const char *);
   void (*scale)(cairo_t *, double, double);
   void (*translate)(cairo_t *, double, double);
+  void *(*image_surface_create_from_png)(const char *);
+  int (*image_surface_get_width)(void *);
+  int (*image_surface_get_height)(void *);
+  void (*surface_destroy)(void *);
+  void (*set_source_surface)(cairo_t *, void *, double, double);
+  void (*save)(cairo_t *);
+  void (*restore)(cairo_t *);
   int (*screen_width)(void), (*screen_height)(void);
 };
 static struct cairo_api c;
@@ -137,6 +177,7 @@ static bool load_cairo(void) {
   CAIRO(destroy);
   CAIRO(set_source_rgb);
   CAIRO(set_line_width);
+  CAIRO(rectangle);
   CAIRO(move_to);
   CAIRO(line_to);
   CAIRO(curve_to);
@@ -157,6 +198,15 @@ static bool load_cairo(void) {
   ok = load_symbol(gtk, "pango_layout_set_ellipsize", &c.ellipsize) && ok;
   CAIRO(translate);
   CAIRO(scale);
+  CAIRO(save);
+  CAIRO(restore);
+  CAIRO(set_source_surface);
+  CAIRO(surface_destroy);
+  CAIRO(image_surface_get_width);
+  CAIRO(image_surface_get_height);
+  // Builds of Cairo without PNG support still allow choosing by page number.
+  load_symbol(library, "cairo_image_surface_create_from_png",
+              &c.image_surface_create_from_png);
   ok = load_symbol(gtk, "gdk_event_get_root_coords", &c.root_coords) && ok;
   ok = load_symbol(gtk, "g_signal_stop_emission_by_name", &c.stop_emission) &&
        ok;
@@ -293,18 +343,19 @@ static void wipe(void) {
 }
 static const char *const title[PAGES] = {"Mercury",  "配对设备", "Mercury",
                                          "本机名称", "选择文件", "已配对设备",
-                                         "传输历史", "Mercury"};
+                                         "传输历史", "Mercury", "选择页面"};
 static void redraw(W *w) {
   if (w)
     g.gtk_widget_queue_draw_area(w, 0, 0, 2480, 2480);
 }
+static bool active_transfer(void) { return u.file_active || u.exporting; }
 static bool task_open(void) {
-  return u.page == EXPORT_CONFIRM ||
+  return u.page == EXPORT_CONFIRM || u.page == PAGE_PICKER ||
          (u.page == SESSION &&
-          (u.active_transfer || *u.ticket || u.export_pending));
+          (active_transfer() || *u.ticket || u.export_pending));
 }
 static bool busy(void) {
-  return task_open() || u.connecting || u.page == PIN || u.active_transfer ||
+  return task_open() || u.connecting || u.page == PIN || active_transfer() ||
          *u.ticket;
 }
 static void rail_controls(void) {
@@ -318,6 +369,8 @@ static void rail_controls(void) {
     sensitive(u.service[i], u.services_ready);
 }
 static void navigation(void) {
+  show(picker.main, u.page != PAGE_PICKER);
+  show(picker.view, u.page == PAGE_PICKER);
   bool root = u.page == DISCOVER || u.page == SESSION || u.page == PEERS ||
               u.page == HISTORY;
 
@@ -357,8 +410,8 @@ static const char *presence(const char *peer) {
     return "已连接";
   struct row *online = online_row(peer);
   if (online)
-    return online->incoming ? "请求连接" : "在线";
-  return !u.scanning ? "未查找" : u.scan_begin ? "查找中" : "离线";
+    return u.ble_only ? "可直连" : online->incoming ? "请求连接" : "在线";
+  return !u.scanning ? "未查找" : u.scan_begin ? "查找中" : "未发现";
 }
 // Each paired identity is counted once, including while discovery hints merge.
 static unsigned count_online(void) {
@@ -382,7 +435,7 @@ static void update_presence(void) {
       redraw(u.paired[i]);
   if (u.page == PEERS && *u.peer) {
     sensitive(u.peer_connect, online_row(u.peer) && !u.connecting && !u.connected);
-    sensitive(u.forget_button, !u.connected);
+    sensitive(u.forget_button, !u.connected && !u.connecting);
   }
 }
 static void update_rail(void) {
@@ -392,6 +445,10 @@ static void update_rail(void) {
 }
 
 static void go(enum page page) {
+  if (u.page == PAGE_PICKER && page != PAGE_PICKER) {
+    clear_preview();
+    command("preview_pages", ",\"first\":0,\"serial\":%llu", ++picker.serial);
+  }
   if ((u.page == COMPOSE || u.page == PIN) && page != u.page)
     keyboard(false);
   if (page != PIN)
@@ -400,7 +457,7 @@ static void go(enum page page) {
   u.page = page;
   navigation();
   update_presence();
-  if (u.window && changed)
+  if (u.window && changed && page != PAGE_PICKER)
     g.set(u.pages, "page", (int)page, NULL);
 }
 static void finish(void) {
@@ -439,7 +496,7 @@ static void render_near(void) {
   bool targets = u.chosen && !u.pairing && !u.export_pending;
   setlabel(u.near_title, targets     ? "发送至"
                          : u.pairing ? "配对新设备"
-                                     : "附近设备");
+                                     : u.scanning && u.ble_only ? "附近设备 · 无线直连" : "附近设备");
   for (unsigned i = 0; i < 32; i++) {
     struct row *r = &u.nearby[i];
     if (r->used && (!targets || (r->automatic && r->enabled) || r->incoming))
@@ -470,7 +527,7 @@ static void render_near(void) {
       redraw(u.device[i]);
     sensitive(u.device[i], u.scanning && r->used && r->enabled);
   }
-  show(u.refresh, !u.connecting);
+  show(u.refresh, !u.connecting && !u.radio_blocked);
   show(u.stop_connect, u.connecting);
   bool has = u.visible_n != 0;
   show(u.near_primary, !has);
@@ -509,32 +566,36 @@ static void draft_controls(void) {
 static void transfer_controls(void) {
   draft_controls();
   bool offer = *u.ticket != 0;
-  bool sharing =
-      u.export_pending && !offer && (!u.active_transfer || u.exporting);
-  bool dialog = sharing || offer || u.active_transfer;
+  bool active = active_transfer();
+  bool sharing = u.export_pending && !offer && !u.file_active;
+  bool dialog = sharing || offer || active;
   show(u.session_list, !dialog);
   show(u.session_dialog, dialog);
-  show(u.dialog_buttons, sharing && !u.active_transfer);
-  show(u.target_action, sharing && !u.active_transfer);
-  show(u.peer_label, offer || u.active_transfer);
-  show(u.dismiss_share, sharing && !u.active_transfer && !u.export_book);
+  show(u.dialog_buttons, sharing && !active);
+  show(u.target_action, sharing && !active);
+  show(picker.open, sharing && !active && !u.export_book && u.export_pages &&
+                        u.export_pages <= PAGE_LIMIT);
+  show(u.peer_label, offer || active);
+  show(u.dismiss_share, sharing && !active && !u.export_book);
   show(u.export_title, sharing);
-  show(u.offer, offer || (u.active_transfer && !sharing));
+  show(u.offer, offer || (active && !sharing));
   setlabel(u.dialog_title, offer               ? "接收文件"
-                           : u.active_transfer ? "文件传输"
+                           : active ? "文件传输"
                                                : "分享");
   show(u.receive_controls, offer);
-  show(u.primary, sharing && !u.active_transfer);
+  show(u.primary, sharing && !active);
   show(u.summary,
-       u.export_pending && u.export_book && !u.active_transfer && !*u.ticket);
-  show(u.switch_device, !u.active_transfer && !*u.ticket);
-  setlabel(u.cancel_transfer, u.exporting ? "取消本次导出" : "取消传输");
-  show(u.cancel_transfer, u.active_transfer);
-  if (!u.active_transfer || u.exporting) {
+       u.export_pending && u.export_book && !active && !*u.ticket);
+  show(u.switch_device, !active && !*u.ticket);
+  setlabel(u.cancel_transfer, u.file_active ? "取消传输" : "取消本次导出");
+  show(u.cancel_transfer, active);
+  if (!u.file_active) {
     u.last_redraw = 0;
     u.percent = 0;
+    u.file_stage = FILE_PREPARING;
+    u.file_id[0] = 0;
   }
-  show(u.bar, u.active_transfer && u.last_redraw);
+  show(u.bar, u.file_active && u.last_redraw && u.file_stage == FILE_STREAMING);
   navigation();
 }
 static void clear_offer(void) {
@@ -544,6 +605,41 @@ static void clear_offer(void) {
   sensitive(u.reject, false);
   transfer_controls();
 }
+static void transfer_progress(const char *name, Number bytes, Number total) {
+  if (!total || bytes > total)
+    return;
+  unsigned percent = bytes == total
+                         ? 99
+                         : (unsigned)(100.0 * (double)bytes / (double)total);
+  if (!u.last_redraw || bytes < u.prior_bytes ||
+      now() - u.last_redraw >= 1000 || bytes == total) {
+    bool start = !u.last_redraw;
+    long long elapsed = now() - u.last_redraw;
+    double rate = !start && elapsed > 0 && bytes >= u.prior_bytes
+                      ? (bytes - u.prior_bytes) * 1000.0 / elapsed / 1024.0
+                      : 0;
+    u.prior_bytes = bytes;
+    u.percent = percent;
+    u.last_redraw = now();
+    if (start) {
+      if (*name)
+        setlabel(u.offer, name);
+      transfer_controls();
+    }
+    if (u.bar)
+      g.gtk_progress_bar_set_fraction((GtkProgressBar *)u.bar,
+                                      (double)percent / 100.0);
+    if (bytes == total)
+      status("数据已传输，等待处理…");
+    else if (start)
+      status("正在传输 · %u%% · %llu / %llu KiB", percent, bytes / 1024,
+             total / 1024);
+    else
+      status("%u%% · %llu / %llu KiB · %.0f KiB/s", percent, bytes / 1024,
+             total / 1024, rate);
+    redraw(u.bar);
+  }
+}
 static void clear_rows(W **buttons) {
   for (int i = 0; i < ROWS; i++) {
     setlabel(buttons[i], "");
@@ -552,6 +648,7 @@ static void clear_rows(W **buttons) {
   }
 }
 static void clear_export_title(void) {
+  picker.saved = (struct page_set){0};
   setlabel(u.export_title, "");
   setlabel(u.near_export, "");
   show(u.near_export, false);
@@ -685,9 +782,8 @@ static void clear_recent(void) {
   }
 }
 static void discover(void) {
-  if (!u.scan_pending && command("discover", "")) {
+  if (!u.radio_blocked && !u.scan_pending && command("discover", "")) {
     u.scan_pending = true;
-    u.scan_started = true;
     setlabel(u.near_primary, "正在查找设备…");
   }
 }
@@ -716,7 +812,7 @@ static void incoming(const Packet *p) {
     u.services_ready = true;
     rail_controls();
   }
-  if (IS("idle") || IS("scanning") || IS("error") || IS("session"))
+  if (IS("idle") || IS("radio_blocked") || IS("scanning") || IS("error") || IS("session"))
     u.scan_pending = false;
   if (IS("hello") || IS("draft") || IS("selection") || IS("files")) {
     u.chosen = number(p, "count");
@@ -775,31 +871,33 @@ static void incoming(const Packet *p) {
       show(list->rows[i], true);
       redraw(list->rows[i]);
     }
-  } else if (IS("idle")) {
-    bool reconnect = u.connected || u.connecting || u.export_pending;
+  } else if (IS("idle") || IS("radio_blocked")) {
     u.connected = false;
     u.scanning = false;
     u.connecting = false;
+    u.radio_blocked = IS("radio_blocked");
     u.connected_id[0] = 0;
     u.connected_name[0] = 0;
-    u.active_transfer = false;
+    u.file_active = false;
+    u.file_operation = 0;
+    u.handoff_operation = 0;
     clear_offer();
     memset(u.nearby, 0, sizeof(u.nearby));
     render_near();
     update_rail();
-    if (u.page != PEERS && u.page != HISTORY && u.page != FILES)
+    if (u.page != PEERS && u.page != HISTORY && u.page != FILES &&
+        u.page != PAGE_PICKER)
       go(DISCOVER);
-    setlabel(u.near_primary, "未发现设备");
-    if (!u.scan_started || reconnect) {
-      discover();
-    }
+    setlabel(u.near_primary, u.radio_blocked ? "无线资源未释放" : "未发现设备");
   } else if (IS("scanning")) {
-    u.scan_started = true;
     memset(u.nearby, 0, sizeof(u.nearby));
     u.scanning = true;
+    u.ble_only = YES(p, "ble_only");
     u.connecting = false;
+    u.radio_blocked = false;
+    u.handoff_operation = 0;
     u.scan_begin = now();
-    setlabel(u.near_primary, "正在查找设备…");
+    setlabel(u.near_primary, u.ble_only ? "正在通过蓝牙查找设备…" : "正在查找设备…");
     u.near_page = 0;
     render_near();
     update_rail();
@@ -830,10 +928,11 @@ static void incoming(const Packet *p) {
       slot->used = true;
       slot->id = row;
       slot->enabled = YES(p, "enabled");
-      snprintf(slot->label, sizeof(slot->label), "%.255s",
-               *name ? name : "附近设备");
+      snprintf(slot->label, sizeof(slot->label), "%.255s%s",
+               *name ? name : "附近设备", u.ble_only && !YES(p, "direct") ? " · 仅局域网" : "");
       snprintf(slot->marker, sizeof(slot->marker), "%.23s", STR(p, "mark"));
       slot->automatic = YES(p, "paired");
+      slot->forget_pending = YES(p, "forget_pending");
       slot->incoming = YES(p, "incoming");
       snprintf(slot->peer, sizeof slot->peer, "%.64s", STR(p, "peer"));
       render_near();
@@ -844,6 +943,7 @@ static void incoming(const Packet *p) {
     if (strlen(digits) != 6 || strspn(digits, "0123456789") != 6)
       return;
     u.display_pin = true;
+    u.handoff_operation = number(p, "operation");
     u.expiry = now() + 1000 * (long long)(number(p, "seconds") > 60
                                               ? 60
                                               : number(p, "seconds"));
@@ -857,6 +957,7 @@ static void incoming(const Packet *p) {
     show(u.code, false);
     show(u.pin_entry, true);
     wipe();
+    u.handoff_operation = number(p, "operation");
     u.expiry = now() + 1000 * (long long)((number(p, "seconds") > 60
                                                ? 60
                                                : number(p, "seconds")));
@@ -866,19 +967,24 @@ static void incoming(const Packet *p) {
   } else if (IS("stage")) {
     u.scanning = false;
     u.connecting = true;
+    u.handoff_operation = number(p, "operation");
     draft_controls();
     update_rail();
     sensitive(u.stop_connect, strcmp(name, "cleaning_up") != 0);
-    if (u.page != PIN)
-      status("%s", "");
+    if (u.page == PIN)
+      go(DISCOVER);
+    status("%s", !strcmp(name, "cleaning_up") ? "正在取消连接…"
+                 : !strcmp(name, "forgetting") ? "正在等待对方确认解除配对…"
+                 : !strcmp(name, "verifying") ? "正在验证已配对设备，请确认对方仍保留配对"
+                                               : "正在连接…");
   } else if (IS("session") || IS("export_target")) {
-    // A chosen export recipient is not yet a connection. The scan can
-    // rotate underneath the share view while the PDF is being prepared.
-    u.connected = IS("session");
     u.pairing = false;
-    u.connecting = false;
-    if (u.connected)
+    if (IS("session")) {
+      u.connected = true;
+      u.connecting = false;
       u.scanning = false;
+      u.handoff_operation = 0;
+    }
     snprintf(u.connected_id, sizeof u.connected_id, "%.64s", STR(p, "peer"));
     go(SESSION);
     clear_offer();
@@ -886,11 +992,7 @@ static void incoming(const Packet *p) {
              *name ? name : STR(p, "peer"));
     update_rail();
     status("%s", "");
-    char caption[100];
-    snprintf(caption, sizeof(caption), "发送全部 %llu 页", u.export_pages);
-    setlabel(u.primary, u.export_pending
-                            ? (u.export_book ? "整本带标注" : caption)
-                            : "选择文件");
+    page_caption();
     transfer_controls();
     setlabel(u.peer_label, u.connected_name);
     if (u.target_action)
@@ -898,11 +1000,28 @@ static void incoming(const Packet *p) {
     redraw(u.send_now);
     if (u.switch_device)
       g.gtk_widget_queue_draw_area(u.switch_device, 0, 0, 2400, 240);
-  } else if (IS("waiting")) {
-    status("等待对方接收");
+  } else if (IS("waiting") || IS("file_preparing") || IS("file_batch_waiting") ||
+             IS("file_rejecting")) {
+    u.file_active = true;
+    u.file_operation = number(p, "operation");
+    u.file_stage = FILE_PREPARING;
+    u.file_id[0] = 0;
+    u.last_redraw = 0;
+    u.percent = 0;
+    clear_offer();
+    setlabel(u.offer, name);
+    if (u.page != SESSION)
+      go(SESSION);
+    status("%s", IS("waiting") ? "等待对方接收"
+                 : IS("file_batch_waiting") ? "等待下一份文件…"
+                 : IS("file_rejecting") ? "正在拒绝接收…"
+                : YES(p, "received") ? "正在准备接收…" : "正在准备文件…");
   } else if (IS("sending")) {
     u.last_redraw = 0;
-    u.active_transfer = true;
+    u.percent = 0;
+    u.file_stage = FILE_PREPARING;
+    u.file_active = true;
+    u.file_operation = number(p, "operation");
     char summary[64];
     snprintf(summary, sizeof summary, "%llu 个文件", number(p, "count"));
     setlabel(u.offer, summary);
@@ -913,7 +1032,8 @@ static void incoming(const Packet *p) {
     const char *ticket = STR(p, "transfer");
     if (strlen(ticket) != 32 || strspn(ticket, "0123456789abcdef") != 32)
       return;
-    u.active_transfer = false;
+    u.file_active = false;
+    u.file_operation = number(p, "operation");
     memcpy(u.ticket, ticket, 33);
     char line[360];
     Number size = number(p, "size");
@@ -928,51 +1048,58 @@ static void incoming(const Packet *p) {
     sensitive(u.reject, true);
     transfer_controls();
     go(SESSION);
+    status("%s", "");
   } else if (IS("file_progress")) {
-    Number total = number(p, "size"), bytes = number(p, "bytes");
-    if (!total || bytes > total)
+    if (u.file_stage == FILE_STREAMING && !strcmp(u.file_id, STR(p, "transfer")))
+      transfer_progress(name, number(p, "bytes"), number(p, "size"));
+  } else if (IS("file_stage")) {
+    const char *stage = STR(p, "stage");
+    const char *id = STR(p, "transfer");
+    if (strlen(id) != 32 || strspn(id, "0123456789abcdef") != 32)
       return;
-    unsigned percent = (unsigned)(100.0 * (double)bytes / (double)total);
-    if (!u.last_redraw || bytes < u.prior_bytes ||
-        now() - u.last_redraw >= 1000 || bytes == total) {
-      bool start = !u.last_redraw;
-      u.active_transfer = true;
-      long long elapsed = now() - u.last_redraw;
-      double rate = !start && elapsed > 0 && bytes >= u.prior_bytes
-        ? (bytes - u.prior_bytes) * 1000.0 / elapsed / 1024.0 : 0;
-      u.prior_bytes = bytes;
-      u.percent = percent;
-      u.last_redraw = now();
-      if (start) {
-        if (*name)
-          setlabel(u.offer, name);
-        status("%s", "");
-        if (u.page != SESSION)
-          go(SESSION);
-        transfer_controls();
-      }
-      if (u.bar)
-        g.gtk_progress_bar_set_fraction((GtkProgressBar *)u.bar,
-                                        (double)percent / 100.0);
-      if (bytes == total) status("正在校验 · %llu 字节", total);
-      else if (start) status("%u%% · %llu / %llu KiB", percent, bytes / 1024, total / 1024);
-      else status("%u%% · %llu / %llu KiB · %.0f KiB/s", percent, bytes / 1024, total / 1024, rate);
-      redraw(u.bar);
+    const char *caption;
+    if (!strcmp(stage, "verifying")) {
+      u.file_stage = FILE_VERIFYING;
+      caption = "正在校验并保存…";
+    } else if (!strcmp(stage, "awaiting_receipt")) {
+      u.file_stage = FILE_AWAITING_RECEIPT;
+      caption = "等待对方确认保存…";
+    } else if (!strcmp(stage, "opening_pipe")) {
+      u.file_stage = FILE_OPENING_PIPE;
+      caption = "正在打开传输通道…";
+    } else if (!strcmp(stage, "streaming")) {
+      u.file_stage = FILE_STREAMING;
+      caption = "正在传输…";
+    } else {
+      return;
     }
+    memcpy(u.file_id, id, sizeof u.file_id);
+    u.file_active = true;
+    u.file_operation = number(p, "operation");
+    memset(u.ticket, 0, sizeof u.ticket);
+    setlabel(u.offer, name);
+    u.last_redraw = 0;
+    u.percent = 0;
+    transfer_controls();
+    if (u.page != SESSION)
+      go(SESSION);
+    status("%s", caption);
+    if (u.file_stage == FILE_STREAMING)
+      transfer_progress(name, number(p, "bytes"), number(p, "size"));
   } else if (IS("file_saved") || IS("file_sent")) {
-    u.active_transfer = false;
-    u.exporting = false;
+    u.file_active = IS("file_saved") && YES(p, "more");
+    u.file_operation = u.file_active ? number(p, "operation") : 0;
+    u.file_stage = FILE_PREPARING;
+    u.file_id[0] = 0;
+    u.last_redraw = 0;
     clear_offer();
-    if (IS("file_sent")) {
-      u.export_pending = false;
-      u.export_book = false;
-      setlabel(u.primary, "选择文件");
-      transfer_controls();
-      clear_export_title();
-    }
-    status("%s", IS("file_saved") ? "已保存" : "对方已保存");
-    if (!u.export_pending)
-      status("%s · %s", name, IS("file_saved") ? "已保存" : "对方已保存");
+    const char *result = IS("file_saved") ? "已保存" : "对方已保存";
+    if (u.file_active)
+      status("%s · 已保存，等待下一份文件…", name);
+    else if (u.export_pending)
+      status("%s", result);
+    else
+      status("%s · %s", name, result);
   } else if (IS("selection")) {
     for (unsigned i = 0; i < u.books_n; i++)
       if (u.books[i].id == row) {
@@ -1006,6 +1133,10 @@ static void incoming(const Packet *p) {
     row_label(u.files[i], strlen(name) > 480 ? name : r->label);
     show(u.files[i], true);
     sensitive(u.files[i], true);
+  } else if (IS("forgotten")) {
+    if (u.page == PEERS)
+      command("paired", ",\"page\":%u", u.peer_page);
+    status("%s", "已解除配对");
   } else if (IS("peers")) {
     for (int j = 0; j < ROWS; j++)
       show(u.peer_actions[j], false);
@@ -1027,6 +1158,7 @@ static void incoming(const Packet *p) {
     struct row *r = &u.peers[i];
     memcpy(r->peer, peer, 65);
     r->automatic = YES(p, "auto");
+    r->forget_pending = YES(p, "forget_pending");
     snprintf(r->label, sizeof(r->label), "%.255s", *name ? name : "设备");
     struct row *near = online_row(peer);
     if (near && strcmp(near->label, r->label)) {
@@ -1098,16 +1230,19 @@ static void incoming(const Packet *p) {
     show(u.history_rows[i], true);
     redraw(u.history_rows[i]);
     sensitive(u.history_rows[i], true);
+  } else if (IS("page_preview")) {
+    picker_preview(p);
   } else if (IS("export")) {
+    if (u.page == PAGE_PICKER)
+      go(SESSION);
+    picker.saved = (struct page_set){0};
     u.export_pending = true;
     if (u.connected)
       status("%s", "");
     u.export_book = !strcmp(STR(p, "mode"), "book");
     u.export_pages = number(p, "pages");
     snprintf(u.export_name, sizeof(u.export_name), "%.255s", name);
-    char caption[100];
-    snprintf(caption, sizeof(caption), "发送全部 %llu 页", u.export_pages);
-    setlabel(u.primary, u.export_book ? "整本带标注" : caption);
+    page_caption();
     setlabel(u.export_title, u.export_name);
     transfer_controls();
     setlabel(u.near_export, u.export_name);
@@ -1115,6 +1250,9 @@ static void incoming(const Packet *p) {
     if (u.connected)
       go(SESSION);
   } else if (IS("export_warning")) {
+    u.exporting = false;
+    u.export_operation = number(p, "operation");
+    transfer_controls();
     status("%s", "");
     setlabel(u.warning_doc, *name ? name : u.export_name);
     if (*name)
@@ -1124,11 +1262,13 @@ static void incoming(const Packet *p) {
   } else if (IS("export_queued")) {
     setlabel(u.offer, *name ? name : u.export_name);
     u.exporting = false;
+    u.export_operation = 0;
     u.export_pending = false;
     u.export_book = false;
     u.export_pages = 0;
     u.export_name[0] = 0;
-    u.active_transfer = true;
+    u.file_active = true;
+    u.file_operation = number(p, "operation");
     clear_export_title();
     setlabel(u.primary, "选择文件");
     transfer_controls();
@@ -1137,13 +1277,13 @@ static void incoming(const Packet *p) {
     if (*name)
       setlabel(u.offer, name);
     u.exporting = true;
-    u.active_transfer = true;
+    u.export_operation = number(p, "operation");
     transfer_controls();
     status("%s", YES(p, "connecting") ? "PDF 已就绪，正在连接…" : "正在准备 PDF…");
     go(SESSION);
   } else if (IS("export_error")) {
     u.exporting = false;
-    u.active_transfer = false;
+    u.export_operation = 0;
     if (YES(p, "reset")) {
       u.export_pending = false;
       u.export_book = false;
@@ -1154,18 +1294,14 @@ static void incoming(const Packet *p) {
     }
     transfer_controls();
     status("%s", error_label(STR(p, "message")));
-    go(u.connected ? SESSION : DISCOVER);
+    go(u.connected || u.export_pending ? SESSION : DISCOVER);
   } else if (IS("file_error")) {
-    u.active_transfer = false;
-    u.exporting = false;
+    u.file_active = false;
+    u.file_operation = 0;
     clear_offer();
     status("%s", error_label(STR(p, "message")));
   } else if (IS("error")) {
     status("%s", error_label(STR(p, "message")));
-    if (u.page == PIN && !service_error) {
-      wipe();
-      go(DISCOVER);
-    }
   }
 #undef IS
 }
@@ -1226,9 +1362,15 @@ enum action {
   CHANGE_TARGET,
   DRAFT,
   SEND_NOW,
+  OPEN_PAGES,
+  PAGE_MODE,
+  PAGE_OK,
+  PAGE_ALL,
+  PAGE_BACK,
   SERVICE_ROW = 50,
   TAB_ROW = 60,
   RECENT_ROW = 70,
+  PAGE_TILE = 90,
   NEAR_ROW = 120,
   BOOK_ROW = 140,
   PEER_ROW = 160,
@@ -1273,6 +1415,10 @@ static void action(W *button, void *data) {
   int a = (int)(intptr_t)data;
   if (u.closing)
     return;
+  if (a == OPEN_PAGES || u.page == PAGE_PICKER) {
+    picker_action(a);
+    return;
+  }
   if (a != SERVICE_ROW + EXPORT)
     u.confirm_disable_until = 0;
   if (a != FORGET && u.forget) {
@@ -1343,7 +1489,7 @@ static void action(W *button, void *data) {
       return;
     struct row *r = &u.nearby[u.visible_near[pos]];
     if (u.scanning && !u.connecting && r->used && r->enabled) {
-      if (u.chosen && r->automatic && !u.pairing && !u.export_pending)
+      if (u.chosen && r->automatic && !r->forget_pending && !u.pairing && !u.export_pending)
         command("send_to", ",\"row\":%llu,\"peer\":\"%s\",\"revision\":%llu",
                 r->id, r->peer, u.revision);
       else
@@ -1373,7 +1519,10 @@ static void action(W *button, void *data) {
       u.auto_button = u.automatic[i];
       u.peer_connect = u.connect[i];
       u.forget_button = u.forget_action[i];
-      setlabel(u.forget_button, "忘记设备");
+      setlabel(u.forget_button, r->forget_pending ? "立即重试" : "忘记设备");
+      sensitive(u.auto_button, !r->forget_pending);
+      if (r->forget_pending)
+        status("%s", "等待对方确认解除配对，期间暂停收发文件");
       u.auto_checked = r->automatic;
       setlabel(u.auto_button, r->automatic ? "自动接收 ✓" : "自动接收");
       redraw(u.auto_button);
@@ -1404,7 +1553,7 @@ static void action(W *button, void *data) {
       break;
     }
     case CHANGE_TARGET:
-      if (!u.active_transfer && !*u.ticket && u.export_pending)
+      if (!active_transfer() && !*u.ticket && u.export_pending)
         command("disconnect", "");
       break;
     case CLOSE_SHARE:
@@ -1431,15 +1580,14 @@ static void action(W *button, void *data) {
       break;
     }
     case STOP:
-      command("cancel", "");
-      go(DISCOVER);
+      if (u.handoff_operation)
+        command("cancel", ",\"operation\":%llu", u.handoff_operation);
       break;
     case SUBMIT:
       if (u.page == PIN && !u.display_pin && u.expiry > now() &&
           strlen(u.pin) == 6 && command("pin", ",\"code\":\"%s\"", u.pin)) {
         wipe();
         status("正在验证…");
-        go(DISCOVER);
       }
       break;
     case DRAFT:
@@ -1449,18 +1597,28 @@ static void action(W *button, void *data) {
       }
       break;
     case SEND_NOW:
-      if (u.connected && u.chosen && !u.export_pending && !u.active_transfer)
+      if (u.connected && u.chosen && !u.export_pending && !active_transfer())
         command("send_selected", ",\"peer\":\"%s\",\"revision\":%llu",
                 u.connected_id, u.revision);
       break;
     case EXPORT_SUMMARY:
     case PICK:
       if (u.export_pending) {
+        if (!u.export_book && picker.saved.count &&
+            picker.saved.count < u.export_pages && !active_transfer()) {
+          char mask[PAGE_LIMIT / 4 + 1];
+          unsigned digits = (unsigned)((u.export_pages + 3) / 4);
+          for (unsigned i = 0; i < digits; i++)
+            mask[i] = "0123456789abcdef"[picker.saved.bits[i]];
+          mask[digits] = 0;
+          command("send_export", ",\"pages\":\"%s\"", mask);
+          break;
+        }
         const char *mode = u.export_book
                                ? (a == EXPORT_SUMMARY ? ",\"mode\":\"summary\""
                                                       : ",\"mode\":\"book\"")
                                : "";
-        if (!u.active_transfer)
+        if (!active_transfer())
           command("send_export", mode);
       } else {
         command("browse", ",\"page\":0");
@@ -1468,18 +1626,19 @@ static void action(W *button, void *data) {
       break;
     case REJECT:
     case ACCEPT:
-      if (*u.ticket && command(a == ACCEPT ? "accept" : "reject",
-                               ",\"transfer\":\"%s\"", u.ticket)) {
-        u.active_transfer = a == ACCEPT;
-        clear_offer();
-      }
+      if (*u.ticket)
+        command(a == ACCEPT ? "accept" : "reject", ",\"transfer\":\"%s\"",
+                u.ticket);
       break;
-    case CANCEL:
-      command("cancel", "");
-      clear_offer();
+    case CANCEL: {
+      Number operation = u.file_active ? u.file_operation :
+                         u.exporting ? u.export_operation : 0;
+      if (operation && command("cancel", ",\"operation\":%llu", operation))
+        status("已请求取消…");
       break;
+    }
     case DISCONNECT:
-      if (u.active_transfer || *u.ticket) {
+      if (active_transfer() || *u.ticket) {
         status("请先结束当前任务");
         break;
       }
@@ -1488,7 +1647,7 @@ static void action(W *button, void *data) {
       break;
     case BACK:
       u.clear_history_pending = false;
-      status("%s", u.active_transfer ? "传输中" : "");
+      status("%s", active_transfer() ? "传输中" : "");
       go(u.connected ? SESSION : DISCOVER);
       break;
     case NEXT:
@@ -1530,12 +1689,18 @@ static void action(W *button, void *data) {
         go(u.connected ? SESSION : DISCOVER);
       break;
     case FORGET:
-      if (!*u.peer || u.connected)
+      if (!*u.peer || u.connected || u.connecting)
         break;
+      for (unsigned i = 0; i < u.peers_n; i++)
+        if (!strcmp(u.peers[i].peer, u.peer) && u.peers[i].forget_pending) {
+          command("forget", ",\"peer\":\"%s\"", u.peer);
+          return;
+        }
       if (!u.forget || now() >= u.confirm_forget_until) {
         u.forget = true;
         u.confirm_forget_until = now() + 8000;
         setlabel(u.forget_button, "确认忘记");
+        status("%s", "对方确认收到后，双方将解除配对");
       } else if (command("forget", ",\"peer\":\"%s\"", u.peer)) {
         u.forget = false;
         u.confirm_forget_until = 0;
@@ -1598,7 +1763,7 @@ static void action(W *button, void *data) {
       break;
     case AUTO_RECEIVE:
       for (unsigned i = 0; i < u.peers_n; i++)
-        if (!strcmp(u.peers[i].peer, u.peer)) {
+        if (!strcmp(u.peers[i].peer, u.peer) && !u.peers[i].forget_pending) {
           struct row *r = &u.peers[i];
           if (command("auto_receive", ",\"peer\":\"%s\",\"enabled\":%s", u.peer,
                       r->automatic ? "false" : "true")) {
@@ -1612,8 +1777,9 @@ static void action(W *button, void *data) {
       break;
     case EXPORT_ALLOW:
     case EXPORT_REJECT:
-      command("confirm_export",
-              a == EXPORT_ALLOW ? ",\"allow\":true" : ",\"allow\":false");
+      if (u.page == EXPORT_CONFIRM && u.export_operation)
+        command("confirm_export", ",\"operation\":%llu,\"allow\":%s",
+                u.export_operation, a == EXPORT_ALLOW ? "true" : "false");
       // Wait for the agent in case discovery just changed generation.
       break;
     default:
@@ -1645,7 +1811,7 @@ static gboolean tick(void *ctx) {
   }
   if (u.scanning && u.scan_begin && now() - u.scan_begin >= 5000) {
     u.scan_begin = 0;
-    setlabel(u.near_primary, "未发现设备");
+    setlabel(u.near_primary, u.ble_only ? "蓝牙扫描中，暂未发现设备" : "未发现设备");
     update_rail();
   }
   if (u.confirm_disable_until && now() >= u.confirm_disable_until) {
@@ -1665,7 +1831,7 @@ static gboolean tick(void *ctx) {
       status("%s", "");
   }
   if (u.expiry && now() >= u.expiry) {
-    CLICK(STOP);
+    wipe();
     status("验证码已超时");
   }
   if (u.done || (u.closing && now() - u.closing_at > 15000)) {
@@ -1719,8 +1885,10 @@ static gboolean touch_up(W *widget, void *event, void *data) {
     if (u.page == DISCOVER)
       CLICK(dx < 0 ? NEAR_NEXT : NEAR_PREV);
     else if (u.page == FILES || u.page == PEERS || u.page == HISTORY ||
-             u.page == EXPORT_CONFIRM)
+             u.page == EXPORT_CONFIRM || u.page == PAGE_PICKER)
       CLICK(dx < 0 ? NEXT : PREVIOUS);
+  } else if (u.page == PAGE_PICKER && fabs(dy) > 120 && fabs(dy) > fabs(dx)) {
+    CLICK(dy < 0 ? NEXT : PREVIOUS);
   } else if (dy > 120 && u.page == DISCOVER && fabs(dx) < 100)
     CLICK(REFRESH);
   return 0;
@@ -1764,13 +1932,18 @@ static W *button(W *t, int row, int col, const char *name, int a) {
                a == PICK || a == SEND_NOW || a == DRAFT || a == EXPORT_REJECT ||
                a == EXPORT_ALLOW || a == EXPORT_SUMMARY || a == ACCEPT ||
                a == REJECT || a == CHANGE_TARGET || a == CLOSE_SHARE ||
+               a == OPEN_PAGES || a == PAGE_OK || a == PAGE_MODE ||
+               a == PAGE_BACK || a == PAGE_ALL ||
                a == CANCEL || (a >= NEAR_ROW && a < ROW_END) ||
                a >= HISTORY_ROW;
   int height = tab                              ? 132
                : (a >= BOOK_ROW && a < ROW_END) ? 100
                                                 : (entry ? 122 : 90);
   g.set(b, "height-request", height, "relief", 2, "can-focus", 0, NULL);
-  if (entry || a == NAV_BACK || a == EXIT)
+  if (a >= PAGE_TILE && a < PAGE_TILE + PAGE_TILES)
+    g.g_signal_connect_data(b, "expose-event", (GCallback)paint_tile,
+                            (void *)(intptr_t)(a - PAGE_TILE), NULL, 0);
+  else if (entry || a == NAV_BACK || a == EXIT)
     g.g_signal_connect_data(b, "expose-event", (GCallback)paint_control,
                             (void *)(intptr_t)a, NULL, 0);
   if (row < 0)
@@ -1797,6 +1970,7 @@ static W *label(W *box, const char *text, int fill) {
   pack(box, w, fill);
   return w;
 }
+#include "picker.h"
 static void recent_block(W *parent, int which) {
   struct recent_list *list = &u.recent_view[which];
   W *gap = label(parent, "", 0);
@@ -1889,8 +2063,11 @@ static void screen(void) {
       "widget \"*mercury-status\" style \"note\" "
       "style \"digits\" { font_name=\"Amazon Ember Bold 20\" } "
       "widget \"*pair-code\" style \"digits\" ");
-  W *v = g.gtk_vbox_new(0, 4);
-  g.gtk_container_add((GtkContainer *)window, v);
+  W *root = g.gtk_vbox_new(0, 0);
+  g.gtk_container_add((GtkContainer *)window, root);
+  W *v = picker.main = g.gtk_vbox_new(0, 4);
+  pack(root, v, 1);
+  picker_screen(root);
   W *top = grid(v, 1, 12, 0);
   u.nav_back = button(top, 0, 0, "返回", NAV_BACK);
   u.head = g.gtk_label_new("Mercury");
@@ -1967,6 +2144,7 @@ static void screen(void) {
   g.set(u.peer_label, "xalign", 0.0f, "max-width-chars", 26, NULL);
   g.gtk_widget_set_name(u.peer_label, "mercury-status");
   u.target_action = button(footer(sheet), -1, 0, "发送至", CHANGE_TARGET);
+  picker.open = button(footer(sheet), -1, 0, "选择页面", OPEN_PAGES);
   u.bar = g.gtk_progress_bar_new();
   g.set(u.bar, "height-request", 69, NULL);
   g.gtk_widget_set_name(u.bar, "mercury-status");
@@ -2057,7 +2235,7 @@ static void screen(void) {
   page_hint(EXPORT_CONFIRM, p);
   clear_offer();
   render_near();
-  g.gtk_widget_show_all(window);
+  g.gtk_widget_show_all(root);
   for (int i = 0; i < ROWS; i++)
     show(u.peer_actions[i], false);
   for (int i = 0; i < PAGES; i++)
@@ -2071,6 +2249,7 @@ static void screen(void) {
   render_near();
   transfer_controls();
   go(DISCOVER);
+  g.gtk_widget_show(window);
 }
 
 static bool start_agent(void) {
@@ -2130,6 +2309,7 @@ int main(int argc, char **argv) {
     usleep(10000);
   }
   wipe();
+  clear_preview();
   g.g_io_channel_unref(io);
   g.gtk_widget_destroy(u.window);
   return stop_agent() && u.done ? 0 : 5;

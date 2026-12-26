@@ -3,6 +3,7 @@ export interface Peer {
   name: string
   online: boolean
   paired: boolean
+  forgetPending?: boolean
   auto: boolean
 }
 
@@ -32,10 +33,30 @@ export interface ActiveTransfer {
   bytes: number
   size: number
   incoming: boolean
-  index: number
+  index: number | null
   count: number
-  phase?: 'preparing' | 'waiting' | 'asking' | 'sending' | 'receiving' | 'verifying' | 'cancelling'
+  phase: 'preparing' | 'waiting' | 'asking' | 'negotiatingFile' | 'openingPipe' | 'sending' | 'receiving' | 'verifying' | 'awaitingReceipt' | 'cancelling' | 'reconnecting'
 }
+
+export interface Completion {
+  id: string
+  name: string
+  peer: string
+  incoming: boolean
+}
+
+export interface RunningTransfer {
+  kind: 'running'
+  id: string
+  stage: string
+  active: ActiveTransfer | null
+  canCancel: boolean
+}
+
+export type TransferView =
+  | { kind: 'idle' }
+  | RunningTransfer
+  | { kind: 'completed'; completion: Completion }
 
 export interface RequestPrompt {
   id: string
@@ -48,22 +69,21 @@ export interface RequestPrompt {
 }
 
 export interface Snapshot {
-  stage?: string
+  transfer: TransferView
   name: string
   android: boolean
   peers: Peer[]
   files: DraftFile[]
   history: HistoryEntry[]
-  active?: ActiveTransfer | null
   prompt?: RequestPrompt | null
   error?: string | null
-  busy?: boolean
 }
 
 export type Page = 'send' | 'devices' | 'history'
 
 export type Action =
-  | { action: 'snapshot' | 'pick' | 'cancel' | 'clear' | 'dismiss' | 'refresh' }
+  | { action: 'snapshot' | 'pick' | 'clear' | 'dismiss' | 'refresh' }
+  | { action: 'cancel' | 'dismissCompletion'; id: string }
   | { action: 'foreground'; value: boolean }
   | { action: 'add'; paths: string[] }
   | { action: 'rename'; name: string }

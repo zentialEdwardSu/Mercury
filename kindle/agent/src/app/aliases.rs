@@ -1,43 +1,27 @@
-use std::{
-    collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
-
+use demo_core::database::{DeviceStore, SqliteStore};
 use peer_runtime::PeerId;
-
-const CAP: u64 = 32 * 1024;
+use std::{collections::BTreeMap, io};
 
 #[derive(Default)]
 pub(super) struct Aliases(BTreeMap<String, String>);
 
 impl Aliases {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let mut bytes = Vec::new();
-        file.take(CAP + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > CAP {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let labels: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-        if labels.len() > 64
-            || labels
-                .iter()
-                .any(|(key, name)| parse(key).is_none() || !valid(name))
-        {
-            return Err(io::ErrorKind::InvalidData.into());
+    pub fn load(db: &SqliteStore) -> io::Result<Self> {
+        let mut labels = BTreeMap::new();
+        for (peer, prefs) in db.devices()? {
+            if prefs.broadcast.is_empty() {
+                continue;
+            }
+            if parse(&peer).is_none() || !valid(&prefs.broadcast) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            labels.insert(peer, prefs.broadcast);
         }
         Ok(Self(labels))
+    }
+
+    pub fn forget(&mut self, peer: PeerId) {
+        self.0.remove(&format(peer));
     }
 
     pub fn name(&self, peer: PeerId) -> String {
@@ -52,7 +36,7 @@ impl Aliases {
     // name never participates in authorization or automatic acceptance.
     pub fn remember_platform(
         &mut self,
-        path: &Path,
+        db: &SqliteStore,
         peer: PeerId,
         platform: &str,
     ) -> io::Result<()> {
@@ -65,55 +49,40 @@ impl Aliases {
         } else {
             platform.to_owned()
         };
-        self.update(path, peer, Some(name))
+        self.update(db, peer, name)
     }
 
-    pub fn update(&mut self, path: &Path, peer: PeerId, name: Option<String>) -> io::Result<()> {
-        let mut updated = self.0.clone();
+    pub fn update(&mut self, db: &SqliteStore, peer: PeerId, name: String) -> io::Result<()> {
         let id = format(peer);
-        if let Some(name) = name {
-            if !valid(&name) || (updated.len() >= 64 && !updated.contains_key(&id)) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            updated.insert(id, name);
-        } else {
-            updated.remove(&id);
+        if !valid(&name) || (self.0.len() >= 64 && !self.0.contains_key(&id)) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let staged = path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staged)?;
-        file.write_all(&serde_json::to_vec(&updated)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged, path)?;
-        File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
-        self.0 = updated;
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO devices(peer,broadcast) VALUES(?1,?2)
+            ON CONFLICT(peer) DO UPDATE SET broadcast=excluded.broadcast",
+                [&id, &name],
+            )
+            .map(drop)
+        })?;
+        self.0.insert(id, name);
         Ok(())
     }
 }
 
-pub(super) fn set_name(root: &Path, name: &str) -> io::Result<()> {
+pub(super) fn set_name(db: &SqliteStore, name: &str) -> io::Result<()> {
     if !valid(name) || name.len() > peer_runtime::PeerSdk::MAX_DEVICE_NAME_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    temp.write_all(name.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(root.join("local-name")).map_err(|e| e.error)?;
-    Ok(())
+    db.set("device_name", name)
 }
 
-pub(super) fn local_name(root: &Path) -> String {
-    if let Ok(name) = fs::read_to_string(root.join("local-name"))
+pub(super) fn local_name(db: &SqliteStore) -> io::Result<String> {
+    if let Some(name) = db.get::<String>("device_name")?
         && valid(&name)
         && name.len() <= 48
     {
-        return name;
+        return Ok(name);
     }
     let output = std::process::Command::new("lipc-get-prop")
         .args(["com.lab126.amazonRegistrationService", "GetDeviceName"])
@@ -130,7 +99,7 @@ pub(super) fn local_name(root: &Path) -> String {
     if !valid(&name) {
         name = "Kindle Scribe".to_owned();
     }
-    name
+    Ok(name)
 }
 
 fn valid(name: &str) -> bool {
@@ -164,16 +133,14 @@ pub(super) fn parse(text: &str) -> Option<PeerId> {
 #[test]
 fn names_survive_reconnect_and_keep_the_user_alias() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("aliases.json");
+    let db = SqliteStore::open(dir.path()).unwrap();
     let mut names = Aliases::default();
-    names.remember_platform(&path, [1; 32], "Windows").unwrap();
-    names.remember_platform(&path, [2; 32], "Windows").unwrap();
+    names.remember_platform(&db, [1; 32], "Windows").unwrap();
+    names.remember_platform(&db, [2; 32], "Windows").unwrap();
     assert_eq!(names.name([1; 32]), "Windows");
     assert_ne!(names.name([2; 32]), "Windows");
-    names.update(&path, [1; 32], Some("书房".into())).unwrap();
-    let mut restored = Aliases::load(&path).unwrap();
-    restored
-        .remember_platform(&path, [1; 32], "Windows")
-        .unwrap();
+    names.update(&db, [1; 32], "书房".into()).unwrap();
+    let mut restored = Aliases::load(&db).unwrap();
+    restored.remember_platform(&db, [1; 32], "Windows").unwrap();
     assert_eq!(restored.name([1; 32]), "书房");
 }

@@ -29,6 +29,26 @@ fn receipts_follow_the_original_folder_and_refuse_modified_files() {
 }
 
 #[test]
+fn interrupted_delete_reconciles_only_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut m = Model::load(root).unwrap();
+    for name in ["gone.txt", "replaced.txt"] {
+        let path = root.join(name);
+        fs::write(&path, b"original").unwrap();
+        m.saved(&path, "Phone", false);
+        persistence::prepare_delete(&m.db, m.history[0]["id"].as_str().unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+    }
+    drop(m);
+    fs::write(root.join("replaced.txt"), b"new").unwrap();
+    let m = Model::load(root).unwrap();
+    assert_eq!(m.history[1]["status"], "已删除");
+    assert_eq!(m.history[0]["status"], "已接收");
+    assert_eq!(fs::read(root.join("replaced.txt")).unwrap(), b"new");
+}
+
+#[test]
 fn tray_hides_discovery_but_preserves_transfer_and_consent() {
     let temp = tempfile::tempdir().unwrap();
     let mut model = Model::load(temp.path()).unwrap();
@@ -76,7 +96,7 @@ fn draft_is_durable_and_missing_sources_never_disappear() {
     assert_eq!(Model::load(root).unwrap().draft.files.len(), 1);
 }
 #[test]
-fn old_alias_does_not_become_broadcast_or_grant_new_permissions() {
+fn legacy_preferences_cannot_grant_auto_receive() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -85,20 +105,21 @@ fn old_alias_does_not_become_broadcast_or_grant_new_permissions() {
     )
     .unwrap();
     let m = Model::load(root).unwrap();
-    assert!(m.preferences["a"].broadcast.is_empty());
-    assert!(m.preferences["a"].automatic);
+    assert!(m.preferences.is_empty());
     assert!(!valid("    "));
     assert!(valid(&"汉".repeat(16)));
     assert!(!valid(&"汉".repeat(17)));
     assert!(!valid("bad\u{202e}name"));
 }
 #[test]
-fn older_history_retains_original_text() {
+fn legacy_history_is_ignored_and_sqlite_history_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("mercury-history.jsonl"),r#"{"direction":"Received","time":100,"size":33,"remote":"before","name":"a","result":"Saved"}"#).unwrap();
+    let mut m = Model::load(root).unwrap();
+    assert!(m.history.is_empty());
+    m.history("one.txt", 4, "手机", true, "已接收");
     let m = Model::load(root).unwrap();
-    assert_eq!(m.history[0]["time"], 100000);
-    assert_eq!(m.history[0]["peer"], "before");
+    assert_eq!(m.history[0]["peer"], "手机");
     assert_eq!(m.history[0]["status"], "已接收");
 }

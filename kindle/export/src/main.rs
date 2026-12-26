@@ -2,8 +2,11 @@ mod ion;
 mod kfx;
 mod pdf;
 mod pdf_overlay;
+mod preview;
 mod raster;
 mod reflow;
+#[path = "../../selection.rs"]
+mod selection;
 mod sqlite;
 use ion::Value as V;
 use sqlite::Cell;
@@ -588,78 +591,142 @@ fn decode(data: &[u8], count: usize) -> Result<Vec<i64>> {
     }
     Ok(result)
 }
-fn annotated(source: &Path, nbk: &Path, mapping: &Path, output: &Path) -> Result<()> {
+struct PageChoice {
+    total: usize,
+    indices: Vec<usize>,
+    preview: bool,
+}
+
+impl PageChoice {
+    fn parse(args: &[std::ffi::OsString]) -> Result<Option<Self>> {
+        if args.is_empty() {
+            return Ok(None);
+        }
+        let [option, count, value] = args else {
+            return Err(err("USAGE"));
+        };
+        let total = count
+            .to_str()
+            .ok_or_else(|| err("USAGE"))?
+            .parse::<usize>()?;
+        let value = value.to_str().ok_or_else(|| err("USAGE"))?;
+        let preview = option == "--preview";
+        let indices = if preview {
+            let first = value.parse::<usize>()?;
+            if !(1..=total).contains(&first) || total > 100_000 {
+                return Err(err("PAGE_RANGE"));
+            }
+            (first - 1..(first - 1 + selection::TILES).min(total)).collect()
+        } else if option == "--pages" {
+            selection::decode_pages(total, value).ok_or_else(|| err("PAGE_RANGE"))?
+        } else {
+            return Err(err("USAGE"));
+        };
+        Ok(Some(Self {
+            total,
+            indices,
+            preview,
+        }))
+    }
+}
+
+fn original_pdf(source: &[u8]) -> Result<&[u8]> {
+    if source.starts_with(b"%PDF-") {
+        Ok(source)
+    } else {
+        kfx::original_pdf(source)
+    }
+}
+
+fn fixed(
+    source: &Path,
+    notes: Option<(&Path, &Path)>,
+    output: &Path,
+    choice: Option<PageChoice>,
+) -> Result<()> {
     if output.exists() {
         return Err(err("OUTPUT_EXISTS"));
     }
     let source = fs::read(source)?;
-    let original = if source.starts_with(b"%PDF-") {
-        source.as_slice()
-    } else {
-        kfx::original_pdf(&source)?
-    };
-    let notebook = read_nbk(nbk, false)?;
-    let pages = notebook.page_entries()?;
-    let map = fs::read_to_string(mapping)?;
-    let mut references = BTreeMap::<String, usize>::new();
-    let mut ranges = None;
-    for line in map.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parts = line.split('\t').collect::<Vec<_>>();
-        if parts.len() != 3 || parts[2].is_empty() {
-            return Err(err("ANNOTATION_MAPPING_FORMAT"));
-        }
-        let position = parts[1]
-            .parse::<u64>()
-            .map_err(|_| err("ANNOTATION_MAPPING_FORMAT"))?;
-        let page = match parts[0] {
-            "page" => usize::try_from(
-                position
-                    .checked_sub(1)
-                    .ok_or_else(|| err("ANNOTATION_MAPPING_RANGE"))?,
-            )
-            .map_err(|_| err("ANNOTATION_MAPPING_RANGE"))?,
-            "pid" => {
-                if ranges.is_none() {
-                    ranges = Some(kfx::page_ranges(&source)?);
-                }
-                ranges
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .position(|r| r.start <= position && position < r.end)
-                    .ok_or_else(|| err("ANNOTATION_UNLOCATED_POSITION"))?
-            }
-            _ => return Err(err("ANNOTATION_MAPPING_FORMAT")),
-        };
-        if references.insert(parts[2].to_string(), page).is_some() {
-            return Err(err("ANNOTATION_DUPLICATE_MAPPING"));
-        }
-    }
+    let original = original_pdf(&source)?;
     let mut ink = BTreeMap::<usize, Vec<pdf_overlay::Canvas>>::new();
     let mut damaged_pages = BTreeSet::new();
     let mut unlocated = 0usize;
-    for (id, page) in pages {
-        let (w, h, content, damaged) = notebook.render_layer(page, true)?;
-        if let Some(index) = references.remove(&id) {
-            if damaged {
-                damaged_pages.insert(index + 1);
+    let mut ranges = None;
+    if let Some((nbk, mapping)) = notes {
+        let notebook = read_nbk(nbk, false)?;
+        let pages = notebook.page_entries()?;
+        let map = fs::read_to_string(mapping)?;
+        let mut references = BTreeMap::<String, usize>::new();
+        for line in map.lines() {
+            if line.trim().is_empty() {
+                continue;
             }
-            if !content.trim().is_empty() {
-                ink.entry(index).or_default().push(pdf_overlay::Canvas {
-                    width: w,
-                    height: h,
-                    operators: content,
-                });
+            let parts = line.split('\t').collect::<Vec<_>>();
+            if parts.len() != 3 || parts[2].is_empty() {
+                return Err(err("ANNOTATION_MAPPING_FORMAT"));
             }
-        } else if damaged || !content.trim().is_empty() {
-            unlocated += 1;
+            let position = parts[1]
+                .parse::<u64>()
+                .map_err(|_| err("ANNOTATION_MAPPING_FORMAT"))?;
+            let page = match parts[0] {
+                "page" => usize::try_from(
+                    position
+                        .checked_sub(1)
+                        .ok_or_else(|| err("ANNOTATION_MAPPING_RANGE"))?,
+                )
+                .map_err(|_| err("ANNOTATION_MAPPING_RANGE"))?,
+                "pid" => {
+                    if ranges.is_none() {
+                        ranges = Some(kfx::page_ranges(&source)?);
+                    }
+                    ranges
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .position(|r| r.start <= position && position < r.end)
+                        .ok_or_else(|| err("ANNOTATION_UNLOCATED_POSITION"))?
+                }
+                _ => return Err(err("ANNOTATION_MAPPING_FORMAT")),
+            };
+            if references.insert(parts[2].to_string(), page).is_some() {
+                return Err(err("ANNOTATION_DUPLICATE_MAPPING"));
+            }
         }
-    }
-    if !references.is_empty() {
-        return Err(err("ANNOTATION_UNKNOWN_CANVAS"));
+        for (id, page) in pages {
+            if let Some(index) = references.remove(&id) {
+                let output_index = if let Some(pick) = &choice {
+                    if index >= pick.total {
+                        return Err(err("PDF_ANNOTATION_PAGE_RANGE"));
+                    }
+                    let Ok(pos) = pick.indices.binary_search(&index) else {
+                        continue;
+                    };
+                    pos
+                } else {
+                    index
+                };
+                let (w, h, content, damaged) = notebook.render_layer(page, true)?;
+                if damaged {
+                    damaged_pages.insert(output_index + 1);
+                }
+                if !content.trim().is_empty() {
+                    ink.entry(index).or_default().push(pdf_overlay::Canvas {
+                        width: w,
+                        height: h,
+                        operators: content,
+                    });
+                }
+            } else {
+                let (_, _, content, damaged) = notebook.render_layer(page, true)?;
+                if damaged || !content.trim().is_empty() {
+                    unlocated += 1;
+                }
+            }
+        }
+        if !references.is_empty() {
+            return Err(err("ANNOTATION_UNKNOWN_CANVAS"));
+        }
     }
     let mut tmp = output.as_os_str().to_owned();
     tmp.push(format!(".{}.partial", std::process::id()));
@@ -669,11 +736,16 @@ fn annotated(source: &Path, nbk: &Path, mapping: &Path, output: &Path) -> Result
         .create_new(true)
         .open(&temp)?;
     let result = (|| -> Result<usize> {
-        let count =
-            pdf_overlay::overlay(original, &ink, ranges.as_ref().map(|v| v.len()), &mut file)?;
+        let count = pdf_overlay::overlay(
+            original,
+            &ink,
+            ranges.as_ref().map(|v| v.len()),
+            choice.as_ref(),
+            &mut file,
+        )?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, output)?;
+        publish(&temp, output, choice.as_ref())?;
         Ok(count)
     })();
     if result.is_err() {
@@ -685,6 +757,15 @@ fn annotated(source: &Path, nbk: &Path, mapping: &Path, output: &Path) -> Result
         "{{\"pages\":{page_count},\"damaged\":{:?},\"unlocated\":{unlocated}}}",
         damaged
     );
+    Ok(())
+}
+fn publish(temp: &Path, output: &Path, choice: Option<&PageChoice>) -> Result<()> {
+    if let Some(pick) = choice.filter(|p| p.preview) {
+        preview::render(temp, pick.indices.len())?;
+        fs::remove_file(temp)?;
+    } else {
+        fs::rename(temp, output)?;
+    }
     Ok(())
 }
 fn run() -> Result<()> {
@@ -727,15 +808,25 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
-    if cmd == "annotated" {
-        if args.len() != 6 {
+    if cmd == "inspect-pdf" {
+        if args.len() != 3 {
             return Err(err("USAGE"));
         }
-        return annotated(
+        let bytes = fs::read(&input)?;
+        let count = pdf_overlay::page_count(original_pdf(&bytes)?)?;
+        println!("{{\"pages\":{count}}}");
+        return Ok(());
+    }
+    if cmd == "pdf" || cmd == "annotated" {
+        let output = if cmd == "pdf" { 3 } else { 5 };
+        if args.len() <= output {
+            return Err(err("USAGE"));
+        }
+        return fixed(
             &input,
-            Path::new(&args[3]),
-            Path::new(&args[4]),
-            Path::new(&args[5]),
+            (cmd == "annotated").then(|| (Path::new(&args[3]), Path::new(&args[4]))),
+            Path::new(&args[output]),
+            PageChoice::parse(&args[output + 1..])?,
         );
     }
     if cmd == "diagnose-layout" {
@@ -904,7 +995,7 @@ fn run() -> Result<()> {
     if cmd != "notebook" && cmd != "inspect" {
         return Err(err("UNSUPPORTED_EXPORT_MODE"));
     }
-    if (cmd == "inspect" && args.len() != 3) || (cmd == "notebook" && args.len() != 4) {
+    if (cmd == "inspect" && args.len() != 3) || (cmd == "notebook" && args.len() < 4) {
         return Err(err("USAGE"));
     }
     let notebook = read_nbk(&input, false)?;
@@ -921,6 +1012,13 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    let choice = PageChoice::parse(&args[4..])?;
+    if choice
+        .as_ref()
+        .is_some_and(|pick| pick.total != pages.len())
+    {
+        return Err(err("NBK_PAGE_COUNT_MISMATCH"));
+    }
     let output = PathBuf::from(&args[3]);
     if output.exists() {
         return Err(err("OUTPUT_EXISTS"));
@@ -934,18 +1032,25 @@ fn run() -> Result<()> {
     let mut damaged_pages = Vec::new();
     let conversion = (|| -> Result<()> {
         let mut pdf = pdf::Pdf::new(&temp)?;
+        let mut count = 0;
         for (i, p) in pages.iter().enumerate() {
+            if choice
+                .as_ref()
+                .is_some_and(|pick| pick.indices.binary_search(&i).is_err())
+            {
+                continue;
+            }
+            count += 1;
             let (w, h, content, damaged) = notebook
                 .render(p)
                 .map_err(|e| err(&format!("PAGE_{}:{e}", i + 1)))?;
             if damaged {
-                damaged_pages.push(i + 1);
+                damaged_pages.push(count);
             }
             pdf.page(w, h, &content)?;
         }
         pdf.finish()?;
-        fs::rename(&temp, &output)?;
-        Ok(())
+        publish(&temp, &output, choice.as_ref())
     })();
     if conversion.is_err() {
         let _ = fs::remove_file(&temp);
@@ -953,7 +1058,9 @@ fn run() -> Result<()> {
     conversion?;
     println!(
         "{{\"pages\":{},\"damaged\":{:?},\"unlocated\":0}}",
-        pages.len(),
+        choice
+            .as_ref()
+            .map_or(pages.len(), |pick| pick.indices.len()),
         damaged_pages
     );
     Ok(())

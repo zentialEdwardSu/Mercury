@@ -101,15 +101,17 @@ vectors = []
 
 
 def add(valid, op, **extra):
-    vectors.append(dict(valid=valid, json=json.dumps(dict(v=2, op=op, **extra), ensure_ascii=False, separators=(",", ":"))))
+    vectors.append(dict(valid=valid, json=json.dumps(dict(v=3, op=op, **extra), ensure_ascii=False, separators=(",", ":"))))
 
 
 add(True, "mercury.hello", platform="kindle", network="lan", seen="1234abcd")
 add(True, "mercury.hello", platform="kindle", network="auto")
+vectors.append(dict(valid=False,json='{"v":2,"op":"mercury.hello","platform":"windows","network":"auto"}'))
 add(False, "mercury.hello", platform="windows", network="auto", seen="00000000")
 add(False, "mercury.hello", platform="android", network="lan")
 add(False, "text.send", id=ticket, body="你好 🌿\nhello")
 add(True, "file.offer", id=ticket, name="演示.pdf", kind="pdf", size=104857600, sha256="a"*64)
+add(True, "file.resume", id=ticket, name="partial.bin", kind="file", size=32, sha256="b"*64)
 add(True, "file.progress", id=ticket, bytes=0)
 add(True, "file.status", id=ticket)
 add(True, "file.cancel", id=ticket)
@@ -123,7 +125,7 @@ add(False, "idle", secret="x")
 add(False, "file.progress", id=ticket, bytes=1.5)
 add(False, "file.status", id=[ticket])
 add(False, "unknown")
-for s in ['{"v":2,"v":2,"op":"idle"}','{"v":2,"op":"idle","op":"idle"}','{"v":0,"op":"idle"}','{"v":2,"op":"idle"}{}','[]','\ufeff{"v":2,"op":"idle"}']:
+for s in ['{"v":3,"v":3,"op":"idle"}','{"v":3,"op":"idle","op":"idle"}','{"v":0,"op":"idle"}','{"v":3,"op":"idle"}{}','[]','\ufeff{"v":3,"op":"idle"}']:
     vectors.append(dict(valid=False,json=s))
 vectors.append(dict(valid=False,json='{"v":1,"op":"demo.hello","platform":"kindle","network":"lan","seen":"1234abcd"}'))
 for kind, name, size, valid in [

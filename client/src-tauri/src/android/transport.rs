@@ -2,12 +2,11 @@
 use super::{HOST, media};
 use crate::host::{
     Result, Shared, err,
-    worker::{self, Inbox, Round},
+    worker::{Inbox, Round},
 };
 use jni::{JNIEnv, objects::JObject, sys::jboolean};
 use peer_platform::WifiRole;
 use peer_platform_android::{AndroidContext, AndroidSdk};
-use serde_json::json;
 use std::{
     path::PathBuf,
     sync::{
@@ -15,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::{AppHandle, Manager};
 
@@ -36,7 +35,7 @@ extern "system" fn Java_io_peerconnection_transferdemo_MercuryPlugin_visibility(
     if let Some(host) = HOST.get()
         && let Ok(mut m) = host.shared.lock()
     {
-        m.set_foreground(flag != 0);
+        m.set_foreground(visible());
     }
 }
 #[unsafe(no_mangle)]
@@ -53,9 +52,10 @@ extern "system" fn Java_io_peerconnection_transferdemo_MercuryService_running(
         if !m.busy && m.prompt.is_none() {
             m.restart = true;
         }
-        if flag == 0 && !m.foreground {
+        if !SERVICE.load(Ordering::Acquire) && !m.foreground {
             m.cancel = true;
         }
+        m.wake();
     }
 }
 
@@ -75,56 +75,64 @@ pub(super) fn open(app: &AppHandle, ui: Shared) -> Result<AndroidSdk> {
         .recv_timeout(Duration::from_secs(10))
         .map_err(err)?
         .map_err(err)?;
+    let app = app.clone();
     AndroidSdk::open(
         &context,
         "mercury_lib",
         "peer-demo-v1",
         &[WifiRole::P2pGo, WifiRole::P2pClient],
-        move |attempt, _| {
-            if !visible() || attempt.check().is_err() {
-                return false;
-            }
-            let answer = worker::question(
-                &ui,
-                json!({"kind":"confirm","message":"需要允许系统调整无线连接以传输文件"}),
-                attempt
-                    .deadline()
-                    .min(Instant::now() + Duration::from_secs(60)),
-                &|| !visible() || attempt.check().is_err(),
-            );
-            matches!(answer.as_deref(), Ok("yes"))
-        },
+        move |attempt, role| super::wifi::authorize(&app, &ui, attempt, role),
     )
     .map_err(err)
 }
 
 pub(in crate::host) struct Transport {
     pub(super) sdk: AndroidSdk,
-    pub(super) app: AppHandle,
+    pub(in crate::host) app: AppHandle,
     pub(super) staging: PathBuf,
 }
 impl Transport {
     pub(in crate::host) async fn round(&self, round: &mut Round<'_>) -> Result<()> {
+        let mut changed = {
+            let m = round.ui.lock().unwrap();
+            if m.stopping || m.cancel || (m.restart && m.request.is_none()) {
+                return Ok(());
+            }
+            m.changed.subscribe()
+        };
         if !round.foreground
             && (!SERVICE.load(Ordering::Acquire) || round.runtime.paired_peers().is_empty())
         {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            if round.ui.lock().unwrap().request.is_some() {
+                return Err("请打开应用后重新发送".into());
+            }
+            // Visibility and service callbacks wake discovery.
+            let _ = changed.changed().await;
             return Ok(());
         }
         let routes = self.sdk.routes().map_err(err)?;
         let (lan, direct, ble) = (routes.lan(), routes.wifi_direct(), routes.ble());
         if lan.is_none() && (ble.is_none() || direct.is_none()) {
             drop(routes);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // No route change stream while there is no SDK picker.
+            if tokio::time::timeout(Duration::from_secs(2), changed.changed())
+                .await
+                .is_err()
+                && round.ui.lock().unwrap().request.is_some()
+            {
+                return Err("没有可用的网络".into());
+            }
             return Ok(());
         }
-        let (sdk, options) = round.sdk(lan, direct, ble)?;
+        let (sdk, options) =
+            round.sdk(lan, direct, ble.map(|driver| move || Ok(driver.clone())))?;
+        let db = round.ui.lock().unwrap().db.clone();
         round
             .serve(sdk.prefer_wifi_direct_owner(), options, || {
                 Ok(Inbox {
                     staging: self.staging.clone(),
                     disrupted: false,
-                    destination: Some(Arc::new(media::MediaStore::new(&self.app))),
+                    destination: Some(Arc::new(media::MediaStore::new(&self.app, db))),
                 })
             })
             .await

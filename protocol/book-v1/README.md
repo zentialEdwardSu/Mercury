@@ -1,6 +1,6 @@
-# Kindle Document Policy for Mercury v2
+# Kindle Document Policy for Mercury v3
 
-The `book-v1` directory name is historical and identifies the shared fixture corpus (`vectors.json` and generated `.bin` samples). Wire framing and limits are governed by [Mercury File Protocol v2](../README.md).
+The `book-v1` directory name is historical and identifies the shared fixture corpus (`vectors.json` and generated `.bin` samples). Wire framing and limits are governed by [Mercury File Protocol v3](../README.md).
 
 ## Kindle Route Container Checks
 

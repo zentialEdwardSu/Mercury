@@ -1,5 +1,5 @@
 use crate::{
-    Offer, book,
+    ForgetQueue, Offer, book,
     storage::{self, Commit, Publication, ReceiveDestination, SavedDestination},
     wire::{self, Result},
 };
@@ -11,19 +11,39 @@ use std::{
     fs::File,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, timeout},
 };
 
 mod batch;
+mod batch_flow;
+mod driver;
+mod exchange;
+mod file_flow;
+mod link;
+mod recovery;
+#[cfg(test)]
+mod tests;
 mod transfer;
-const PIPE: &str = "mercury.file.v2/";
+pub use batch::PreparingBatch;
+pub use recovery::{Recovery, Retry};
+const PIPE: &str = "mercury.file.v3/";
 const SECOND: Duration = Duration::from_secs(1);
+
+// Even an empty file needs Receiving, OpeningPipe, Streaming, Verifying
+// and Saved. A valid manifest spends at least 32 + 64 bytes per ID/digest.
+// Keep room for one complete grant, a resumed item and control updates
+// without ever waiting for the host inside the session actor.
+const EXCHANGE_UPDATES: usize = 5 * (wire::MAX_CONTROL / (32 + 64) + 1) + 4;
+const EXTRA_UPDATES: usize = 32;
 
 #[derive(Clone)]
 pub struct Config {
@@ -38,6 +58,8 @@ pub struct Config {
 }
 pub enum Command {
     Batch(Vec<PathBuf>),
+    Resume(Vec<PathBuf>, Retry),
+    Preparing(PreparingBatch, Option<Retry>),
     BatchHandles(Vec<(String, File)>),
     File(PathBuf),
     Handle(String, File),
@@ -49,6 +71,13 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Update {
     Waiting,
+    /// Approval applies to this whole manifest, including a new suffix after resume.
+    WaitingForBatch {
+        count: usize,
+        size: u64,
+    },
+    /// The next file is now covered by a grant. It has no receipt yet.
+    BatchApproved,
     Offer(Offer),
     /// The names come from the validated manifest, in transfer order. The
     /// decision applies to summary.id, never to an individual preview item.
@@ -58,10 +87,27 @@ pub enum Update {
     },
     /// A file already authorized by the accepted, ordered manifest.
     Receiving(Offer),
+    /// Offer accepted. The pipe and any retained prefix must still be ready.
+    OpeningPipe {
+        id: String,
+    },
+    /// Emitted even if the payload is empty and produces no progress samples.
+    Streaming {
+        id: String,
+        offset: u64,
+    },
     Progress {
         id: String,
         bytes: u64,
         size: u64,
+    },
+    /// All bytes and EOF arrived. Local publication is still pending.
+    Verifying {
+        id: String,
+    },
+    /// Local FIN was sent. Only a validated reverse receipt can produce Sent.
+    AwaitingReceipt {
+        id: String,
     },
     Saved(PathBuf),
     Published(Publication),
@@ -70,21 +116,54 @@ pub enum Update {
     TransferError(String),
     Closed,
 }
+
+impl Update {
+    /// Observers interested only in decisions and results can skip these
+    /// intermediate updates. Only Progress may be coalesced or dropped.
+    pub fn is_activity(&self) -> bool {
+        matches!(
+            self,
+            Self::Waiting
+                | Self::WaitingForBatch { .. }
+                | Self::BatchApproved
+                | Self::OpeningPipe { .. }
+                | Self::Streaming { .. }
+                | Self::Progress { .. }
+                | Self::Verifying { .. }
+                | Self::AwaitingReceipt { .. }
+        )
+    }
+}
+// A new offer can already own the actor while the host is still displaying
+// the previous transfer. Bind local cancellation to the observed exchange,
+// including the gaps between items. This ID is private to the process.
+fn exchange_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Session {
+    silence_expired: Arc<AtomicBool>,
     remote: String,
-    commands: mpsc::Sender<Command>,
-    updates: mpsc::Receiver<Update>,
+    commands: mpsc::Sender<(u64, Command)>,
+    updates: mpsc::Receiver<(u64, Update)>,
+    observed: Mutex<u64>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    retry: Arc<Mutex<Option<Retry>>>,
 }
 impl Config {
     pub fn kindle_route(&self) -> bool {
         self.kindle || self.platform == "kindle" || self.remote.as_deref() == Some("kindle")
     }
+
+    fn idle_budget(&self) -> Duration {
+        SECOND * if self.disrupted { 120 } else { 300 }
+    }
 }
 impl Session {
     pub async fn start(peer: ConnectedPeer, config: Config) -> io::Result<Self> {
-        Self::start_inner(peer, config, None).await
+        Self::start_inner(peer, config, None, None).await
     }
 
     pub async fn start_with_destination(
@@ -92,49 +171,128 @@ impl Session {
         config: Config,
         destination: Arc<dyn ReceiveDestination>,
     ) -> io::Result<Self> {
-        Self::start_inner(peer, config, Some(destination)).await
+        Self::start_inner(peer, config, Some(destination), None).await
+    }
+
+    /// Share one bounded recovery cache across connections of a single host.
+    pub async fn start_recoverable(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Recovery,
+    ) -> io::Result<Self> {
+        Self::start_inner(peer, config, destination, Some(recovery)).await
+    }
+
+    pub fn take_retry(&self) -> Option<Retry> {
+        self.retry.lock().unwrap().take()
     }
 
     async fn start_inner(
         peer: ConnectedPeer,
         config: Config,
         destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Option<Recovery>,
     ) -> io::Result<Self> {
-        let remote = timeout(5 * SECOND, hello(&peer, &config))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
-            .map_err(io::Error::other)?;
+        Self::open(peer, config, destination, recovery, None)
+            .await?
+            .ok_or_else(|| io::Error::other("unexpected forget"))
+    }
+
+    /// A confirmed removal returns None, before any transfer can be admitted.
+    /// The host drains confirmed entries before opening its next discovery round.
+    pub async fn start_managed(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Option<Recovery>,
+        queue: &ForgetQueue,
+    ) -> io::Result<Option<Self>> {
+        if config.network != "auto" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::open(peer, config, destination, recovery, Some(queue)).await
+    }
+
+    async fn open(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Option<Recovery>,
+        queue: Option<&ForgetQueue>,
+    ) -> io::Result<Option<Self>> {
+        let mut link = link::new();
+        let Some(remote) = driver::authenticate(&mut link, &peer, &config, queue).await? else {
+            return Ok(None);
+        };
         let (commands, rx) = mpsc::channel(32);
-        let (tx, updates) = mpsc::channel(32);
+        let (tx, updates) = mpsc::channel(EXCHANGE_UPDATES + EXTRA_UPDATES);
         let (stop, stopping) = watch::channel(false);
         let mut config = config;
         config.remote = Some(remote.clone());
+        let recovery = recovery.filter(|_| !config.kindle_route() && config.network == "auto");
+        let retry = Arc::default();
+        let (progress_tx, progress_rx) = watch::channel(None);
+        let silence_expired = Arc::default();
         let app = Arc::new(App {
+            silence_expired: Arc::clone(&silence_expired),
             peer,
             c: config,
             destination,
             tx,
-            ledger: Mutex::default(),
+            exchange: AtomicU64::new(0),
+            progress_tx,
+            recovery,
+            retry: Arc::clone(&retry),
         });
-        let task = tokio::spawn(app.run(rx, stopping));
-        Ok(Self {
+        let task = tokio::spawn(driver::Driver::new(app, link).run(rx, stopping, progress_rx));
+        Ok(Some(Self {
+            silence_expired,
             remote,
             commands,
             updates,
+            observed: Mutex::new(0),
             stop,
             task: Some(task),
-        })
+            retry,
+        }))
+    }
+    /// True only when the inbound activity deadline ended this session.
+    pub fn silence_expired(&self) -> bool {
+        self.silence_expired.load(Ordering::Relaxed)
     }
     pub fn remote(&self) -> &str {
         &self.remote
     }
     pub fn command(&self, command: Command) -> io::Result<()> {
+        let mut observed = self.observed.lock().unwrap();
+        let starts = !matches!(
+            command,
+            Command::Accept(_) | Command::Reject(_) | Command::Cancel
+        );
+        let id = if starts { exchange_id() } else { *observed };
         self.commands
-            .try_send(command)
-            .map_err(|_| io::Error::other("busy"))
+            .try_send((id, command))
+            .map_err(|_| io::Error::other("busy"))?;
+        // A sender can cancel even before preflight produces Waiting.
+        if starts {
+            *observed = id;
+        }
+        Ok(())
     }
     pub async fn next(&mut self) -> Option<Update> {
-        self.updates.recv().await
+        let (id, update) = self.updates.recv().await?;
+        if matches!(
+            update,
+            Update::Offer(_)
+                | Update::BatchOffer { .. }
+                | Update::Waiting
+                | Update::WaitingForBatch { .. }
+        ) || matches!(&update, Update::Error(reason) if reason == "busy")
+        {
+            *self.observed.get_mut().unwrap() = id;
+        }
+        Some(update)
     }
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
@@ -160,6 +318,21 @@ async fn rpc(peer: &ConnectedPeer, req: Value, seconds: u32) -> Result<Value> {
 async fn reply(call: IncomingCall, v: Value) {
     let _ = timeout(5 * SECOND, call.reply(v.to_string().into_bytes())).await;
 }
+// Storage preparation and the decision share one deadline inside the caller's
+// 70-second RPC budget, even when a platform check runs on a blocking thread.
+async fn prepare_until<T: Send + 'static>(
+    until: Instant,
+    prepare: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if Instant::now() >= until {
+        return Err("expired");
+    }
+    tokio::time::timeout_at(until, tokio::task::spawn_blocking(prepare))
+        .await
+        .map_err(|_| "expired")?
+        .map_err(|_| "io")?
+}
+
 fn roles(c: &Config, remote: &str) -> bool {
     let (a, b) = if c.central {
         (c.platform.as_str(), remote)
@@ -177,7 +350,11 @@ fn roles(c: &Config, remote: &str) -> bool {
 // SDK nearby authenticates the discovery-round binding before this exchange.
 // Both peers issue a call and service the reciprocal call concurrently. Neither
 // app needs the transport role, the initial carrier or a fabricated BLE nonce.
-async fn nearby_hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
+async fn nearby_hello(
+    peer: &ConnectedPeer,
+    c: &Config,
+    queue: Option<&ForgetQueue>,
+) -> Result<Option<String>> {
     let claims = |v: &Value| -> Result<String> {
         let platform = wire::field(v, "platform")?;
         if v["network"] != "auto"
@@ -190,20 +367,38 @@ async fn nearby_hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
         }
         Ok(platform.to_owned())
     };
-    let request = json!({"v":2,"op":"mercury.hello","platform":c.platform,"network":"auto"});
+    // Only the SDK-authenticated identity can be removed. No peer identifier
+    // received over discovery or supplied in a control payload is trusted.
+    let pin = peer.peer_id();
+    let local = queue.filter(|q| q.pending(pin)).map(|_| wire::hex_id());
+    let mut request = json!({"v":3,"op":"mercury.hello","platform":c.platform,"network":"auto"});
+    if let Some(id) = &local {
+        request["op"] = "mercury.forget".into();
+        request["id"] = id.as_str().into();
+    }
     let incoming = async {
         let Some(Event::Call(call)) = peer.next_event().await else {
             return Err("bad_request");
         };
         let advertised = wire::parse(call.payload()).and_then(|v| {
             wire::request(&v)?;
-            if v["op"] != "mercury.hello" {
-                return Err("mismatch");
-            }
-            claims(&v)
+            let platform = claims(&v)?;
+            let removal = match wire::field(&v, "op")? {
+                "mercury.hello" => None,
+                "mercury.forget" => {
+                    let id = wire::field(&v, "id")?.to_owned();
+                    queue.ok_or("version")?.prepare(pin).map_err(|_| "io")?;
+                    Some(id)
+                }
+                _ => return Err("mismatch"),
+            };
+            Ok((platform, removal))
         });
         let reply_data = match &advertised {
-            Ok(_) => json!({"v":2,"ok":true,"platform":c.platform,"network":"auto"}),
+            Ok((_, Some(id))) => {
+                json!({"v":3,"ok":true,"platform":c.platform,"network":"auto","id":id})
+            }
+            Ok((_, None)) => json!({"v":3,"ok":true,"platform":c.platform,"network":"auto"}),
             Err(reason) => wire::fail("", reason),
         };
         call.reply(wire::bytes(&reply_data)?)
@@ -211,22 +406,54 @@ async fn nearby_hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
             .map_err(|_| "io")?;
         advertised
     };
-    let (answer, remote) = tokio::try_join!(rpc(peer, request, 5), incoming)?;
+    let (answer, (remote, received)) = tokio::try_join!(rpc(peer, request, 5), incoming)?;
     if claims(&answer)? != remote {
         return Err("mismatch");
     }
-    Ok(remote)
+    // Simultaneous requests pick the same nonce on both endpoints. Neither
+    // proceeds on an old client's generic hello, a stale ACK or a lost request.
+    if let Some(id) = local.into_iter().chain(received).min() {
+        let queue = queue.ok_or("version")?;
+        let commit = json!({"v":3,"op":"mercury.forget.commit","id":id});
+        let receive = async {
+            let Some(Event::Call(call)) = peer.next_event().await else {
+                return Err("bad_request");
+            };
+            let v = wire::parse(call.payload())?;
+            wire::request(&v)?;
+            if v != commit {
+                return Err("mismatch");
+            }
+            call.reply(wire::bytes(&json!({"v":3,"ok":true,"id":id}))?)
+                .await
+                .map_err(|_| "io")?;
+            Ok(())
+        };
+        tokio::try_join!(rpc(peer, commit.clone(), 5), receive)?;
+        queue.confirm(pin).map_err(|_| "io")?;
+        // SDK replies are queued. Give the other side time to consume ours
+        // before revocation closes the link. Idle carries no authorization.
+        let _ = timeout(SECOND, async {
+            if peer
+                .notify(br#"{"v":3,"op":"idle"}"#.to_vec())
+                .await
+                .is_ok()
+            {
+                let _ = peer.next_event().await;
+            }
+        })
+        .await;
+        return Ok(None);
+    }
+    Ok(Some(remote))
 }
 
 async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
-    if c.network == "auto" {
-        return nearby_hello(peer, c).await;
-    }
     let nonce = hex::encode(c.nonce);
     if c.central {
         let v = rpc(
             peer,
-            json!({"v":2,"op":"mercury.hello","platform":c.platform,"network":c.network,"seen":nonce}),
+            json!({"v":3,"op":"mercury.hello","platform":c.platform,"network":c.network,"seen":nonce}),
             5,
         )
         .await?;
@@ -254,7 +481,7 @@ async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
         reply(
             call,
             match remote.as_ref() {
-                Ok(_) => json!({"v":2,"ok":true,"platform":c.platform,"network":c.network}),
+                Ok(_) => json!({"v":3,"ok":true,"platform":c.platform,"network":c.network}),
                 Err(e) => wire::fail("", e),
             },
         )
@@ -268,286 +495,87 @@ struct Record {
     status: Value,
     when: Instant,
 }
-struct Slot {
-    id: String,
-    offer: Option<Offer>, // None for a local sender
-    decision: Option<oneshot::Sender<bool>>,
-    pipe: Option<oneshot::Sender<IncomingPipe>>,
-    cancel: watch::Sender<bool>,
-    commit: Commit,
-    bytes: u64,
-    size: u64,
-    verifying: bool,
-}
 #[derive(Default)]
-struct Ledger {
-    batch: Option<batch::Grant>,
-    active: Option<Slot>,
-    history: VecDeque<Record>,
-}
+struct History(VecDeque<Record>);
+
 fn terminal(o: &Offer, result: Result<()>) -> Value {
     match result {
         Ok(()) => {
-            json!({"v":2,"ok":true,"id":o.id,"state":"saved","size":o.size,"sha256":o.sha256})
+            json!({"v":3,"ok":true,"id":o.id,"state":"saved","size":o.size,"sha256":o.sha256})
         }
-        Err("cancelled") => json!({"v":2,"ok":true,"id":o.id,"state":"cancelled"}),
-        Err(e) => json!({"v":2,"ok":true,"id":o.id,"state":"failed","error":e}),
+        Err("cancelled") => json!({"v":3,"ok":true,"id":o.id,"state":"cancelled"}),
+        Err(e) => json!({"v":3,"ok":true,"id":o.id,"state":"failed","error":e}),
     }
 }
-impl Ledger {
+impl History {
     fn record(&mut self, id: &str, status: Value) {
-        self.history.push_back(Record {
+        if let Some(index) = self.0.iter().position(|record| record.id == id) {
+            self.0.remove(index);
+        }
+        self.0.push_back(Record {
             id: id.into(),
             status,
             when: Instant::now(),
         });
-        if self.history.len() > 128 {
-            self.history.pop_front();
+        if self.0.len() > 128 {
+            self.0.pop_front();
         }
     }
     fn find(&mut self, id: &str) -> Option<&Record> {
         while self
-            .history
+            .0
             .front()
             .is_some_and(|r| r.when.elapsed() > 600 * SECOND)
         {
-            self.history.pop_front();
+            self.0.pop_front();
         }
-        self.history.iter().find(|r| r.id == id)
-    }
-    fn reserve(
-        &mut self,
-        id: &str,
-        offer: Option<Offer>,
-        decision: Option<oneshot::Sender<bool>>,
-    ) -> Result<(watch::Receiver<bool>, Commit)> {
-        if self.active.is_some() {
-            return Err("busy");
-        }
-        if self.find(id).is_some() {
-            return Err("conflict");
-        }
-        let (cancel, rx) = watch::channel(false);
-        let commit = Commit::default();
-        self.active = Some(Slot {
-            id: id.into(),
-            offer,
-            decision,
-            pipe: None,
-            cancel,
-            commit: commit.clone(),
-            bytes: 0,
-            size: 0,
-            verifying: false,
-        });
-        Ok((rx, commit))
-    }
-    fn status(&mut self, id: &str, cancel: bool) -> Value {
-        if let Some(slot) = self.active.as_ref().filter(|s| s.id == id) {
-            let cancelled = *slot.cancel.borrow();
-            if cancel || cancelled {
-                let saved = slot.commit.cancel();
-                slot.cancel.send_replace(true);
-                if saved && let Some(o) = &slot.offer {
-                    return terminal(o, Ok(()));
-                }
-                return json!({"v":2,"ok":true,"id":id,"state":"cancelled"});
-            }
-            if slot.offer.is_some() {
-                let state = if slot.verifying {
-                    "verifying"
-                } else {
-                    "receiving"
-                };
-                return json!({"v":2,"ok":true,"id":id,"state":state});
-            }
-        }
-        self.find(id)
-            .filter(|r| r.status.get("state").is_some())
-            .map(|r| r.status.clone())
-            .unwrap_or_else(|| wire::fail(id, "unknown_id"))
+        self.0.iter().find(|r| r.id == id)
     }
 }
+
 struct App {
+    silence_expired: Arc<AtomicBool>,
     peer: ConnectedPeer,
     c: Config,
     destination: Option<Arc<dyn ReceiveDestination>>,
-    tx: mpsc::Sender<Update>,
-    ledger: Mutex<Ledger>,
+    tx: mpsc::Sender<(u64, Update)>,
+    exchange: AtomicU64,
+    progress_tx: watch::Sender<Option<(String, u64)>>,
+    recovery: Option<Recovery>,
+    retry: Arc<Mutex<Option<Retry>>>,
 }
 impl App {
-    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
-        self.ledger.lock().unwrap()
-    }
     // Progress is lossy. Leave room for acknowledgements, errors and
     // cancellation even when a consumer sleeps during a long transfer.
     fn progress(&self, event: Update) {
-        if let Ok(slot) = self.tx.try_reserve() {
-            if self.tx.capacity() >= 8 {
-                slot.send(event);
-            }
+        if let Ok(slot) = self.tx.try_reserve()
+            && self.tx.capacity() >= EXCHANGE_UPDATES
+        {
+            slot.send((self.exchange.load(Ordering::Relaxed), event));
         }
     }
     fn update(&self, u: Update) {
-        if self.tx.try_send(u).is_err() {
+        if self
+            .tx
+            .try_send((self.exchange.load(Ordering::Relaxed), u))
+            .is_err()
+        {
             self.peer.close();
         }
     }
     fn error(&self, e: &str) {
         self.update(Update::Error(e.into()))
     }
-    async fn run(
-        self: Arc<Self>,
-        mut rx: mpsc::Receiver<Command>,
-        mut stop: watch::Receiver<bool>,
-    ) {
-        let mut jobs = JoinSet::new();
-        let mut clock = tokio::time::interval(SECOND);
-        let mut activity = Instant::now();
-        let mut keep = activity;
-        let mut violations = 0;
 
-        loop {
-            tokio::select! {
-                _ = stop.changed() => break,
-                Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                    match result {
-                        Ok(_) => {},
-                        Err(_) => break,
-                    }
-                }
-                _ = clock.tick() => {
-                    if self.ledger().expire_batch() {
-                        self.update(Update::TransferError("expired".into()));
-                    }
-                    if self.ledger().active.is_some() {
-                        activity = Instant::now();
-                    }
-                    let limit = if self.c.disrupted { 120 } else { 300 };
-                    if (!self.c.kindle_route() || self.c.disrupted) && activity.elapsed() >= SECOND * limit {
-                        self.error("idle_timeout");
-                        break;
-                    }
-                    if (self.c.central || self.c.network == "auto") && keep.elapsed() >= 10 * SECOND {
-                        keep = Instant::now();
-                        let p = self.peer.clone();
-                        jobs.spawn(async move {
-                            let idle = br#"{"v":2,"op":"idle"}"#.to_vec();
-                            let _ = timeout(5 * SECOND, p.notify(idle)).await;
-                            false
-                        });
-                    }
-                }
-                cmd = rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    activity = Instant::now();
-                    let file_command = matches!(cmd, Command::Accept(_) | Command::File(_) | Command::Handle(..) | Command::PreparedKindle(_) | Command::Batch(_) | Command::BatchHandles(_));
-                    if let Err(e) = self.command(cmd, &mut jobs) {
-                        if file_command && self.ledger().active.is_none() {
-                            self.update(Update::TransferError(e.into()));
-                        } else {
-                            self.error(e);
-                        }
-                    }
-                }
-                event = self.peer.next_event() => {
-                    let Some(event) = event else { break };
-                    if jobs.len() > 32 { break }
-                    match event {
-                        Event::Call(call) => {
-                            activity = Instant::now();
-                            self.dispatch(call, &mut jobs, &mut violations);
-                        }
-                        Event::Pipe(pipe) => {
-                            let slot = self.ledger().active.as_mut()
-                                .filter(|s| pipe.name().strip_prefix(PIPE) == Some(s.id.as_str()))
-                                .and_then(|s| s.pipe.take());
-                            if let Some(slot) = slot {
-                                let _ = slot.send(pipe);
-                            } else {
-                                jobs.spawn(async move {
-                                    let _ = pipe.reject(1, "unknown_id".into()).await;
-                                    false
-                                });
-                            }
-                        }
-                        Event::Notification(b) => {
-                            if self.notice(&b).is_err() { violations += 1 }
-                        }
-                    }
-                    if violations >= 3 { break }
-                }
-            }
-        }
-        if let Some(s) = self.ledger().active.as_ref() {
-            s.commit.cancel();
-            s.cancel.send_replace(true);
-        }
-        self.peer.close();
-        while jobs.join_next().await.is_some() {}
-        let _ = self.tx.try_send(Update::Closed);
-    }
-
-    fn dispatch(
-        self: &Arc<Self>,
-        call: IncomingCall,
-        jobs: &mut JoinSet<bool>,
-        violations: &mut u8,
-    ) {
-        let raw = wire::parse(call.payload());
-        let id = raw
-            .as_ref()
-            .ok()
-            .and_then(|v| v["id"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let request = raw.and_then(|v| {
-            wire::request(&v)?;
-            Ok(v)
-        });
-        let result = match request {
-            Ok(v) => self.incoming(v, &id, jobs, violations),
-            Err(e) => {
-                *violations += 1;
-                Ok(wire::fail(&id, e))
-            }
-        };
-        jobs.spawn(async move {
-            let response = match result {
-                Ok(value) => value,
-                Err(offer) => offer.await.unwrap_or_else(|_| wire::fail(&id, "cancelled")),
+    // At most one notification in flight and one replaceable sample. Control
+    // stream backpressure must never stall the disk/data-pipe pipeline.
+    async fn send_progress(&self, mut samples: watch::Receiver<Option<(String, u64)>>) {
+        while samples.changed().await.is_ok() {
+            let Some((id, bytes)) = samples.borrow_and_update().clone() else {
+                continue;
             };
-            reply(call, response).await;
-            false
-        });
-    }
-
-    fn notice(&self, raw: &[u8]) -> Result<()> {
-        let v = wire::parse(raw)?;
-        wire::request(&v)?;
-        match wire::field(&v, "op")? {
-            "idle" if !self.c.central || self.c.network == "auto" => Ok(()),
-            "file.progress" => {
-                let mut state = self.ledger();
-                if let Some(s) = state
-                    .active
-                    .as_mut()
-                    .filter(|s| s.offer.is_none() && v["id"] == s.id)
-                {
-                    let bytes = v["bytes"].as_u64().unwrap();
-                    if bytes < s.bytes || bytes > s.size {
-                        return Err("length");
-                    }
-                    s.bytes = bytes;
-                    self.progress(Update::Progress {
-                        id: s.id.clone(),
-                        bytes,
-                        size: s.size,
-                    });
-                }
-                Ok(())
-            }
-            _ => Err("bad_request"),
+            let message = json!({"v":3,"op":"file.progress","id":id,"bytes":bytes});
+            let _ = timeout(SECOND, self.peer.notify(message.to_string().into_bytes())).await;
         }
     }
 }

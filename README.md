@@ -18,6 +18,8 @@ Windows and Android can exchange general files within local storage and operatin
 
 ## Your first transfer
 
+Use [Mercury file protocol v3](protocol/README.md) on both devices. Update Windows, Android and Kindle together. The handshake rejects earlier versions.
+
 1. Open Mercury on both devices and keep both apps visible for discovery. In **Devices**, select the other device and enter the six-digit code it displays.
 2. Choose files, drag them into the Windows window or share them to Mercury from Android. Select the file count to review the queue. Removing an item leaves the original intact.
 3. In **Transfer**, select the paired device. The recipient can accept or decline the entire batch. Mercury removes each item from the queue when the recipient confirms it was saved. If the connection drops, review the remaining items before retrying.
@@ -26,7 +28,7 @@ Mercury chooses a local connection automatically and asks before temporarily swi
 
 ## Build from source
 
-Start with Rust nightly. Cargo fetches the same pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/0301c32e000d96bbecdaa65e33b8c8d25496f823) for Windows, Android and Kindle. Install the [client prerequisites](client/README.md) or the [Kindle cross-compilation tools](kindle/README.md), then run the command for your target from the repository root in PowerShell.
+Start with Rust nightly. Cargo fetches the same pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/5b866618807c617c98dfb56dc5c9725080f942e3) for Windows, Android and Kindle. Install the [client prerequisites](client/README.md) or the [Kindle cross-compilation tools](kindle/README.md#building-on-windows), then run the command for your target from the repository root in PowerShell.
 
 ```powershell
 # Windows x64
@@ -38,6 +40,28 @@ Start with Rust nightly. Cargo fetches the same pinned [peer-connection SDK](htt
 # Kindle Scribe
 python kindle/build-windows.py --zig zig
 ```
+
+### Build all three packages on Windows
+
+Install both sets of prerequisites above and use Python 3.11 or newer. Run the [release script](release.py) from the repository root with a three-part version.
+
+```powershell
+python release.py 1.1.12 --dry-run
+python release.py 1.1.12
+```
+
+The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Zig from `ZIG` or `PATH`. You can also pass `--android-sdk` and `--zig`, or save machine-specific defaults in the ignored file `release.local.json` at the repository root.
+
+```json
+{
+  "android_sdk": "C:/Android/Sdk",
+  "zig": "C:/tools/zig/zig.exe"
+}
+```
+
+After all builds pass, `dist/1.1.12/` contains the Windows x64 ZIP, Android ARM64 APK, Kindle HF KPM package, a combined ZIP and `SHA256SUMS.txt`. Android uses the optimized `-LocalArm64` build signed with the local debug key. Keep the same key for upgrades. The script verifies the executable version, APK version and signature, and Kindle manifest. It does not deploy or publish packages.
+
+By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.1.12-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
 
 ## Contributing
 

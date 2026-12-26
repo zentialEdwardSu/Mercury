@@ -7,6 +7,11 @@ use host::desktop;
 mod host;
 
 #[tauri::command]
+async fn diagnostics(app: tauri::AppHandle, action: String) -> Result<Value, String> {
+    host::diagnostics::command(app, action).await
+}
+
+#[tauri::command]
 async fn mercury(app: tauri::AppHandle, action: String, data: Value) -> Result<Value, String> {
     #[cfg(target_os = "android")]
     return android::mercury(app, action, data).await;
@@ -70,7 +75,7 @@ pub fn run() {
             Ok(())
         });
     builder
-        .invoke_handler(tauri::generate_handler![mercury, preferences])
+        .invoke_handler(tauri::generate_handler![mercury, preferences, diagnostics])
         .run(tauri::generate_context!())
         .expect("Mercury 启动失败");
 }

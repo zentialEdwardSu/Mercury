@@ -1,5 +1,6 @@
 """Integration fixture: a real SQLite KDF schema with binary Ion and vectors."""
 import contextlib
+import json
 import pathlib
 import re
 import zlib
@@ -105,10 +106,9 @@ def fixture(path, broken=False, fingerprint=False, centered=False):
         path.write_bytes(raw[:1024] + b"\xfa\x50\x0a\x5f" + bytes(1020) + raw[1024:])
 
 
-def kfx_fixture(protected=False):
+def kfx_fixture(protected=False, pdf=b"%PDF-1.4\n%%EOF\n"):
     import struct as packmod
     ion_prefix = b"\xe0\x01\x00\xea"
-    pdf = b"%PDF-1.4\n%%EOF\n"
     entity_info = ion_prefix + struct({410: integer(0), 411: integer(int(protected))})
     entity = b"ENTY" + packmod.pack("<HI", 1, 10 + len(entity_info)) + entity_info + pdf
     index = packmod.pack("<IIQQ", 1001, 417, 0, len(entity))
@@ -164,6 +164,72 @@ def original_pdf():
         out.extend(f"{offset:010d} 00000 n \n".encode())
     out.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
     return bytes(out)
+
+
+def check_selection(binary, temp, notebook, source, ink, mapping):
+    def convert(args, name, *options, fails=False):
+        out = temp / name
+        result = subprocess.run([binary, *args, out, *options], capture_output=True, text=True)
+        if fails:
+            assert result.returncode and not out.exists(), result
+            return
+        assert result.returncode == 0, result.stderr
+        return out, json.loads(result.stdout)
+
+    book = ["notebook", notebook]
+    blank, report = convert(book, "blank.pdf", "--pages", "2", "2")
+    assert report == {"pages": 1, "damaged": [], "unlocated": 0}
+    assert b"/Count 1" in blank.read_bytes()
+    _, report = convert(book, "ink.pdf", "--pages", "2", "1")
+    assert report["damaged"] == [1]
+    for total, mask in [(2, "0"), (2, "4"), (2, "z"), (2, "11"), (3, "1")]:
+        convert(book, "invalid.pdf", "--pages", str(total), mask, fails=True)
+
+    annotated = ["annotated", source, ink, mapping]
+    rotated, report = convert(annotated, "rotated.pdf", "--pages", "2", "2")
+    assert report["pages"] == 1 and b"/Subtype /Stamp" in rotated.read_bytes()
+    assert b"/Prev " not in rotated.read_bytes()
+    unmarked, _ = convert(annotated, "unmarked.pdf", "--pages", "2", "1")
+    assert b"/Subtype /Stamp" not in unmarked.read_bytes()
+    for slot, args in enumerate([book, annotated, ["pdf", source]]):
+        preview = temp / f"preview-{slot}"
+        preview.mkdir()
+        dummy, report = convert(args, preview / "preview.pdf", "--preview", "2", "1")
+        assert report["pages"] == 2 and not dummy.exists()
+        assert sorted(p.name for p in preview.iterdir()) == ["0.png", "1.png"]
+        assert (preview / "0.png").read_bytes().startswith(b"\x89PNG")
+    assert (temp / "preview-0/0.png").read_bytes() != (temp / "preview-0/1.png").read_bytes()
+    assert (temp / "preview-1/1.png").read_bytes() != (temp / "preview-2/1.png").read_bytes()
+    try:
+        import fitz
+    except ImportError:
+        return
+    with fitz.open(rotated) as doc:
+        assert len(doc) == 1 and doc[0].rotation == 90
+        assert doc[0].first_annot and "Original text" in doc[0].get_text()
+        assert not doc.is_repaired
+    with fitz.open() as doc:
+        for n in range(12):
+            page = doc.new_page()
+            page.insert_text((80, 100), f"Distinct page {n+1:02d}")
+        doc[0].insert_link({"kind": fitz.LINK_GOTO, "page": 1, "from": fitz.Rect(10, 10, 50, 50)})
+        doc.set_metadata({"title": "Private document title"})
+        raw = doc.tobytes(use_objstms=1)
+    for suffix, data in [("pdf", raw), ("kfx", kfx_fixture(pdf=raw))]:
+        path = temp / f"many.{suffix}"
+        path.write_bytes(data)
+        args = ["pdf", path]
+        excerpt, report = convert(args, f"subset-{suffix}.pdf", "--pages", "12", "508")
+        assert report["pages"] == 3 and b"Private document title" not in excerpt.read_bytes()
+        with fitz.open(excerpt) as doc:
+            assert not doc.is_repaired
+            assert [p.get_text().strip() for p in doc] == ["Distinct page 01", "Distinct page 03", "Distinct page 12"]
+            assert sum(doc.xref_is_stream(n) for n in range(1, doc.xref_length())) == 3
+        preview = temp / f"tail-{suffix}"
+        preview.mkdir()
+        _, report = convert(args, preview / "preview.pdf", "--preview", "12", "10")
+        assert report["pages"] == 3 and len(list(preview.glob("*.png"))) == 3
+        assert path.read_bytes() == data
 
 
 def main():
@@ -226,6 +292,7 @@ def main():
                 assert doc[1].first_annot is not None
                 assert doc[1].rotation == 90
                 assert doc[1].get_pixmap(annots=True).samples != doc[1].get_pixmap(annots=False).samples
+        check_selection(binary, temp, bad, source, overlay_nbk, mapping)
         encrypted = temp / "encrypted.pdf"
         encrypted.write_bytes(original_pdf().replace(b"/Root 1 0 R", b"/Root 1 0 R /Encrypt 7 0 R"))
         result = subprocess.run([binary, "annotated", encrypted, overlay_nbk, mapping, temp / "encrypted-output.pdf"], capture_output=True, text=True)

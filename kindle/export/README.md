@@ -24,7 +24,9 @@ See the [command-line parser](src/main.rs) for argument handling.
 | Subcommand | Arguments | Output |
 | --- | --- | --- |
 | `inspect` | `<nbk>` | JSON with `pages` and `trailing_blank` |
-| `notebook` | `<nbk> <output.pdf>` | Exports all notebook pages in section reading order |
+| `inspect-pdf` | `<file.kfx-or-pdf>` | JSON with the original PDF page count |
+| `pdf` | `<file.kfx-or-pdf> <output.pdf>` | Exports original PDF pages without a separate ink notebook |
+| `notebook` | `<nbk> <output.pdf>` | Exports notebook pages in section reading order |
 | `annotated` | `<file.kfx-or-pdf> <ink.nbk> <mapping.tsv> <output.pdf>` | Original PDF with printable vector ink overlays |
 | `book` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Reflowed text and images with inline ink and text annotations |
 | `summary` | `<file.kfx> <ink.nbk> <mapping.tsv> <output.pdf>` | Marked text ranges and context around located inline ink |
@@ -34,13 +36,19 @@ See the [command-line parser](src/main.rs) for argument handling.
 | `diagnose`, `diagnose-layout`, `diagnose-render`, `diagnose-overlay` | `<nbk>` | Structural diagnostics without note IDs or text |
 | `original-pdf` | `<file.kfx> <output.pdf>` | Extracts embedded original PDF (`{"bytes": N}`) |
 
-Export commands (`notebook`, `annotated`, `book`, `summary`) print a single JSON object to stdout on success:
+For `notebook`, `pdf` and `annotated`, append `--pages <source-count> <hex-mask>` to export selected pages in reading order. Each digit covers four consecutive source pages, with the first page in the low bit. For example, `--pages 12 508` selects pages 1, 3 and 12. The mask must cover exactly the document, with zero padding in the last digit. Empty selections and invalid page counts fail. The limit is 100,000 source pages.
+
+Alternatively, `--preview <source-count> <first-page>` renders up to nine pages starting at the 1-based page number. Give each request an empty private directory for its output path. The converter uses Hayro to render the excerpt as numbered PNGs starting at `0.png` and discards the temporary PDF. The agent releases the directory on navigation, conversion or detach.
+
+Partial PDF exports rebuild the page tree and copy referenced objects into a fresh document. This retains page content, resources, rotation and ink without appending the original PDF. Document-level metadata and bookmarks are omitted. Whole PDF exports keep the original incremental update behavior.
+
+Export commands (`notebook`, `pdf`, `annotated`, `book`, `summary`) print a single JSON object to stdout on success:
 
 ```json
 {"pages":16,"damaged":[],"unlocated":0}
 ```
 
-- `damaged`: 1-based output page numbers where one or more corrupt, independently identifiable strokes were dropped while preserving valid ink and all original pages.
+- `damaged`: 1-based output page numbers where one or more corrupt, independently identifiable strokes were dropped while preserving valid ink. For excerpts the agent maps these back to source page numbers for the warning.
 - `unlocated`: count of meaningful canvases or text marks whose target position could not be resolved from the mapping and KFX position index.
 - Callers must withhold output whenever `damaged` is non-empty or `unlocated > 0` until the sender explicitly approves the partial export. Page-identity mismatches, missing originals, structural errors, and unsupported templates are fatal.
 

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import type { ActiveTransfer, Dispatch, DraftFile, VisiblePeer } from './model'
+import type { RunningTransfer, Dispatch, DraftFile, VisiblePeer } from './model'
 import { bundleName, fileSize } from './model'
 import { FileMark, Icon } from './Icons'
 
@@ -36,7 +36,7 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
   const missing = files.some(file => file.missing)
   const open = expanded || missing
   const total = files.reduce((bytes, file) => bytes + file.size, 0)
-  const recipients = peers.filter(peer => peer.paired && peer.online)
+  const recipients = peers.filter(peer => peer.paired && peer.online && !peer.forgetPending)
   return (
     <div className="stage draft">
       <button className="bundle" aria-expanded={open} aria-controls="files" disabled={missing}
@@ -80,7 +80,8 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
   )
 }
 
-export function Progress({ active, stage, dispatch }: { active?: ActiveTransfer | null; stage?: string; dispatch: Dispatch }) {
+export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; dispatch: Dispatch }) {
+  const { active, stage } = transfer
   const [metrics, setMetrics] = useState('')
   const bytes = useRef(0)
   useEffect(() => { bytes.current = active?.bytes ?? 0 }, [active?.bytes])
@@ -88,6 +89,7 @@ export function Progress({ active, stage, dispatch }: { active?: ActiveTransfer 
     const start = performance.now()
     let last = start, previous = bytes.current, speed = 0
     setMetrics('')
+    if (active?.phase !== 'sending' && active?.phase !== 'receiving') return
     const timer = window.setInterval(() => {
       const now = performance.now()
       const elapsed = Math.floor((now - start) / 1000)
@@ -97,36 +99,39 @@ export function Progress({ active, stage, dispatch }: { active?: ActiveTransfer 
         last = now
       }
       const idle = Math.floor((now - last) / 1000)
-      setMetrics(idle >= 3 && previous && previous < (active?.size ?? 0)
-        ? `已等待 ${idle} 秒`
-        : speed && previous < (active?.size ?? 0) ? fileSize(Math.round(speed)) + '/s'
+      setMetrics(idle < 3 && speed && previous < active.size ? fileSize(Math.round(speed)) + '/s'
         : elapsed ? `已用 ${elapsed} 秒` : '')
     }, 500)
     return () => window.clearInterval(timer)
-  }, [active?.name, active?.index, active?.peer, active?.size])
+  }, [transfer.id, active?.name, active?.index, active?.peer, active?.size, active?.phase])
   const status = active?.phase ? ({
     preparing: '正在准备文件',
+    reconnecting: '正在重新连接',
     waiting: active.incoming ? '等待接收' : '等待对方接收',
     asking: '等待接收确认',
+    negotiatingFile: '已同意接收，正在协商文件传输',
+    openingPipe: '正在建立传输通道',
     sending: '正在发送',
     receiving: '正在接收',
-    verifying: '正在校验',
+    verifying: '正在校验并保存',
+    awaitingReceipt: '等待对方确认保存',
     cancelling: '正在取消',
   })[active.phase] : undefined
-  const waiting = active?.phase === 'preparing' || active?.phase === 'waiting' || active?.phase === 'asking'
+  const waiting = active?.phase === 'preparing' || active?.phase === 'waiting' ||
+    active?.phase === 'asking' || active?.phase === 'negotiatingFile' || active?.phase === 'openingPipe'
   const pct = active && active.size > 0 && !waiting
     ? Math.min(100, Math.max(0, Math.floor(active.bytes * 100 / active.size))) : undefined
   return (
     <div className="stage progress">
       <FileMark />
-      <h1 className="wrap">{active?.name || stage || '正在连接'}</h1>
+      <h1 className="wrap">{active?.name ?? stage}</h1>
       {status && <span className="subtle" role="status">{status}</span>}
       {active && (
         <div className="route">
           <span className="sr-only">{active.incoming ? '接收自' : '发送至'}</span>
           <Icon name={active.incoming ? 'in' : 'out'} />
           <bdi className="truncate">{active.peer}</bdi>
-          {active.count > 1 && <span className="measure">{active.index}/{active.count}</span>}
+          {active.index != null && active.count > 1 && <span className="measure">{active.index}/{active.count}</span>}
           {pct !== undefined && <span className="measure">{pct}%</span>}
         </div>
       )}
@@ -135,7 +140,8 @@ export function Progress({ active, stage, dispatch }: { active?: ActiveTransfer 
         {active && active.size > 0 && <span>{fileSize(active.bytes)} / {fileSize(active.size)}</span>}
         <span>{metrics}</span>
       </div>
-      <button className="subtle" onClick={() => void dispatch({ action: 'cancel' })}>取消</button>
+      <button className="subtle" disabled={!transfer.canCancel}
+        onClick={() => void dispatch({ action: 'cancel', id: transfer.id })}>取消</button>
     </div>
   )
 }
@@ -157,29 +163,23 @@ export function Receipt({ name, peer, incoming, onDone }: {
 export function Devices({ peers, disabled, dispatch, details }: {
   peers: VisiblePeer[]; disabled: boolean; dispatch: Dispatch; details: (id: string) => void
 }) {
-  const [refreshing, setRefreshing] = useState(false)
-  async function refresh() {
-    setRefreshing(true)
-    await dispatch({ action: 'refresh' })
-    setRefreshing(false)
-  }
   return (
     <div className="stage collection">
       <div className="list-title">
         <h1>附近设备</h1>
-        <button className="round" onClick={refresh} aria-label="刷新" disabled={refreshing || disabled}>
+        <button className="round" onClick={() => void dispatch({ action: 'refresh' })} aria-label="刷新" disabled={disabled}>
           <Icon name="refresh" />
         </button>
       </div>
       <div className="list">
-        {!peers.length && <p className="subtle">{refreshing ? '正在查找' : '未发现设备'}</p>}
+        {!peers.length && <p className="subtle">未发现设备</p>}
         {peers.map(peer => (
           <button key={peer.id} className="row"
             onClick={() => peer.paired ? details(peer.id) : void dispatch({ action: 'pair', id: peer.id })}
             disabled={disabled || (!peer.online && !peer.paired)}>
             <Icon name="devices" /><PeerLabel peer={peer} />
             {peer.paired ? (
-              <><span className="subtle">{peer.online ? '在线' : '离线'}</span><Icon name="next" /></>
+              <><span className="subtle">{peer.forgetPending ? '待解除配对' : peer.online ? '在线' : '离线'}</span><Icon name="next" /></>
             ) : <span className="accent">配对</span>}
           </button>
         ))}

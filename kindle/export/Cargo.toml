@@ -10,3 +10,4 @@ lto = true
 
 [dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+hayro = "0.10.0"

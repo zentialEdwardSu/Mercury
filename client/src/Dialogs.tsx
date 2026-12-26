@@ -180,11 +180,22 @@ export function PeerDialog({ peer, dispatch, close, ...layer }: EditProps & { pe
     <Modal title={confirm ? '忘记这台设备？' : peer.name} close={cancel} {...layer}>
       {confirm && <bdi className="wrap">{peer.name}</bdi>}
       {peer.shortId && <span className="measure">{peer.shortId}</span>}
-      {confirm ? (
+      {peer.forgetPending ? (
+        <>
+          <p>正在等待对方确认解除配对。双方打开 Mercury 后会自动重试，期间暂停收发文件。</p>
+          <div className="actions">
+            <button className="accent" onClick={async () => {
+              if (await dispatch({ action: 'forget', id: peer.id })) close()
+            }}>立即重试</button>
+            <button className="primary" onClick={close}>完成</button>
+          </div>
+        </>
+      ) : confirm ? (
         <form onSubmit={async e => {
           e.preventDefault()
           if (await dispatch({ action: 'forget', id: peer.id })) close()
         }}>
+          <p>双方会在对方确认收到请求后解除配对。对方离线时会保留配对并暂停收发文件。</p>
           <Actions cancel={cancel} accept="忘记" danger />
         </form>
       ) : (

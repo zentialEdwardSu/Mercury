@@ -81,23 +81,56 @@ int main(void) {
   assert(strstr(buf, "\"op\":\"send_export\""));
   deliver("{\"event\":\"exporting\",\"name\":\"test.pdf\"}");
   deliver("{\"event\":\"scanning\",\"gen\":1}");
-  assert(u.page == SESSION && !u.connected && u.exporting && u.active_transfer);
+  assert(u.page == SESSION && !u.connected && u.exporting && active_transfer());
   assert(strstr(u.feedback, "准备 PDF"));
-  deliver("{\"event\":\"export_warning\",\"gen\":1,\"pages\":\"2\"}");
+  deliver("{\"event\":\"export_warning\",\"gen\":1,\"operation\":19,\"pages\":\"2\"}");
   deliver("{\"event\":\"scanning\",\"gen\":2}");
   assert(u.page == EXPORT_CONFIRM);
   expect_empty();
   CLICK(EXPORT_ALLOW);
   memset(buf, 0, sizeof buf);
   assert(recv(peer_fd, buf, sizeof buf - 1, MSG_DONTWAIT) > 0);
-  assert(strstr(buf, "\"op\":\"confirm_export\"") && strstr(buf, "\"allow\":true"));
+  assert(strstr(buf, "\"op\":\"confirm_export\"") && strstr(buf, "\"allow\":true") &&
+         strstr(buf, "\"operation\":19"));
   deliver("{\"event\":\"exporting\",\"gen\":2,\"connecting\":true}");
   assert(!u.connected && strstr(u.feedback, "正在连接"));
   deliver("{\"event\":\"session\",\"gen\":2,\"peer\":\"abc\",\"name\":\"test-pc\"}");
   deliver("{\"event\":\"export_queued\",\"gen\":2}");
-  assert(u.connected && u.active_transfer && !u.exporting && !u.export_pending);
+  assert(u.connected && active_transfer() && !u.exporting && !u.export_pending);
+  deliver("{\"event\":\"file_stage\",\"gen\":2,\"stage\":\"awaiting_receipt\","
+          "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"test.pdf\"}");
+  assert(active_transfer() && u.file_stage == FILE_AWAITING_RECEIPT);
+  assert(strstr(u.feedback, "等待对方确认保存"));
+  deliver("{\"event\":\"file_progress\",\"gen\":2,\"bytes\":42,\"size\":42}");
+  assert(u.file_stage == FILE_AWAITING_RECEIPT);
+  assert(strstr(u.feedback, "等待对方确认保存"));
   deliver("{\"event\":\"file_sent\",\"gen\":2,\"name\":\"test.pdf\"}");
-  assert(!u.active_transfer);
+  assert(!active_transfer() && u.file_stage == FILE_PREPARING);
+  assert(strstr(u.feedback, "对方已保存"));
+  // On reattach the first transfer update can be the current lifecycle stage.
+  deliver("{\"event\":\"session\",\"gen\":3,\"peer\":\"abc\",\"name\":\"test-pc\"}");
+  deliver("{\"event\":\"file_stage\",\"gen\":3,\"stage\":\"awaiting_receipt\","
+          "\"transfer\":\"01234567890123456789012345678901\",\"name\":\"test.pdf\"}");
+  assert(active_transfer() && u.file_stage == FILE_AWAITING_RECEIPT);
+  deliver("{\"event\":\"file_error\",\"gen\":3,\"message\":\"outcome_unknown\"}");
+  assert(!active_transfer() && u.file_stage == FILE_PREPARING);
+  assert(strstr(u.feedback, "保存结果待核实"));
+  deliver("{\"event\":\"idle\",\"gen\":3}");
+  deliver("{\"event\":\"scanning\",\"gen\":4,\"ble_only\":true}");
+  deliver("{\"event\":\"candidate\",\"gen\":4,\"row\":5,\"name\":\"pc\","
+          "\"peer\":\"fixture\",\"paired\":true,\"enabled\":false,\"direct\":false}");
+  assert(u.scanning && u.ble_only && u.visible_n == 1 && !online_row("fixture"));
+  assert(strstr(u.nearby[0].label, "仅局域网"));
+  deliver("{\"event\":\"candidate\",\"gen\":4,\"row\":5,\"name\":\"pc\","
+          "\"peer\":\"fixture\",\"paired\":true,\"enabled\":true,\"direct\":true}");
+  assert(u.visible_n == 1 && !strcmp(presence("fixture"), "可直连"));
+  assert(!strcmp(u.nearby[0].label, "pc"));
+  deliver("{\"event\":\"scanning\",\"gen\":5,\"ble_only\":false}");
+  deliver("{\"event\":\"candidate\",\"gen\":4,\"row\":5,\"name\":\"stale\",\"enabled\":true}");
+  assert(u.scanning && !u.ble_only && !u.visible_n && !online_row("fixture"));
+  deliver("{\"event\":\"candidate\",\"gen\":5,\"row\":6,\"name\":\"pc\","
+          "\"peer\":\"fixture\",\"paired\":true,\"enabled\":true}");
+  assert(!strcmp(presence("fixture"), "在线"));
   expect_empty();
   close(peer_fd);
   close(channel);

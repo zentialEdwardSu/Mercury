@@ -174,9 +174,11 @@ dependencies = [
  "libc",
  "peer-platform",
  "peer-runtime",
+ "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
+ "statig",
  "tempfile",
  "tokio",
  "unicode-normalization-alignments",
@@ -245,6 +247,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -265,6 +279,12 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "generic-array"
@@ -337,6 +357,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
+dependencies = [
+ "hashbrown",
+]
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -394,6 +432,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libsqlite3-sys"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,7 +462,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "mercury-agent"
-version = "1.1.9"
+version = "1.1.14"
 dependencies = [
  "demo-core",
  "libc",
@@ -423,6 +472,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "statig",
  "tempfile",
  "tokio",
  "zeroize",
@@ -514,7 +564,7 @@ dependencies = [
 [[package]]
 name = "peer-core"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "peer-proto",
  "sha2 0.10.9",
@@ -523,7 +573,7 @@ dependencies = [
 [[package]]
 name = "peer-platform"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "socket2",
  "tokio",
@@ -533,7 +583,7 @@ dependencies = [
 [[package]]
 name = "peer-platform-kindle"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "peer-platform",
  "peer-platform-linux",
@@ -545,7 +595,7 @@ dependencies = [
 [[package]]
 name = "peer-platform-linux"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -557,12 +607,12 @@ dependencies = [
 [[package]]
 name = "peer-proto"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 
 [[package]]
 name = "peer-quic"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "bytes",
  "peer-proto",
@@ -578,7 +628,7 @@ dependencies = [
 [[package]]
 name = "peer-runtime"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "getrandom 0.3.4",
  "peer-core",
@@ -597,7 +647,7 @@ dependencies = [
 [[package]]
 name = "peer-security"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=0301c32e000d96bbecdaa65e33b8c8d25496f823#0301c32e000d96bbecdaa65e33b8c8d25496f823"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=5b866618807c617c98dfb56dc5c9725080f942e3#5b866618807c617c98dfb56dc5c9725080f942e3"
 dependencies = [
  "pakery-core",
  "pakery-crypto",
@@ -646,6 +696,28 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "wnaf",
+]
+
+[[package]]
+name = "proc-macro-error-attr2"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96de42df36bb9bba5542fe9f1a054b8cc87e172759a1868aa05c1f3acc89dfc5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
+name = "proc-macro-error2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
+dependencies = [
+ "proc-macro-error-attr2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -772,6 +844,20 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]
@@ -952,6 +1038,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "statig"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03c04b4a9f2d66294d63bdd8df834caad9f8e181997c3cf766b6b4f6d12d4fbc"
+dependencies = [
+ "statig_macro",
+]
+
+[[package]]
+name = "statig_macro"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8090ca395ee30c4b38fee68cf4ddf0bcc5f01aa83364cd4c3ec737a1596dab4d"
+dependencies = [
+ "proc-macro-error2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1109,6 +1216,12 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

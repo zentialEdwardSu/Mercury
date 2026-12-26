@@ -3,7 +3,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $target = Join-Path $PSScriptRoot '../target'
-$folder = Join-Path $target 'Mercury-Windows-x64-1.1.8'
+$config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
+$version = $config.version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Mercury version in tauri.conf.json' }
+$folder = Join-Path $target "Mercury-Windows-x64-$version"
 $native = Join-Path $target 'mercury-native'
 $dll = Join-Path $native 'win32-x86-64/peer_connection_windows.dll'
 $PeerSdkRoot = & (Join-Path $PSScriptRoot 'Resolve-PeerSdk.ps1')
@@ -26,7 +29,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
     $cargoOut = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'src-tauri/target' }
-    Copy-Item -LiteralPath (Join-Path $cargoOut 'release/Mercury.exe') -Destination $folder -Force
+    $exe = Get-Item -LiteralPath (Join-Path $cargoOut 'release/Mercury.exe')
+    if ($exe.VersionInfo.ProductVersion -ne $version) {
+        throw "Expected Mercury.exe $version, got $($exe.VersionInfo.ProductVersion)"
+    }
+    Copy-Item -LiteralPath $exe.FullName -Destination $folder -Force
     Copy-Item -LiteralPath $dll -Destination $folder -Force
     $locator = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
     $vs = & $locator -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
