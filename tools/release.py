@@ -133,13 +133,25 @@ def check_apk(apk, sdk, version, fingerprint):
                      "MercuryService_working", "MercuryPlugin_visibility"):
         if (prefix + callback).encode() + b"\0" not in library:
             raise ValueError(f"Missing Android JNI callback {prefix}{callback}")
-    certificates = subprocess.run(
-        ["java", "-jar", client.android_tools(sdk) / "lib/apksigner.jar", "verify", "--print-certs", apk],
+    verify_signer(apk, client.android_tools(sdk) / "lib/apksigner.jar", fingerprint)
+
+
+def verify_signer(apk, apksigner, fingerprint):
+    output = subprocess.run(
+        ["java", "-jar", apksigner, "verify", "--print-certs-pem", apk],
         check=True, stdout=subprocess.PIPE, encoding="utf-8",
     ).stdout
-    digests = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]+)$", certificates, re.M)
-    if digests != [fingerprint] or "CN=Android Debug" in certificates:
-        raise ValueError("Unexpected Android signing certificate or Android debug key")
+    if "CN=Android Debug" in output:
+        raise ValueError("Cannot publish an APK signed with an Android debug key")
+    # apksigner changes the human-readable signer labels between tool versions.
+    # Pin the DER bytes of the single verified certificate instead.
+    certificates = re.findall(r"^-----BEGIN CERTIFICATE-----\n(.*?)\n-----END CERTIFICATE-----$",
+                              output, re.M | re.S)
+    if len(certificates) != 1:
+        raise ValueError(f"Expected one Android signing certificate, found {len(certificates)}")
+    der = base64.b64decode("".join(certificates[0].split()), validate=True)
+    if not der or hashlib.sha256(der).hexdigest() != fingerprint:
+        raise ValueError("Android signing certificate does not match MERCURY_ANDROID_CERT_SHA256")
 
 
 def check_kindle(package, version):

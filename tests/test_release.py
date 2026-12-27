@@ -1,6 +1,7 @@
 """Exercise the release workflow without invoking any platform toolchains."""
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -131,8 +132,11 @@ class ReleaseTests(unittest.TestCase):
 
         with patch.object(release.subprocess, "check_output", return_value=info), \
              patch.object(release.subprocess, "run") as verify:
-            fingerprint = "e0" * 32
-            verify.return_value.stdout = f"Signer #1 certificate SHA-256 digest: {fingerprint}\n"
+            certificate = b"test signing certificate"
+            fingerprint = hashlib.sha256(certificate).hexdigest()
+            pem = ("-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(certificate).decode("ascii")
+                   + "-----END CERTIFICATE-----\n")
+            verify.return_value.stdout = "V3.0 Signer: certificate DN: CN=Mercury\n" + pem
             make_apk("invalid.package")
             with self.assertRaisesRegex(ValueError, "JNI callback"):
                 release.check_apk(apk, sdk, "2.34.56", fingerprint)
@@ -140,11 +144,16 @@ class ReleaseTests(unittest.TestCase):
             make_apk(identifier)
             release.check_apk(apk, sdk, "2.34.56", fingerprint)
             verify.assert_called_once()
+            self.assertIn("--print-certs-pem", verify.call_args.args[0])
             with self.assertRaisesRegex(ValueError, "certificate"):
                 release.check_apk(apk, sdk, "2.34.56", "7a" * 32)
-            verify.return_value.stdout += "Signer #1 certificate DN: CN=Android Debug\n"
+            verify.return_value.stdout = "V3.0 Signer: certificate DN: CN=Android Debug\n" + pem
             with self.assertRaisesRegex(ValueError, "debug key"):
                 release.check_apk(apk, sdk, "2.34.56", fingerprint)
+            for output in ("", f"V3.0 Signer: certificate SHA-256 digest: {fingerprint}\n", pem + pem):
+                verify.return_value.stdout = output
+                with self.assertRaisesRegex(ValueError, "Expected one Android signing certificate"):
+                    release.check_apk(apk, sdk, "2.34.56", fingerprint)
 
     def test_release_requires_an_explicit_signing_identity(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(release, "prepare") as build:
