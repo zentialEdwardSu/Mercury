@@ -19,7 +19,7 @@ The ordinary local build commands always produce **Mercury Dev**. The app displa
 
 The Android JVM namespace remains `io.peerconnection.mercury` in both builds. The release app uses that name as its application ID and includes the permission to request APK installation. The dev app uses the separate ID above and omits that permission.
 
-Only `python build.py release <version>` and the signed release workflow select the distribution identity. The command-line tool clears any inherited `MERCURY_DISTRIBUTION` setting so a regular local package cannot accidentally use production identifiers.
+Only `python build.py release <version>` and the Release workflow select the distribution identity. The command-line tool clears any inherited `MERCURY_DISTRIBUTION` setting so a regular local package cannot accidentally use production identifiers.
 
 ## Configure Android signing once
 
@@ -37,7 +37,7 @@ Set up the GitHub Actions environment `release` for the repository. Restrict dep
 
 To obtain the fingerprint, run `keytool -list -v -keystore <path> -alias <alias>` and read the SHA256 entry. Encode the keystore locally and transfer it directly to the secret store. Keep the encoded value out of logs and Git.
 
-The build step never receives those secrets. A separate step signs the optimized ARM64 APK with Android SDK `apksigner` using a temporary keystore. It checks the package ID, version, ABI, JNI entry points and certificate fingerprint. A missing credential, debug certificate or wrong signer blocks release. The publishing job requires only GitHub's built-in token with write access to repository contents.
+The platform jobs never receive those secrets. A separate signing job checks the three input files, signs the optimized ARM64 APK with Android SDK `apksigner` using a temporary keystore and checks the package ID, version, ABI, JNI entry points and certificate fingerprint. A missing credential, debug certificate or wrong signer blocks release. Only the publishing job has write access to repository contents.
 
 ## Prepare a release
 
@@ -55,6 +55,12 @@ git-cliff --no-exec --strip all --tag v1.2.0 -- v1.1.14..HEAD
 
 On Windows, `python build.py release 1.2.0 --dry-run` lists planned version edits. For a complete local package, install the [Windows, Android and Kindle prerequisites](../README.md#build-all-three-packages-on-windows), set the five signing values as process environment variables and run `python build.py release 1.2.0`. The script stages signed packages under `dist/1.2.0/` and restores the original source versions after building. Only CI adds release notes and publishes the final files.
 
+## Test the parallel build
+
+Run **Actions → Release → Run workflow** on `main` or use `gh workflow run release.yml --ref main`. This builds the current application version on all three runners and populates dependency caches. A manual run skips artifact uploads, signing and publication. It can run alongside a tag release.
+
+Windows x64 builds on Windows. Android ARM64 and Kindle HF build on separate Linux runners. Each job installs its own Rust target. The jobs cache Rust dependencies separately from lint, and the client builds also cache npm downloads. Android caches Gradle dependencies and wrappers. Changes to the compiler or dependencies can require recompilation.
+
 ## Publish one version
 
 Tag the intended commit after its branch checks pass. The new version must be higher than the previous published version and include that release's history.
@@ -64,7 +70,7 @@ git tag -a v1.2.0 -m "Mercury 1.2.0"
 git push origin v1.2.0
 ```
 
-The Windows runner builds Windows x64, Android ARM64 and Kindle HF. A separate Linux job exercises the KPM installation and upgrade hooks, verifies the staged checksums, generates the English release notes and uploads these seven files to a draft. The release body and `CHANGELOG.md` contain the same text.
+The three builds run in parallel. On a tag push each runner uploads its package for one day. A clean Windows runner collects the packages, signs the APK and assembles the release. A separate Linux job exercises the KPM installation and upgrade hooks, verifies the staged checksums, generates the English release notes and uploads these seven files to a draft. The release body and `CHANGELOG.md` contain the same text.
 
 | Example file | Purpose |
 | --- | --- |
@@ -79,6 +85,8 @@ The Windows runner builds Windows x64, Android ARM64 and Kindle HF. A separate L
 Before publishing, the job checks the remote tag, uploaded file names, sizes and GitHub SHA-256 digests. Only a complete draft becomes the latest release. The [KPM source](https://github.com/zentialEdwardSu/Mercury/releases/latest/download/manifest.v2.json) follows the latest release automatically. Its single artifact points to the exact versioned package. Add this source after the first release.
 
 ## Recover from failures
+
+For a transient runner failure, use **Re-run failed jobs** while the successful jobs' artifacts are still available. If only signing fails, retry after correcting the signing configuration. Once the input artifacts expire, rerun the entire workflow.
 
 A failed build or signing step leaves the previous stable release in place. Correct the cause before retrying. If upload or validation fails after a draft was created, inspect the draft and its tag before retrying. The workflow refuses to overwrite an existing release or draft. Keep the previous release intact and use a new version tag for code changes. Never repoint a published tag.
 

@@ -70,13 +70,22 @@ jobs:
           cache-dependency-path: |
             client/src-tauri/gen/android/**/*.gradle.kts
             client/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
-            client/src-tauri/Cargo.lock
-      - name: Install Android tools
+            client/src-tauri/gen/android/gradle.properties
+      - name: Check Android toolchain
         if: matrix.platform == 'android'
-        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'platform-tools'
-      - name: Install Zig
+        run: |
+          if [[ ! -d "$ANDROID_HOME/ndk/30.0.16248370" || ! -d "$ANDROID_HOME/platforms/android-37.0" ||
+                ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" || ! -x "$ANDROID_HOME/platform-tools/adb" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'platform-tools'
+          fi
+      - name: Install Zig and LLVM linker
         if: matrix.platform == 'kindle'
         run: |
+          if ! command -v ld.lld || ! command -v llvm-ar; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends lld llvm
+          fi
           python -m pip install ziglang==0.15.2
           python -c "import ziglang, pathlib; print('ZIG=' + str(pathlib.Path(ziglang.__file__).with_name('zig')))" >> "$GITHUB_ENV"
       - name: Test packaging and failure recovery
@@ -103,10 +112,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: package-*
           merge-multiple: true
+          digest-mismatch: error
           path: dist/
       - uses: actions/setup-python@v6
         with:
@@ -148,9 +158,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-files
+          digest-mismatch: error
           path: dist/
       - uses: actions/setup-python@v6
         with:
