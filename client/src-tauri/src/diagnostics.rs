@@ -22,13 +22,17 @@ mod failure;
 pub(super) use failure::Failure;
 
 const LIMIT: usize = 500;
-const STORAGE_ERROR: &str = "诊断日志未能写入本机，可先导出当前记录";
+const STORAGE_ERROR: &str = "log_storage_failed";
 
 macro_rules! events {
     ($($code:ident => $level:literal, $message:literal;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub(super) enum Code { $($code,)+ }
+        #[test]
+        fn diagnostic_labels_are_english_in_every_locale() {
+            $(assert!(Code::$code.label().1.is_ascii(), "{}", stringify!($code));)+
+        }
         impl Code {
             fn key(self) -> &'static str {
                 match self { $(Self::$code => stringify!($code),)+ }
@@ -43,90 +47,90 @@ macro_rules! events {
     }
 }
 events! {
-    Enabled => "info", "已开启诊断记录";
-    Disabled => "info", "已暂停诊断记录";
-    Launch => "info", "传输服务已启动";
-    Queue => "info", "待发清单已更新";
-    ImportFailed => "error", "文件导入失败，请检查文件访问权限和本机空间";
-    QueueFailed => "error", "文件已送达，但待发清单更新失败";
-    SourceMissing => "warning", "待发文件已不可用，请重新选择";
-    Pair => "info", "开始配对";
-    Paired => "success", "配对成功，已验证设备身份";
-    Automatic => "info", "按设备设置自动接收";
-    Declined => "info", "当前状态不允许接收，已拒绝请求";
-    Send => "info", "已请求发送";
-    Incoming => "info", "收到连接请求";
-    Dial => "info", "正在建立连接";
-    LanCandidate => "info", "通过局域网发现对端";
-    BleCandidate => "info", "通过低功耗蓝牙发现对端";
-    Handoff => "info", "正在协商 Wi-Fi Direct";
-    DirectOwner => "info", "本机将创建 Wi-Fi Direct 组";
-    DirectClient => "info", "本机将加入 Wi-Fi Direct 组";
-    WifiOn => "info", "Android Wi-Fi 已开启";
-    WifiOff => "info", "Android Wi-Fi 未开启";
-    WifiStarting => "info", "Android Wi-Fi 正在开启";
-    WifiUnknown => "warning", "未能读取 Android Wi-Fi 开关状态";
-    WifiPanel => "info", "已打开系统 Wi-Fi 设置，等待开启";
-    DirectWaiting => "info", "等待 Android Wi-Fi Direct 服务就绪";
-    DirectConsent => "info", "等待本机确认调整无线连接";
-    DirectAllowed => "info", "本机已同意调整无线连接";
-    DirectPreparing => "info", "正在配置 Wi-Fi Direct 网络";
-    DirectPrepared => "info", "Wi-Fi Direct 接口已就绪，等待连接对端";
-    DirectCheckFailed => "error", "Wi-Fi Direct 检查未通过";
-    DirectSetupFailed => "error", "Wi-Fi Direct 网络配置失败";
-    DiscoveryFailed => "error", "设备发现失败";
-    HandshakeFailed => "error", "Mercury 协议握手失败";
-    TransferError => "error", "传输错误";
-    CleanupFailed => "error", "连接清理失败";
-    WifiStatus => "info", "Android 无线状态";
-    WifiStatusFailed => "warning", "读取 Android 无线状态失败";
-    Lan => "info", "已建立局域网连接";
-    Direct => "info", "已建立 Wi-Fi Direct 连接";
-    Verified => "info", "对端身份已验证";
-    Ready => "info", "协议握手完成";
-    Preparing => "info", "正在准备待发文件";
-    Waiting => "info", "等待对方确认接收";
-    Negotiating => "info", "批次已获准，正在协商单个文件传输";
-    Approval => "info", "等待本机确认接收";
-    Accepted => "info", "已同意接收";
-    Opening => "info", "正在建立数据通道";
-    Sending => "info", "开始发送文件数据";
-    Receiving => "info", "开始接收文件数据";
-    Verify => "info", "正在校验并保存";
-    Receipt => "info", "已发送结束信号，等待保存回执";
-    Sent => "success", "已收到文件保存回执";
-    Saved => "success", "文件已保存";
-    SendDone => "success", "发送完成";
-    ReceiveDone => "success", "接收完成";
-    Cancel => "info", "已请求取消";
-    Cancelled => "info", "传输已取消";
-    Rejected => "info", "接收请求被拒绝";
-    LeaseLost => "warning", "当前网络连接已失效，SDK 已通知断线";
-    InterfaceLost => "warning", "系统通知直连接口或绑定地址已失效";
-    GroupLost => "warning", "系统通知直连组或已连接成员离开";
-    Silent => "warning", "连续 30 秒未收到对端活动，已触发保活超时";
-    Interrupted => "warning", "连接中断，保留断点等待重连";
-    Failed => "error", "本次传输未完成";
-    Teardown => "warning", "对方已保存文件，回执通道关闭异常";
-    Recovery => "info", "正在重连原局域网设备";
-    Resume => "info", "断点已核验，从确认位置继续传输";
-    ResumeUnavailable => "warning", "对端没有可用断点，请先核对收件记录";
-    Unknown => "warning", "保存结果未确认，重发前请核对收件记录";
-    Expired => "warning", "等待操作超时";
-    Space => "error", "接收端存储空间不足";
-    Mismatch => "error", "文件内容或清单校验失败";
-    Offline => "warning", "未发现所选设备";
-    NoNetwork => "error", "没有可用的网络，请检查局域网、蓝牙和 Wi-Fi Direct";
-    ConnectFailed => "error", "未能建立连接";
-    SdkFailure => "error", "连接 SDK 返回错误";
-    Identity => "error", "对端身份与配对记录不符";
-    Version => "error", "协议握手失败，请核对双方版本";
-    Exhausted => "error", "重连未成功，已保留待发文件";
-    Closing => "info", "正在释放连接";
-    Restored => "success", "原 Wi-Fi 连接已恢复";
-    Cleanup => "error", "未确认网络已恢复，请检查当前连接";
-    Closed => "info", "连接资源已释放";
-    History => "error", "传输记录写入失败";
+    Enabled => "info", "Diagnostic logging enabled";
+    Disabled => "info", "Diagnostic logging paused";
+    Launch => "info", "Transfer service started";
+    Queue => "info", "Send queue updated";
+    ImportFailed => "error", "File import failed. Check file permissions and free space.";
+    QueueFailed => "error", "File delivered but the send queue could not be updated";
+    SourceMissing => "warning", "Source file unavailable. Select it again.";
+    Pair => "info", "Pairing started";
+    Paired => "success", "Paired and verified device identity";
+    Automatic => "info", "Automatically accepted transfer from a trusted device";
+    Declined => "info", "Rejected request because the receiver is unavailable";
+    Send => "info", "Send requested";
+    Incoming => "info", "Incoming connection";
+    Dial => "info", "Connecting";
+    LanCandidate => "info", "Discovered peer over LAN";
+    BleCandidate => "info", "Discovered peer over Bluetooth LE";
+    Handoff => "info", "Negotiating Wi-Fi Direct";
+    DirectOwner => "info", "Creating a Wi-Fi Direct group";
+    DirectClient => "info", "Joining a Wi-Fi Direct group";
+    WifiOn => "info", "Android Wi-Fi is on";
+    WifiOff => "info", "Android Wi-Fi is off";
+    WifiStarting => "info", "Android Wi-Fi is starting";
+    WifiUnknown => "warning", "Could not read Android Wi-Fi state";
+    WifiPanel => "info", "Opened Wi-Fi settings. Waiting for Wi-Fi.";
+    DirectWaiting => "info", "Waiting for Android Wi-Fi Direct";
+    DirectConsent => "info", "Waiting for local approval to change networks";
+    DirectAllowed => "info", "Network change approved";
+    DirectPreparing => "info", "Configuring Wi-Fi Direct";
+    DirectPrepared => "info", "Wi-Fi Direct ready. Waiting for peer.";
+    DirectCheckFailed => "error", "Wi-Fi Direct check failed";
+    DirectSetupFailed => "error", "Wi-Fi Direct setup failed";
+    DiscoveryFailed => "error", "Device discovery failed";
+    HandshakeFailed => "error", "Mercury protocol handshake failed";
+    TransferError => "error", "Transfer error";
+    CleanupFailed => "error", "Connection cleanup failed";
+    WifiStatus => "info", "Android wireless state";
+    WifiStatusFailed => "warning", "Could not read Android wireless state";
+    Lan => "info", "LAN connected";
+    Direct => "info", "Wi-Fi Direct connected";
+    Verified => "info", "Peer identity verified";
+    Ready => "info", "Protocol handshake complete";
+    Preparing => "info", "Preparing files";
+    Waiting => "info", "Waiting for peer approval";
+    Negotiating => "info", "Batch approved. Negotiating file transfer.";
+    Approval => "info", "Waiting for local approval to receive files";
+    Accepted => "info", "Transfer accepted";
+    Opening => "info", "Opening data channel";
+    Sending => "info", "Started sending file data";
+    Receiving => "info", "Started receiving file data";
+    Verify => "info", "Verifying and saving";
+    Receipt => "info", "End signal sent. Waiting for save receipt.";
+    Sent => "success", "Save receipt received";
+    Saved => "success", "File saved";
+    SendDone => "success", "Send complete";
+    ReceiveDone => "success", "Receive complete";
+    Cancel => "info", "Cancellation requested";
+    Cancelled => "info", "Transfer cancelled";
+    Rejected => "info", "Transfer declined";
+    LeaseLost => "warning", "SDK reported a lost network connection";
+    InterfaceLost => "warning", "System reported the direct interface or bound address unavailable";
+    GroupLost => "warning", "System reported that the direct group or a member disconnected";
+    Silent => "warning", "Keepalive timed out after 30 seconds of peer inactivity";
+    Interrupted => "warning", "Connection lost. Kept resume state for reconnection.";
+    Failed => "error", "Transfer incomplete";
+    Teardown => "warning", "Peer saved the file but the receipt channel closed unexpectedly";
+    Recovery => "info", "Reconnecting to the previous LAN peer";
+    Resume => "info", "Resuming transfer from verified offset";
+    ResumeUnavailable => "warning", "No resume state on peer. Check received files.";
+    Unknown => "warning", "Save unconfirmed. Check received files before retrying.";
+    Expired => "warning", "Operation timed out";
+    Space => "error", "Receiver out of space";
+    Mismatch => "error", "File or manifest verification failed";
+    Offline => "warning", "Selected device not found";
+    NoNetwork => "error", "No network available. Check LAN, Bluetooth and Wi-Fi Direct.";
+    ConnectFailed => "error", "Connection failed";
+    SdkFailure => "error", "Connection SDK error";
+    Identity => "error", "Peer identity differs from the pairing record";
+    Version => "error", "Protocol handshake failed. Check application versions.";
+    Exhausted => "error", "Reconnection failed. Queued files retained.";
+    Closing => "info", "Releasing connection";
+    Restored => "success", "Previous Wi-Fi connection restored";
+    Cleanup => "error", "Network recovery unconfirmed. Check the current connection.";
+    Closed => "info", "Connection resources released";
+    History => "error", "Could not save transfer history";
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -356,7 +360,7 @@ impl Journal {
                 self.previous = None;
             }
             "enable" | "disable" => {}
-            _ => return Err("未知日志操作".into()),
+            _ => return Err("unknown_log_action".into()),
         }
         self.writer.clone().ok_or_else(|| STORAGE_ERROR.into())
     }
@@ -392,13 +396,14 @@ pub(super) fn settings(ui: &Shared, action: &str) -> super::Result<Value> {
 
 async fn bundle(book: &Book) -> super::Result<Vec<u8>> {
     use std::fmt::Write as _;
-    let mut text = String::from("\u{feff}Mercury 传输诊断\r\n");
+    let product = env!("MERCURY_PRODUCT_NAME");
+    let mut text = format!("\u{feff}{product} transfer diagnostics\r\n");
     let mut events = String::new();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("MERCURY_VERSION");
     let platform = std::env::consts::OS;
     let _ = writeln!(
         text,
-        "{version} / {platform}    共 {} 条记录，时间为 UTC。任务耗时从开始操作起计算。\r",
+        "{version} / {platform}    {} entries. Times in UTC. Elapsed time starts at the beginning of each task.\r",
         book.entries.len()
     );
     for e in &book.entries {
@@ -413,18 +418,18 @@ async fn bundle(book: &Book) -> super::Result<Vec<u8>> {
         let (level, msg) = e.code.label();
         let _ = write!(text, "\r\n{stamp}  [{level}] ");
         if let (Some(task), Some(ms)) = (e.task, e.elapsed_ms) {
-            let _ = write!(text, "任务 #{task} +{ms} ms  ");
+            let _ = write!(text, "Task #{task} +{ms} ms  ");
         }
         text.push_str(msg);
         let m = e.metrics;
         if let Some(n) = m.count {
-            let _ = write!(text, "  共 {n} 个文件");
+            let _ = write!(text, "  Files: {n}");
         }
         if let Some(n) = m.index {
-            let _ = write!(text, "  第 {n} 个");
+            let _ = write!(text, "  File #{n}");
         }
         if let Some(n) = m.attempt {
-            let _ = write!(text, "  第 {n} 次");
+            let _ = write!(text, "  Attempt #{n}");
         }
         if let Some(n) = m.bytes {
             let _ = write!(text, "  {n} B");
@@ -454,7 +459,7 @@ async fn bundle(book: &Book) -> super::Result<Vec<u8>> {
             }
         }
     }
-    let meta=json!({"schema":2,"platform":platform,"version":version,"architecture":std::env::consts::ARCH,
+    let meta=json!({"schema":2,"product":product,"platform":platform,"version":version,"architecture":std::env::consts::ARCH,
         "exportedAt":millis(),"records":book.entries.len(),"limit":LIMIT}).to_string();
     let mut zip = ZipFileWriter::new(Vec::new());
     for (name, data) in [
@@ -467,15 +472,15 @@ async fn bundle(book: &Book) -> super::Result<Vec<u8>> {
             data.as_bytes(),
         )
         .await
-        .map_err(|_| "无法生成日志包")?;
+        .map_err(|_| "log_archive_failed")?;
     }
-    zip.close().await.map_err(|_| "无法生成日志包".into())
+    zip.close().await.map_err(|_| "log_archive_failed".into())
 }
 
 pub(super) async fn export(ui: &Shared) -> super::Result<(Vec<u8>, usize)> {
     let (book, _) = snapshot(ui);
     if book.entries.is_empty() {
-        return Err("暂无可导出的日志".into());
+        return Err("nothing_to_export".into());
     }
     Ok((bundle(&book).await?, book.entries.len()))
 }
@@ -483,7 +488,30 @@ pub(super) async fn export(ui: &Shared) -> super::Result<(Vec<u8>, usize)> {
 pub(super) fn write_archive(mut file: impl Write, bytes: &[u8]) -> super::Result<()> {
     file.write_all(bytes)
         .and_then(|_| file.flush())
-        .map_err(|_| "日志包写入失败，请检查空间和权限".into())
+        .map_err(|_| "log_write_failed".into())
+}
+
+// Cover archive creation, the native save dialog and the final write. A
+// cancelled dialog or failed export must also unblock application updates.
+struct LogExport(Shared);
+
+impl LogExport {
+    fn begin(ui: &Shared) -> super::Result<Self> {
+        let mut model = ui.lock().unwrap();
+        if model.installing || model.stopping || model.exporting_log {
+            return Err("busy".into());
+        }
+        model.exporting_log = true;
+        Ok(Self(ui.clone()))
+    }
+}
+
+impl Drop for LogExport {
+    fn drop(&mut self) {
+        if let Ok(mut model) = self.0.lock() {
+            model.exporting_log = false;
+        }
+    }
 }
 
 pub(crate) async fn command(app: tauri::AppHandle, action: String) -> super::Result<Value> {
@@ -506,20 +534,29 @@ pub(crate) async fn command(app: tauri::AppHandle, action: String) -> super::Res
             .await
             .map_err(super::err)?;
     }
+    let guard = LogExport::begin(&ui)?;
     let (bytes, records) = export(&ui).await?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let Some(target) = app
             .dialog()
             .file()
-            .set_title("导出诊断日志")
-            .set_file_name(format!("Mercury-logs-{}.zip", millis()))
+            .set_title(crate::language::text(
+                "Export diagnostic log",
+                "导出诊断日志",
+            ))
+            .set_file_name(format!(
+                "{}-logs-{}.zip",
+                env!("MERCURY_PRODUCT_NAME"),
+                millis()
+            ))
             .add_filter("ZIP", &["zip"])
             .blocking_save_file()
         else {
             return Ok(json!({"saved":false}));
         };
         #[cfg(windows)]
-        let file = std::fs::File::create(target.into_path().map_err(|_| "无法读取保存位置")?);
+        let file = std::fs::File::create(target.into_path().map_err(|_| "read_folder_failed")?);
         #[cfg(target_os = "android")]
         let file = {
             use tauri_plugin_fs::{FsExt, OpenOptions};
@@ -527,7 +564,7 @@ pub(crate) async fn command(app: tauri::AppHandle, action: String) -> super::Res
             options.write(true).truncate(true);
             app.fs().open(target, options)
         };
-        write_archive(file.map_err(|_| "无法打开日志保存位置")?, &bytes)?;
+        write_archive(file.map_err(|_| "log_open_failed")?, &bytes)?;
         Ok(json!({"saved":true,"records":records}))
     })
     .await
@@ -539,6 +576,20 @@ mod tests {
     use super::super::Model;
     use super::*;
     use async_zip::base::read::mem::ZipFileReader;
+
+    #[test]
+    fn update_and_diagnostic_export_are_mutually_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = Arc::new(Mutex::new(
+            Model::load_named(dir.path(), "test".into()).unwrap(),
+        ));
+        let guard = LogExport::begin(&ui).unwrap();
+        assert!(LogExport::begin(&ui).is_err());
+        assert!(!ui.lock().unwrap().set_installer_active(true));
+        drop(guard);
+        assert!(ui.lock().unwrap().set_installer_active(true));
+        assert!(LogExport::begin(&ui).is_err());
+    }
 
     #[tokio::test]
     async fn raw_errors_round_trip_without_replacing_existing_events() {
@@ -572,7 +623,7 @@ mod tests {
             .journal
             .capture(Code::SdkFailure, "paused", &rejected);
         let state = settings(&ui, "status").unwrap();
-        assert_eq!(state["entries"][1]["message"], "未能建立连接");
+        assert_eq!(state["entries"][1]["message"], "Connection failed");
         assert_eq!(
             state["entries"][2]["failure"]["message"],
             rejected.to_string()
@@ -632,7 +683,7 @@ mod tests {
                     "size":100,"index":1,"count":2,"bytes":bytes
                 }));
             }
-            m.history("secret.pdf", 100, "private-name", false, "已取消");
+            m.history("secret.pdf", 100, "private-name", false, "cancelled");
             m.begin_operation();
             m.complete_transfer("secret.pdf", "private-name", false, 1);
             m.snapshot();
@@ -674,6 +725,15 @@ mod tests {
                 .await
                 .unwrap();
             let body = String::from_utf8(bytes).unwrap();
+            assert!(body.trim_start_matches('\u{feff}').is_ascii());
+            if *filename == "report.txt" {
+                let product = env!("MERCURY_PRODUCT_NAME");
+                assert!(body.starts_with(&format!("\u{feff}{product} transfer diagnostics\r\n")));
+            } else if *filename == "environment.json" {
+                let meta: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(meta["product"], env!("MERCURY_PRODUCT_NAME"));
+                assert_eq!(meta["version"], env!("MERCURY_VERSION"));
+            }
             for secret in ["secret.pdf", "private-name", "192.0.2.1", "777555"] {
                 assert!(!body.contains(secret));
             }
@@ -686,7 +746,7 @@ mod tests {
                 assert_eq!(events[2]["task"], events[1]["task"]);
                 assert!(events[2]["elapsedMs"].is_number());
                 assert_eq!(events[2]["index"], 1);
-                assert_eq!(events[4]["message"], "发送完成");
+                assert_eq!(events[4]["message"], "Send complete");
             }
         }
         drop(ui);

@@ -2,17 +2,22 @@
 
 import argparse
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
 
-from tools import release
+import build
+from tools import client, publish, release
 
 
 class ReleaseTests(unittest.TestCase):
@@ -37,6 +42,72 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(argparse.ArgumentTypeError):
                 release.version_arg(invalid)
 
+    def test_local_commands_cannot_inherit_a_distribution_identity(self):
+        for target, module in (("windows", client), ("android", client), ("kindle", release.kindle)):
+            method = target if target != "kindle" else "build"
+            with self.subTest(target=target), patch.dict(os.environ, MERCURY_DISTRIBUTION="1"), \
+                 patch.object(sys, "argv", ["build.py", target]), \
+                 patch.object(build, "zig_tool"), patch.object(build, "android_sdk"), patch("builtins.print"), \
+                 patch.object(module, method, return_value="test artifact") as builder:
+                build.main()
+                builder.assert_called_once()
+                self.assertNotIn("MERCURY_DISTRIBUTION", os.environ)
+
+    def test_distribution_identity_is_scoped_to_the_build_even_on_failure(self):
+        observed = []
+
+        def fake_build(*args, **kwargs):
+            observed.append(os.environ.get("MERCURY_DISTRIBUTION"))
+            if len(observed) == 3:
+                raise ValueError("simulated Kindle failure")
+            return self.root / "artifact"
+
+        with patch.dict(os.environ, MERCURY_DISTRIBUTION="0"), \
+             patch.object(client, "windows", fake_build), patch.object(client, "android", fake_build), \
+             patch.object(release.kindle, "build", fake_build), patch.object(release.shutil, "copyfile"):
+            with self.assertRaisesRegex(ValueError, "Kindle"):
+                release.prepare(self.root, self.root, "zig", True)
+            self.assertEqual(observed, ["1", "1", "1"])
+            self.assertEqual(os.environ["MERCURY_DISTRIBUTION"], "0")
+
+    def test_android_dev_has_a_separate_id_but_uses_the_shared_jvm_namespace(self):
+        namespace = release.app_config()["identifier"]
+        info = (f"package: name='{namespace}.dev' versionName='0.0.1-dev' versionCode='1'\n"
+                f"launchable-activity: name='{namespace}.MainActivity'\n"
+                "application-label:'Mercury Dev'\n")
+        with patch.object(client, "android_tools", return_value=self.root), \
+             patch.object(client.subprocess, "check_output", return_value=info) as badging:
+            def check():
+                client.check_apk_identity("development.apk", self.root, version=client.DEV_VERSION,
+                                          code=1, distribution=False)
+
+            check()
+            for bad in (info.replace(".dev'", "'"), info.replace("Mercury Dev", "Mercury"),
+                        info.replace("0.0.1-dev", "1.2.0"), info.replace(".MainActivity", ".dev.MainActivity"),
+                        info + "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'\n"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "identity"):
+                    badging.return_value = bad
+                    check()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows packaging logic")
+    def test_development_zip_has_a_distinct_name_version_and_executable(self):
+        stage = self.root / "Mercury-Dev-Windows-x64-0.0.1-dev"
+        stage.mkdir()
+        for name in ("peer_connection_windows.dll", "vcruntime140.dll", "Install.ps1", "README.md"):
+            (stage / name).write_bytes(b"placeholder")
+        binary = self.root / "release/Mercury.exe"
+        binary.parent.mkdir()
+        binary.write_bytes(b"dev executable")
+        with patch.dict(os.environ, MERCURY_DISTRIBUTION="0", CARGO_TARGET_DIR=str(self.root)), \
+             patch.object(client, "TARGET", self.root), patch.object(client, "sdk_root", return_value=self.root), \
+             patch.object(client, "npm"), patch.object(client, "run"), patch.object(client, "check_exe") as check:
+            output = client.windows()
+            self.assertEqual(output.name, stage.name + ".zip")
+            check.assert_called_once_with(binary, "0.0.1-dev")
+        with zipfile.ZipFile(output) as archive:
+            self.assertNotIn("Mercury.exe", archive.namelist())
+            self.assertEqual(archive.read("Mercury-Dev.exe"), b"dev executable")
+
     def test_apk_requires_jni_callbacks_in_the_application_namespace(self):
         sdk = self.root / "sdk"
         tools = sdk / "build-tools/37.0.0"
@@ -45,25 +116,48 @@ class ReleaseTests(unittest.TestCase):
         apk = self.root / "application.apk"
         identifier = release.app_config()["identifier"]
         info = (f"package: name='{identifier}' versionName='2.34.56' versionCode='2034056'\n"
+                f"launchable-activity: name='{identifier}.MainActivity'\n"
+                "application-label:'Mercury'\n"
+                "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'\n"
                 "native-code: 'arm64-v8a'\n")
 
         def make_apk(namespace):
             prefix = "Java_" + namespace.replace(".", "_") + "_"
             library = b"".join((prefix + name).encode() + b"\0" for name in (
-                "DirectWatch_lost", "MainActivity_shareReady", "MercuryService_running",
+                "DirectWatch_lost", "MainActivity_shareReady", "MainActivity_installerActive", "MercuryService_running",
                 "MercuryService_working", "MercuryPlugin_visibility"))
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.writestr("lib/arm64-v8a/libmercury_lib.so", library)
 
         with patch.object(release.subprocess, "check_output", return_value=info), \
              patch.object(release.subprocess, "run") as verify:
+            fingerprint = "e0" * 32
+            verify.return_value.stdout = f"Signer #1 certificate SHA-256 digest: {fingerprint}\n"
             make_apk("invalid.package")
             with self.assertRaisesRegex(ValueError, "JNI callback"):
-                release.check_apk(apk, sdk, "2.34.56")
+                release.check_apk(apk, sdk, "2.34.56", fingerprint)
             verify.assert_not_called()
             make_apk(identifier)
-            release.check_apk(apk, sdk, "2.34.56")
+            release.check_apk(apk, sdk, "2.34.56", fingerprint)
             verify.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "certificate"):
+                release.check_apk(apk, sdk, "2.34.56", "7a" * 32)
+            verify.return_value.stdout += "Signer #1 certificate DN: CN=Android Debug\n"
+            with self.assertRaisesRegex(ValueError, "debug key"):
+                release.check_apk(apk, sdk, "2.34.56", fingerprint)
+
+    def test_release_requires_an_explicit_signing_identity(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(release, "prepare") as build:
+            with self.assertRaisesRegex(ValueError, "MERCURY_ANDROID_CERT_SHA256"):
+                release.build(self.root, "1.0.0", self.root, "zig", False)
+            build.assert_not_called()
+            os.environ.update(MERCURY_ANDROID_CERT_SHA256="ab:" * 31 + "ab",
+                              MERCURY_ANDROID_KEYSTORE_BASE64="YWJj", MERCURY_ANDROID_KEY_ALIAS="release",
+                              MERCURY_ANDROID_KEY_PASSWORD="example", MERCURY_ANDROID_STORE_PASSWORD="example")
+            key = release.AndroidKey.take()
+            self.assertEqual(key.keystore, b"abc")
+            self.assertEqual(key.fingerprint, "ab" * 32)
+            self.assertFalse(any(k.startswith("MERCURY_ANDROID_") for k in os.environ))
 
     def test_version_changes_only_touch_application_entries_and_round_trip(self):
         edits = self.sources()
@@ -130,16 +224,130 @@ class ReleaseTests(unittest.TestCase):
                 release.release(args)
             self.assertEqual(builder.call_count, 2)
 
-    def test_archive_and_checksums(self):
-        names = ["windows.zip", "android.apk", "kindle.kpkg"]
-        for name in names:
+    def packages(self):
+        names = ["Mercury-Windows-x64-2.34.56.zip", "Mercury-Android-arm64-2.34.56.apk",
+                 "mercury_2.34.56_kindlehf.kpkg"]
+        for name in names[:2]:
             (self.root / name).write_bytes(name.encode())
+        manifest = json.loads((release.ROOT / "kindle/package/manifest.json").read_bytes())
+        manifest["version"] = [2, 34, 56]
+        with tarfile.open(self.root / names[-1], "w:gz") as archive:
+            data = json.dumps(manifest).encode()
+            member = tarfile.TarInfo("manifest.json")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
         release.bundle(self.root, "2.34.56")
+        return names
+
+    def test_archive_and_checksums(self):
+        names = self.packages()
         combined = "Mercury-2.34.56-All.zip"
         with zipfile.ZipFile(self.root / combined) as archive:
             self.assertCountEqual(archive.namelist(), names)
             for name in names:
-                self.assertEqual(archive.read(name), name.encode())
+                self.assertEqual(archive.read(name), (self.root / name).read_bytes())
         lines = (self.root / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
         self.assertCountEqual(lines, [f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}"
-                                      for name in names + [combined]])
+                                      for name in names + [combined, "manifest.v2.json"]])
+        index = json.loads((self.root / "manifest.v2.json").read_bytes())
+        self.assertEqual(index["manifest_version"], 2)
+        self.assertEqual(index["id"], "mercury")
+        artifact, = index["packages"]["mercury"]["artifacts"]
+        self.assertEqual(artifact["version"], [2, 34, 56])
+        self.assertEqual(artifact["supported_platforms"], ["kindlehf"])
+        self.assertEqual(artifact["sha256"], release.sha256(self.root / names[-1]))
+        self.assertEqual(artifact["url"], "https://github.com/zentialEdwardSu/Mercury/releases/"
+                         "download/v2.34.56/mercury_2.34.56_kindlehf.kpkg")
+        publish.check_packages(self.root, "2.34.56")
+        (self.root / names[0]).write_bytes(b"bad download")
+        with self.assertRaisesRegex(ValueError, "checksums"):
+            publish.check_packages(self.root, "2.34.56")
+
+    def test_only_stable_published_versions_are_changelog_boundaries(self):
+        entries = [{"tag_name": tag, "draft": draft, "prerelease": pre} for tag, draft, pre in [
+            ("v1.9.0", False, False), ("v1.10.0", False, False),
+            ("v1.11.0", True, False), ("v1.12.0", False, True), ("v2.0.0-beta", False, False),
+        ]]
+        self.assertEqual(publish.previous_tag("v1.13.0", entries), "v1.10.0")
+        self.assertIsNone(publish.previous_tag("v1.0.0", []))
+        with self.assertRaisesRegex(ValueError, "newer"):
+            publish.previous_tag("v1.9.1", entries)
+        with self.assertRaisesRegex(ValueError, "already"):
+            publish.previous_tag("v1.11.0", entries)
+
+    def test_changelog_uses_only_the_selected_interval(self):
+        notes = "## Mercury v2.0.0\n\n### Fixes\n\n- Restore files\n"
+        with patch.object(publish.subprocess, "check_output", return_value=notes) as generate, \
+             patch.object(publish.subprocess, "run") as ancestor:
+            self.assertEqual(publish.changelog("v2.0.0", None), notes)
+            self.assertEqual(generate.call_args.args[0][-1], "v2.0.0")
+            ancestor.assert_not_called()
+            self.assertEqual(publish.changelog("v2.0.0", "v1.1.1"), notes)
+            self.assertEqual(generate.call_args.args[0][-1], "v1.1.1..HEAD")
+            ancestor.assert_called_once()
+            generate.return_value = ""
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                publish.changelog("v2.0.0", None)
+
+    @unittest.skipUnless(shutil.which("git-cliff"), "git-cliff is installed by the publishing job")
+    def test_changelog_template_uses_english_fallback_for_non_ascii_summaries(self):
+        body = subprocess.check_output([
+            "git-cliff", "--no-exec", "--tag", "v2.0.0", "--with-commit",
+            "fix(测试)!: 修复错误", "feat(client): improve downloads (#421)", "--strip", "all",
+        ], cwd=release.ROOT, encoding="utf-8")
+        self.assertTrue(body.isascii())
+        self.assertIn("**Breaking change** - See the linked commit for details.", body)
+        self.assertIn("**client** - Improve downloads", body)
+        self.assertIn("https://github.com/zentialEdwardSu/Mercury/pull/421", body)
+
+    def test_incomplete_draft_is_never_published(self):
+        self.packages()
+        draft = {"tag_name": "v2.34.56", "draft": True, "prerelease": False, "assets": []}
+        with patch.object(publish, "changelog", return_value="Notes\n"), \
+             patch.object(publish.subprocess, "check_output", return_value="abc"), \
+             patch.object(publish, "github", side_effect=["[[]]", "abc", "draft", json.dumps([[draft]])]) as gh:
+            with self.assertRaisesRegex(ValueError, "remains a draft"):
+                publish.publish("v2.34.56", self.root)
+            self.assertIn("--draft", gh.call_args_list[2].args)
+            self.assertFalse(any("PATCH" in call.args for call in gh.call_args_list))
+        draft["assets"] = [{"name": p.name, "size": p.stat().st_size, "state": "uploaded",
+                            "digest": "sha256:" + release.sha256(p)} for p in self.root.iterdir()]
+        publish.check_draft(draft, "v2.34.56", self.root)
+        draft["assets"][0]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            publish.check_draft(draft, "v2.34.56", self.root)
+
+    def test_complete_draft_is_promoted_only_after_verification(self):
+        self.packages()
+        tag = "v2.34.56"
+        notes = "## Mercury v2.34.56\n\n### Fixes\n\n- Restore files\n"
+        requests = []
+
+        def github(*args):
+            requests.append(args)
+            if args[0:2] == ("release", "create"):
+                self.assertIn("--verify-tag", args)
+                self.assertIn("--draft", args)
+                self.assertEqual((self.root / "CHANGELOG.md").read_text(), notes)
+                digest = hashlib.sha256(notes.encode()).hexdigest()
+                self.assertIn(digest + "  CHANGELOG.md", (self.root / "SHA256SUMS.txt").read_text())
+                return "created"
+            if "--jq" in args:
+                return "abc"
+            if "PATCH" in args:
+                self.assertIn("draft=false", args)
+                self.assertIn("make_latest=true", args)
+                return json.dumps({"tag_name": tag, "draft": False, "html_url": "release URL"})
+            if len(requests) == 1:
+                return "[[]]"
+            assets = [{"name": p.name, "size": p.stat().st_size, "state": "uploaded",
+                       "digest": "sha256:" + release.sha256(p)} for p in self.root.iterdir()]
+            self.assertEqual(len(assets), 7)
+            return json.dumps([[{"id": 3, "tag_name": tag, "draft": True, "prerelease": False, "assets": assets}]])
+
+        with patch.object(publish, "changelog", return_value=notes), \
+             patch.object(publish.subprocess, "check_output", return_value="abc"), \
+             patch.object(publish, "github", side_effect=github), patch("builtins.print"):
+            publish.publish(tag, self.root)
+        self.assertEqual(len(requests), 6)
+        self.assertIn("PATCH", requests[-1])

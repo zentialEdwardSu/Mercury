@@ -121,6 +121,8 @@ class MercuryPlugin(private val activity: Activity) : Plugin(activity) {
         scope.launch {
             try {
                 invoke.resolve(when (action) {
+                    "language" -> context.resolveLanguage(data)
+                    "installUpdate" -> installUpdate(activity, data)
                     "wifiStatus" -> wifiStatus(data.optBoolean("checkDirect"))
                     "openWifiPanel" -> withContext(Dispatchers.Main) { openWifiPanel() }
                     "watchDirect" -> withContext(Dispatchers.Main) {
@@ -137,7 +139,7 @@ class MercuryPlugin(private val activity: Activity) : Plugin(activity) {
                     "preferences" -> withContext(Dispatchers.Main) { preferences(data.getString("operation")) }
                     else -> storage.execute(action, data)
                 })
-            } catch (failure: Exception) { invoke.reject(failure.message ?: "系统操作失败") }
+            } catch (failure: Exception) { invoke.reject(failure.message ?: "system_failed") }
         }
     }
 }

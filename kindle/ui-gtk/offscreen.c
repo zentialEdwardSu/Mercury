@@ -1,5 +1,6 @@
 // Firmware layout smoke test. Synthetic events only. No foreground window,
 // service, book data, input capture or radio operations.
+#define MERCURY_DISTRIBUTION 1
 #define PREVIEW_ROOT "."
 #define main app_main
 #include "main.c"
@@ -68,7 +69,14 @@ int main(int argc, char **argv) {
   assert(load_symbol(gdk, "gdk_error_trap_pop", &trap_pop));
   trap_push();
   screen();
-  feed("{\"v\":1,\"gen\":0,\"event\":\"hello\"}");
+  feed("{\"v\":1,\"gen\":0,\"event\":\"hello\",\"locale\":\"en\",\"language\":\"system\"}");
+  CLICK(TAB_ROW + PREFERENCES);
+  feed("{\"v\":1,\"gen\":0,\"event\":\"update\",\"state\":\"available\","
+       "\"version\":\"1.2.0\",\"notes\":\"Changes\\n- Added a language menu.\\n- Fixed a file transfer issue.\"}");
+  save_screen("settings-en.png");
+  feed("{\"v\":1,\"gen\":0,\"event\":\"language\",\"language\":\"zh-CN\",\"locale\":\"zh-CN\"}");
+  save_screen("settings-zh.png");
+  CLICK(TAB_ROW + TRANSFERS);
   feed("{\"v\":1,\"gen\":0,\"event\":\"overlay\",\"enabled\":true,\"starting\":"
        "false}");
   assert(u.overlay_enabled && u.overlay_ready);
@@ -172,7 +180,7 @@ int main(int argc, char **argv) {
   assert(u.books_n == ROWS);
   feed("{\"v\":1,\"gen\":1,\"event\":\"selection\",\"selected\":true,\"row\":2,"
        "\"count\":1,\"revision\":1}");
-  assert(u.books[1].selected && !strstr(u.feedback, "操作未发送"));
+  assert(u.books[1].selected && !strstr(u.feedback, T(action_failed)));
   save_screen("files.png");
   CLICK(NAV_BACK);
   feed("{\"v\":1,\"gen\":1,\"event\":\"export\",\"name\":\"手写笔记.pdf\","

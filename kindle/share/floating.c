@@ -59,17 +59,21 @@ extern int strcmp(const char *,const char *);
 extern char *getenv(const char *);
 extern int puts(const char *);
 extern int dup2(int,int);
+extern int flock(int,int);
 extern int XGetWindowProperty(void *,unsigned long,unsigned long,long,long,int,unsigned long,unsigned long *,int *,unsigned long *,unsigned long *,unsigned char **);
+#include "../edition.h"
 #include "watch.h"
 #include "source.h"
 #include "handoff.h"
 
 #define connect_signal(obj,s,f,data) g_signal_connect_data(obj,s,(void (*)(void))f,data,0,0)
-#define SHARE_WINDOW "_A:MercuryShare_ID:io.peerconnection.mercury"
+#define SHARE_WINDOW "_A:MercuryShare_ID:" APP_ID
 enum { PRIMARY, CLOSE };
 typedef struct { int type,width,height,pressed; void *canvas; const char *label; } Control;
-static Control send={PRIMARY,1220,164,0,0,"Mercury"};
-static Control close_button={CLOSE,164,164,0,0,"关闭悬浮面板"};
+static Control send={PRIMARY,1220,164,0,0,APP_NAME};
+static Control close_button={CLOSE,164,164,0,0,"Close share panel"};
+static int chinese;
+#define LABEL(en,zh) (chinese ? (zh) : (en))
 static void *window,*send_button;
 static Hint *current,*handoff;
 static int checking;
@@ -126,7 +130,7 @@ static int paint(void *widget,void *event,void *payload) {
         cairo_line_to(c,68,115); cairo_line_to(c,68,98); cairo_stroke(c);
         line(c,85,105,96,105); line(c,40,80,90,80);
         line(c,77,67,90,80); line(c,77,93,90,80);
-        text(c,ctl->label,244,82,48,0);
+        text(c,ctl->label,244,82,OFFICIAL_BUILD ? 48 : 34,262);
         cairo_set_line_width(c,2); line(c,386,30,386,134);
         text(c,detail,803,82,38,766);
     }
@@ -157,7 +161,7 @@ static void launch_peer(void) {
     Hint *task=handoff;
     handoff=0;
     if (!task || task->epoch+1!=generation) { g_free(task); return; }
-    if (publish_share(task)) g_spawn_command_line_async("/var/local/kmc/bin/kpm launch mercury",0);
+    if (publish_share(task)) g_spawn_command_line_async("/var/local/kmc/bin/kpm launch " APP_PACKAGE,0);
     g_free(task);
 }
 
@@ -171,7 +175,7 @@ static int checked_source(void *data) {
     if (!same_source(current,fresh) || !sheet || !matches(sheet) || !get_info(sheet,&area)) {
         g_free(fresh);
         failed=1;
-        detail="文档已变化，请重新打开分享";
+        detail=LABEL("Document changed. Reopen sharing.","文档已变化，请重新打开分享");
         gtk_widget_set_sensitive(send_button,0);
         gtk_widget_queue_draw(send.canvas);
         return 0;
@@ -201,7 +205,7 @@ static void clicked(void *b,void *payload) {
     if (checking || failed || !confirmed_source(current) || current->epoch!=generation) return;
     checking=1;
     gtk_widget_set_sensitive(send_button,0);
-    detail="正在核对…";
+    detail=LABEL("Checking…","正在核对…");
     gtk_widget_queue_draw(send.canvas);
     Hint *h=g_malloc0(sizeof *h);
     h->epoch=generation;
@@ -212,7 +216,7 @@ static int update_hint(void *data) {
     if (!active || h->epoch!=generation || failed) { g_free(h); return 0; }
     g_free(current);
     current=h;
-    detail=confirmed_source(h) ? h->name : "无法确认当前文档";
+    detail=confirmed_source(h) ? h->name : LABEL("Cannot identify this document","无法确认当前文档");
     gtk_widget_set_sensitive(send_button,confirmed_source(h));
     if (reveal) { g_source_remove(reveal); reveal=0; }
     gtk_window_set_role(window,kinds[h->kind]);
@@ -237,7 +241,7 @@ static void show_controls(void) {
         checking=0;
         g_free(current); current=0;
         g_free(handoff); handoff=0;
-        detail="正在确认当前文档…";
+        detail=LABEL("Identifying document…","正在确认当前文档…");
         gtk_widget_set_sensitive(send_button,0);
         gtk_window_set_role(window,"checking");
         /* Render the correct hint on the first e-ink refresh when possible. */
@@ -255,7 +259,7 @@ static void show_controls(void) {
 static void close_failed(void) {
     g_free(handoff); handoff=0;
     checking=0;
-    detail="系统分享菜单未关闭";
+    detail=LABEL("Share menu did not close","系统分享菜单未关闭");
     gtk_widget_set_sensitive(send_button,confirmed_source(current));
     show_controls();
 }
@@ -324,6 +328,16 @@ int main(int argc,char **argv) {
     }
     int check=argc==3 && !strcmp(argv[2],"--check");
     if ((argc!=2 && !check) || strcmp(argv[1],"--managed")) return 2;
+    /* Never compete for the same share panel across the two installations.
+     * Closing the process releases the lock automatically. */
+    if (!check) {
+        int fd=open("/pdata/.mercury-share.lock",MERCURY_O_WRONLY|MERCURY_O_CREAT|
+                    MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC,0600);
+        if (fd<0 || flock(fd,2|4)) return 3; /* LOCK_EX | LOCK_NB */
+    }
+    const char *locale=getenv("MERCURY_LOCALE");
+    chinese=locale && !strcmp(locale,"zh-CN");
+    close_button.label=LABEL("Close share panel","关闭悬浮面板");
     window=gtk_window_new(0);
     gtk_window_set_decorated(window,0);
     gtk_window_set_resizable(window,0);

@@ -13,7 +13,7 @@ function syncDeadline<T>(request: Promise<T>, disposeLate?: (value: T) => void):
     let expired = false
     const timer = window.setTimeout(() => {
       expired = true
-      reject(new Error('状态同步超时，请重试'))
+      reject(new Error('sync_timeout'))
     }, 5_000)
     request.then(value => {
       window.clearTimeout(timer)
@@ -29,7 +29,7 @@ function syncDeadline<T>(request: Promise<T>, disposeLate?: (value: T) => void):
 function errorText(error: unknown) {
   if (typeof error === 'string' && error.trim()) return error
   if (error instanceof Error && error.message) return error.message
-  return '操作失败，请重试'
+  return 'action_failed'
 }
 
 export function useMercury(onUpdate: Update) {
@@ -98,7 +98,7 @@ export function useMercury(onUpdate: Update) {
 
   useEffect(() => {
     if (!isTauri() && !('__TAURI_INTERNALS__' in window)) {
-      setFailure('请在 Mercury 应用中打开')
+      setFailure('app_only')
       return
     }
     let stopped = false
@@ -141,7 +141,7 @@ export function useMercury(onUpdate: Update) {
       } catch {
         if (!stopped) {
           refreshError.current = true
-          setFailure('无法接收状态更新')
+          setFailure('subscription_failed')
         }
       } finally {
         syncing = false
@@ -195,7 +195,7 @@ export function useMercury(onUpdate: Update) {
         void dispatch({ action: 'add', paths: payload.paths })
       }
     }).catch(() => {
-      if (!stopped) setFailure('无法拖入文件，请点击选择文件')
+      if (!stopped) setFailure('drop_failed')
     })
     return () => {
       stopped = true

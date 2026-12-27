@@ -73,8 +73,23 @@ pub(super) fn db() -> &'static SqliteStore {
         .expect("Mercury initializes storage before opening the agent")
 }
 
+pub(super) fn language() -> io::Result<crate::preferences::Language> {
+    db().get::<String>("language")?
+        .map(|s| serde_json::from_value(Value::String(s)).map_err(io::Error::other))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+pub(super) fn save_language(language: crate::preferences::Language) -> io::Result<()> {
+    let value = serde_json::to_value(language)?;
+    db().set(
+        "language",
+        value.as_str().ok_or(io::ErrorKind::InvalidData)?,
+    )
+}
+
 pub(super) fn overlay_enabled() -> io::Result<bool> {
-    Ok(db().get("share_button")?.unwrap_or(true))
+    Ok(db().get("share_button")?.unwrap_or(super::DISTRIBUTION))
 }
 pub(super) fn set_overlay(enabled: bool) -> io::Result<()> {
     set_preference("share_button", enabled)
@@ -286,7 +301,7 @@ mod tests {
                 .starts_with("mercury-test.")
         );
         init().unwrap();
-        assert!(overlay_enabled().unwrap());
+        assert_eq!(overlay_enabled().unwrap(), crate::app::DISTRIBUTION);
         set_overlay(false).unwrap();
         init().unwrap();
         let id = "11".repeat(32);

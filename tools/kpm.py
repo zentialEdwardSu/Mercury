@@ -28,6 +28,32 @@ OVERLAY_LIBS = {
 }
 
 
+def distribution():
+    return os.getenv("MERCURY_DISTRIBUTION") == "1"
+
+
+def package_config():
+    config = json.loads((HERE / "manifest.json").read_bytes())
+    if config["id"] != "mercury" or config["name"] != "Mercury":
+        raise ValueError("Unexpected distribution identity")
+    if not distribution():
+        config.update(id="mercury-dev", name="Mercury Dev", version=[0, 0, 1])
+    return config
+
+
+def package_script(filename):
+    path = HERE / filename
+    data = path.read_bytes()
+    if b"\r" in data or not data.startswith(b"#!/bin/sh\n"):
+        raise ValueError(f"{path} must use /bin/sh and LF newlines")
+    if filename == "layout.sh" and not distribution():
+        header = b"package=mercury\ntitle='Mercury'\n"
+        if data.count(header) != 1:
+            raise ValueError("Missing Kindle installation identity")
+        data = data.replace(header, b"package=mercury-dev\ntitle='Mercury Dev'\n")
+    return data
+
+
 def readelf(path, *options):
     executable = os.environ.get("READELF") or shutil.which("readelf") or shutil.which("llvm-readelf")
     if not executable:
@@ -65,7 +91,8 @@ def verify_elf(path, static):
         versions = {tuple(map(int, version.split("."))) for version in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", readelf(path, "-VW"))}
         if overlay:
             data = path.read_bytes()
-            if b"--managed\0" not in data or b"/var/local/kmc/bin/kpm launch mercury\0" not in data:
+            launch = f"/var/local/kmc/bin/kpm launch {package_config()['id']}\0".encode()
+            if b"--managed\0" not in data or launch not in data:
                 raise ValueError("expected the integrated Mercury share button")
             if not versions:
                 print("mercury-share: ARMv7 hard-float, stock GTK 2 imports")
@@ -76,6 +103,8 @@ def verify_elf(path, static):
         print(f"{path.name}: dynamic ARMv7 hard-float, GLIBC <= {newest}; NEEDED {', '.join(sorted(needed))}")
     data = path.read_bytes()
     if path.name == "mercury-ui":
+        if f"/pdata/{package_config()['id']}/mercury.sock\0".encode() not in data:
+            raise ValueError("Wrong Kindle client identity")
         header = (HERE.parent / "ui-gtk/gtk_abi.h").read_text(encoding="utf-8")
         symbols = re.findall(r"^\s*X\([^,]+,\s*(\w+),", header, re.M)
         extras = ["g_object_set", "gtk_entry_get_text", "gtk_widget_grab_focus", "gtk_window_present"]
@@ -86,15 +115,18 @@ def verify_elf(path, static):
 
 
 def build(bin_dir, output_dir):
-    manifest = (HERE / "manifest.json").read_bytes()
-    config = json.loads(manifest)
+    config = package_config()
+    manifest = (json.dumps(config, indent=2) + "\n").encode()
     version = ".".join(map(str, config["version"]))
     platform = "-".join(config["supported_platforms"])
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / f"{config['id']}_{version}_{platform}.kpkg"
     payload = {"manifest.json": (manifest, 0o644)}
     for filename in BINARIES:
-        payload[filename] = (verify_elf(bin_dir / filename, filename in STATIC), 0o755)
+        data = verify_elf(bin_dir / filename, filename in STATIC)
+        if filename == "mercury-agent" and f"/pdata/.{config['id']}/mercury-ble".encode() not in data:
+            raise ValueError("Wrong Kindle agent identity")
+        payload[filename] = (data, 0o755)
     for name in LICENSES:
         data = (bin_dir / name).read_bytes()
         if not data.strip():
@@ -113,11 +145,7 @@ def build(bin_dir, output_dir):
             raise ValueError("cover exceeds the Kindle scriptlet header limit")
         payload[name] = (image, 0o644)
     for filename in SCRIPTS:
-        path = HERE / filename
-        data = path.read_bytes()
-        if b"\r" in data or not data.startswith(b"#!/bin/sh\n"):
-            raise ValueError(f"{path} must use /bin/sh and LF newlines")
-        payload[filename] = (data, 0o755)
+        payload[filename] = (package_script(filename), 0o755)
     with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".pkg.tmp", delete=False) as raw:
         tmp = Path(raw.name)
         try:

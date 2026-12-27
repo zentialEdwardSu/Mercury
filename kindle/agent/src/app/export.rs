@@ -15,11 +15,19 @@ mod selection;
 #[cfg(test)]
 const TOOL: &str = "./mercury-kfx";
 #[cfg(not(test))]
-const TOOL: &str = "/pdata/.mercury/mercury-kfx";
+const TOOL: &str = if super::DISTRIBUTION {
+    "/pdata/.mercury/mercury-kfx"
+} else {
+    "/pdata/.mercury-dev/mercury-kfx"
+};
 #[cfg(test)]
 const SPOOL: &str = ".";
 #[cfg(not(test))]
-const SPOOL: &str = "/mnt/us/.mercury";
+const SPOOL: &str = if super::DISTRIBUTION {
+    "/mnt/us/.mercury"
+} else {
+    "/mnt/us/.mercury-dev"
+};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Handoff {
@@ -105,7 +113,7 @@ pub(super) fn take() -> Result<Option<Source>, &'static str> {
     let claimed = path.with_extension("claimed");
     match fs::rename(path, &claimed) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("无法读取分享请求"),
+        Err(_) => return Err("share_failed"),
         _ => {}
     }
     let result = read(&claimed);
@@ -113,7 +121,7 @@ pub(super) fn take() -> Result<Option<Source>, &'static str> {
     result.map(Some)
 }
 fn read(path: &Path) -> Result<Source, &'static str> {
-    let bad = "请重新打开分享面板";
+    let bad = "reopen_share";
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -169,7 +177,7 @@ fn read(path: &Path) -> Result<Source, &'static str> {
         // 5.20.3 can omit the last blank canvas from activeContext.TotalPages.
         let extra_blank = count["trailing_blank"] == true && h.pages.checked_add(1) == Some(pages);
         if pages == 0 || (h.pages != 0 && h.pages != pages && !extra_blank) {
-            return Err("页数不一致，请保存后重试");
+            return Err("page_mismatch");
         }
         ("notebook", pages)
     } else if source
@@ -192,7 +200,7 @@ fn read(path: &Path) -> Result<Source, &'static str> {
             Some(1) => {
                 let ranges = inspect("inspect-position-map")?;
                 if ranges["contiguous"] != true {
-                    return Err("原文页序不完整");
+                    return Err("page_order");
                 }
                 let count = ranges["pages"]
                     .as_u64()
@@ -202,7 +210,7 @@ fn read(path: &Path) -> Result<Source, &'static str> {
                 ("annotated", count)
             }
             Some(0) => ("book", 0),
-            _ => return Err("原文不唯一"),
+            _ => return Err("multiple_sources"),
         };
         let linked = annotations::locate(&source, mode == "book")?;
         if let Some(stem) = source.file_stem().and_then(|s| s.to_str()) {
@@ -236,7 +244,7 @@ async fn run_tool(
     budget: Duration,
 ) -> Result<Output, &'static str> {
     if *stop.borrow() {
-        return Err("导出已取消");
+        return Err("export_cancelled");
     }
     let mut child = tokio::process::Command::from(tool)
         .kill_on_drop(true)
@@ -244,17 +252,17 @@ async fn run_tool(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "导出工具不可用")?;
+        .map_err(|_| "export_tool")?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (mut report, mut errors) = (Vec::new(), Vec::new());
     let result = tokio::select! {
         biased;
-        _ = stop.wait_for(|cancelled| *cancelled) => Err("导出已取消"),
-        _ = tokio::time::sleep(budget) => Err("导出超时"),
+        _ = stop.wait_for(|cancelled| *cancelled) => Err("export_cancelled"),
+        _ = tokio::time::sleep(budget) => Err("export_timeout"),
         result = async {
             tokio::try_join!(child.wait(), stdout.read_to_end(&mut report), stderr.read_to_end(&mut errors))
-        } => result.map(|(status, _, _)| status).map_err(|_| "转换失败"),
+        } => result.map(|(status, _, _)| status).map_err(|_| "conversion"),
     };
     match result {
         Ok(status) => Ok(Output {
@@ -272,13 +280,13 @@ async fn run_tool(
 fn failure(stderr: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(stderr);
     if s.contains("PENDING") {
-        "请等待笔记保存完成"
+        "saving_note"
     } else if s.contains("No space") {
-        "Kindle 空间不足"
+        "kindle_space"
     } else if s.contains("PROTECTED") || s.contains("DRM") || s.contains("ENCRYPTED") {
-        "无法读取受保护的内容"
+        "protected"
     } else {
-        "无法完整导出文档"
+        "incomplete_export"
     }
 }
 impl Source {
@@ -293,9 +301,9 @@ impl Source {
         if let Some((notes, _)) = &self.notes {
             use std::io::Write;
             // Keep the annotation index on private storage, outside the book volume.
-            let mut tmp = tempfile::NamedTempFile::new_in(HOME).map_err(|_| "索引暂存失败")?;
+            let mut tmp = tempfile::NamedTempFile::new_in(HOME).map_err(|_| "index_failed")?;
             tmp.write_all(notes.map.as_bytes())
-                .map_err(|_| "索引暂存失败")?;
+                .map_err(|_| "index_failed")?;
             tool.arg(&notes.path).arg(tmp.path());
             index = Some(tmp);
         }
@@ -304,7 +312,7 @@ impl Source {
     }
 
     pub async fn preview(self, first: u32) -> Result<tempfile::TempDir, &'static str> {
-        let bad = "预览不可用";
+        let bad = "preview_failed";
         if !(1..=self.pages).contains(&first) || !self.unchanged() {
             return Err(bad);
         }
@@ -350,27 +358,28 @@ impl Source {
         stop: watch::Receiver<bool>,
         mode: Option<String>,
         pages: Option<String>,
+        locale: &str,
     ) -> Result<Product, &'static str> {
         let selected = pages
             .as_deref()
-            .map(|mask| selection::decode_pages(self.pages as usize, mask).ok_or("请重新选择页面"))
+            .map(|mask| selection::decode_pages(self.pages as usize, mask).ok_or("reselect_pages"))
             .transpose()?;
-        let changed = "笔记已更改，请重新分享";
+        let changed = "changed_note";
         if !self.current() {
             return Err(changed);
         }
         let root = Path::new(SPOOL);
         if !root.exists() {
-            fs::create_dir(root).map_err(|_| "无法建立导出目录")?;
+            fs::create_dir(root).map_err(|_| "create_directory")?;
         }
         #[cfg(not(test))]
         if fs::canonicalize(root).ok().as_deref() != Some(root) {
-            return Err("导出目录不可用");
+            return Err("export_directory");
         }
         let dir = tempfile::Builder::new()
             .prefix("export-")
             .tempdir_in(root)
-            .map_err(|_| "空间不足")?;
+            .map_err(|_| "space")?;
         let out = dir.path().join("output.pdf");
         let op = match (self.mode, mode.as_deref()) {
             ("pdf", None) => "pdf",
@@ -378,10 +387,15 @@ impl Source {
             ("annotated", None) => "annotated",
             ("book", Some("book")) => "book",
             ("book", Some("summary")) => {
-                self.name = filename(&format!("标注汇总-{}", self.name.trim_end_matches(".pdf")));
+                let prefix = if locale == "zh-CN" {
+                    "标注汇总"
+                } else {
+                    "Annotations"
+                };
+                self.name = filename(&format!("{prefix}-{}", self.name.trim_end_matches(".pdf")));
                 "summary"
             }
-            _ => return Err("请重新选择导出方式"),
+            _ => return Err("reselect_export"),
         };
         let (mut tool, index) = self.tool(op, &out)?;
         if let Some(mask) = pages {
@@ -396,7 +410,8 @@ impl Source {
         if !self.current() {
             return Err(changed);
         }
-        let report: Report = serde_json::from_slice(&info.stdout).map_err(|_| "无法核对 PDF")?;
+        let report: Report =
+            serde_json::from_slice(&info.stdout).map_err(|_| "pdf_verification")?;
         if report.pages == 0
             || (self.mode != "book"
                 && report.pages != selected.as_ref().map_or(self.pages, |s| s.len() as u32))
@@ -405,15 +420,15 @@ impl Source {
                 .iter()
                 .any(|p| !(1..=report.pages).contains(p))
         {
-            return Err("页数不一致，已取消发送");
+            return Err("pages_changed");
         }
         self.pages = report.pages;
-        let size = out.metadata().map_err(|_| "无法读取 PDF")?.len();
+        let size = out.metadata().map_err(|_| "pdf_read")?.len();
         if size > mercury_core::book::KINDLE_LIMIT {
-            return Err("PDF 超过 1 GiB");
+            return Err("pdf_large");
         }
         if size == 0 {
-            return Err("PDF 为空");
+            return Err("pdf_empty");
         }
         let damaged = report
             .damaged
@@ -427,7 +442,7 @@ impl Source {
             .collect::<Vec<_>>()
             .join(", ");
         if damaged.len() > 380 {
-            return Err("受损页数过多，已取消发送");
+            return Err("pdf_corrupt");
         }
         // A large PDF can take longer to hash than a receiver's idle limit.
         // Prepare it locally and pass the same open file to the session.
@@ -435,13 +450,13 @@ impl Source {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&out)
-            .map_err(|_| "无法读取 PDF")?;
+            .map_err(|_| "pdf_read")?;
         let pdf = mercury_core::book::PreparedKindle::new(&self.name, file, || *stop.borrow())
             .map_err(|e| {
                 if e == "cancelled" {
-                    "已取消导出"
+                    "export_cancelled"
                 } else {
-                    "无法核对 PDF"
+                    "pdf_verification"
                 }
             })?;
         Ok(Product {
@@ -499,9 +514,9 @@ mod tests {
             assert_eq!(
                 result.unwrap_err(),
                 if cancel {
-                    "导出已取消"
+                    "export_cancelled"
                 } else {
-                    "导出超时"
+                    "export_timeout"
                 }
             );
         }
@@ -548,7 +563,7 @@ mod reader_tests {
             mask.replace_range(..1, "2");
             let excerpt = src
                 .clone()
-                .convert([1; 32], stop, None, Some(mask))
+                .convert([1; 32], stop, None, Some(mask), "en")
                 .expect("second page");
             assert_eq!(excerpt.source.pages, 1);
             assert!(excerpt.authorized([1; 32]));
@@ -563,7 +578,7 @@ mod reader_tests {
             let (_cancel, stop) = watch::channel(false);
             let p = src
                 .clone()
-                .convert([1; 32], stop, mode, None)
+                .convert([1; 32], stop, mode, None, "en")
                 .expect("real conversion");
             assert!(!p.authorized([2; 32]));
             assert!(p.authorized([1; 32]));

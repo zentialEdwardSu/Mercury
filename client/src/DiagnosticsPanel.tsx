@@ -1,3 +1,4 @@
+import { useLanguage } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -16,23 +17,24 @@ type Entry = {
 }
 type Log = { enabled: boolean; entries: Entry[]; storageError: boolean; limit: number }
 type Action = 'enable' | 'disable' | 'export' | 'clear'
-const level = { info: '事件', warning: '注意', error: '错误', success: '成功' }
-const time = new Intl.DateTimeFormat('zh-CN', {
+const level = { info: 'Info', warning: 'Warning', error: 'Error', success: 'Success' }
+const time = new Intl.DateTimeFormat('en-GB', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
   fractionalSecondDigits: 3, hour12: false,
 })
 
 function details(e: Entry) {
   const parts: string[] = []
-  if (e.task != null) parts.push('任务 #' + e.task)
+  if (e.task != null) parts.push('Task #' + e.task)
   if (e.elapsedMs != null) parts.push('+' + e.elapsedMs + ' ms')
-  if (e.attempt != null) parts.push('第 ' + e.attempt + ' 次')
-  if (e.count != null) parts.push(e.index == null ? e.count + ' 个文件' : e.index + '/' + e.count)
+  if (e.attempt != null) parts.push('Attempt #' + e.attempt)
+  if (e.count != null) parts.push(e.index == null ? e.count + (e.count === 1 ? ' file' : ' files') : e.index + '/' + e.count)
   if (e.size != null) parts.push((e.bytes == null ? '' : fileSize(e.bytes) + ' / ') + fileSize(e.size))
   return parts.join(' · ')
 }
 
 export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: () => void }) {
+  const { t, message } = useLanguage()
   const [log, setLog] = useState<Log>()
   const [problem, setProblem] = useState('')
   const [notice, setNotice] = useState('')
@@ -48,7 +50,7 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
       const next = await invoke<Log>('diagnostics', { action: 'status' })
       if (ticket === revision.current) setLog(next)
     } catch {
-      if (ticket === revision.current) setProblem('无法读取诊断日志')
+      if (ticket === revision.current) setProblem('log_read_failed')
     }
   }, [])
   useEffect(() => {
@@ -71,13 +73,13 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
     try {
       if (action === 'export') {
         const result = await invoke<{ saved: boolean; records: number }>('diagnostics', { action })
-        if (result.saved) setNotice('日志包已保存，共 ' + result.records + ' 条记录')
+        if (result.saved) setNotice('log_saved:' + result.records)
       } else {
         setLog(await invoke<Log>('diagnostics', { action }))
         if (action === 'clear') setIssues(false)
       }
     } catch (error) {
-      setProblem(typeof error === 'string' ? error : '日志操作失败，请重试')
+      setProblem(typeof error === 'string' ? error : 'log_failed')
     } finally {
       pending.current = false
       setBusy(undefined)
@@ -88,28 +90,28 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
   const shown = issues ? entries.filter(e => e.level === 'error' || e.level === 'warning') : entries
   return <>
     <button className="pref-row option" role="switch" aria-checked={!!log?.enabled} disabled={!log || !!busy}
-      onClick={() => void run(log?.enabled ? 'disable' : 'enable')}>记录诊断日志<span /></button>
+      onClick={() => void run(log?.enabled ? 'disable' : 'enable')}>{t('record_logs')}<span /></button>
     <button className="pref-row" aria-expanded={expanded}
       onClick={() => { setConfirm(false); toggle(); void refresh() }}>
-      查看日志<span>{entries.length || ''}<Icon name="fold" /></span>
+      {t('show_logs')}<span>{entries.length || ''}<Icon name="fold" /></span>
     </button>
     {(log?.enabled || entries.length > 0) &&
       <button className="pref-row" disabled={!entries.length || !!busy} onClick={() => void run('export')}>
-        {busy === 'export' ? '正在导出…' : '导出日志包'}<span>ZIP <Icon name="next" /></span>
+        {busy === 'export' ? t('exporting') : t('export_log')}<span>ZIP <Icon name="next" /></span>
       </button>}
-    {notice && <p className="pref-detail" role="status">{notice}</p>}
-    {(problem || log?.storageError) && <p role="alert" className="alert">{problem || '日志未能写入本机，请先导出当前记录'}</p>}
+    {notice && <p className="pref-detail" role="status">{message(notice)}</p>}
+    {(problem || log?.storageError) && <p role="alert" className="alert">{message(problem) || t('storage_error')}</p>}
     {expanded && <div className="pref-detail">
-      {!entries.length ? '暂无日志' : <>
+      {!entries.length ? t('empty_log') : <>
         <div className="log-tools">
-          <button aria-pressed={issues} onClick={() => setIssues(!issues)}>仅看异常</button>
+          <button aria-pressed={issues} onClick={() => setIssues(!issues)}>{t('issues_only')}</button>
           {confirm ? <>
-            <button onClick={() => setConfirm(false)}>取消</button>
-            <button disabled={!!busy} onClick={() => void run('clear')}>确认清空</button>
-          </> : <button disabled={!!busy} onClick={() => setConfirm(true)}>清空日志</button>}
+            <button onClick={() => setConfirm(false)}>{t('cancel')}</button>
+            <button disabled={!!busy} onClick={() => void run('clear')}>{t('confirm_clear')}</button>
+          </> : <button disabled={!!busy} onClick={() => setConfirm(true)}>{t('clear_log')}</button>}
         </div>
-        {!shown.length && <p>暂无异常</p>}
-        <ol className="log" aria-label="诊断事件">{shown.map(e =>
+        {!shown.length && <p>{t('no_issues')}</p>}
+        <ol className="log" aria-label={t('events')}>{shown.map(e =>
           <li key={e.seq} data-level={e.level}>
             <div><time>{time.format(e.time)}</time><strong>{level[e.level]}</strong></div>
             <span>{e.message}</span>

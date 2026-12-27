@@ -1,0 +1,5 @@
+# Check imports and parse Kotlin without imposing formatting on generated Gradle files.
+[*.{kt,kts}]
+ktlint_standard = disabled
+ktlint_standard_no-unused-imports = enabled
+ktlint_standard_no-wildcard-imports = enabled

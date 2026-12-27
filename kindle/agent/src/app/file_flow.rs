@@ -379,6 +379,15 @@ impl FileFlow {
         }
     }
 
+    pub fn batch_count(&self, outgoing: usize) -> usize {
+        match self.machine.state() {
+            State::Offered { batch_count, .. } => *batch_count,
+            State::WaitingForBatchApproval { .. } => outgoing,
+            State::AwaitingBatchFile { lease: Some(lease) } => lease.batch_remaining,
+            _ => 0,
+        }
+    }
+
     pub fn stage(&self) -> Option<(&str, &'static str)> {
         match self.machine.state() {
             State::OpeningPipe { id, .. } => Some((id, "opening_pipe")),

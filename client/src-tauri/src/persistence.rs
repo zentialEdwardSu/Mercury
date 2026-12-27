@@ -168,7 +168,7 @@ pub(super) fn prepare_delete(db: &SqliteStore, id: &str) -> io::Result<()> {
 
 pub(super) fn mark_deleted(db: &SqliteStore, id: &str) -> io::Result<()> {
     db.write(|tx| {
-        if tx.execute("UPDATE transfers SET status='已删除', deleting=0, stamp=NULL, uri=NULL, shareable=NULL, deletable=0
+        if tx.execute("UPDATE transfers SET status='deleted', deleting=0, stamp=NULL, uri=NULL, shareable=NULL, deletable=0
             WHERE item_id=? AND incoming=1 AND deleting=1", [id])? != 1 {
             return Err(sql::Error::QueryReturnedNoRows);
         }

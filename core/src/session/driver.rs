@@ -429,7 +429,10 @@ impl Driver {
         }
         let summary = Offer {
             id: id.into(),
-            name: format!("{} 个文件", files.len()),
+            name: match files.len() {
+                1 => files[0].name.clone(),
+                n => format!("{n} files"),
+            },
             kind: "batch".into(),
             sha256: String::new(),
             size: total,

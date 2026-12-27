@@ -52,7 +52,7 @@ pub(in crate::host) async fn watch_lan(
     let changed = Arc::new(Notify::new());
     let subscription = LanChanges::subscribe(changed.clone());
     if let Err(error) = &subscription {
-        let _ = writeln!(io::stderr(), "无法订阅 LAN 变更通知（{error}）");
+        let _ = writeln!(io::stderr(), "Could not subscribe to LAN changes ({error})");
     }
     let notifications = subscription.is_ok().then_some(changed.as_ref());
     if let Some(lease) = lease {
@@ -200,7 +200,10 @@ impl Drop for LanChanges {
         if let Some(error) = failure {
             // A failed cancellation may leave a live callback using the context.
             let _ = Arc::into_raw(self.changed.clone());
-            let _ = writeln!(io::stderr(), "无法注销 LAN 变更通知（{error}）");
+            let _ = writeln!(
+                io::stderr(),
+                "Could not unsubscribe from LAN changes ({error})"
+            );
         }
     }
 }

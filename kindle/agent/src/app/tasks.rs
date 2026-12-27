@@ -157,7 +157,7 @@ pub(super) fn show_window() {
     // KPM coalesces this with an already running UI. Never grant consent here.
     tokio::task::spawn_blocking(|| {
         let _ = std::process::Command::new("/var/local/kmc/bin/kpm")
-            .args(["launch", "mercury"])
+            .args(["launch", super::PACKAGE])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -246,7 +246,7 @@ impl App {
             let name = &item.name;
             let Ok(file) = item.open(&self.documents) else {
                 return self
-                    .event("error", json!({"message":format!("请重新选择 {}",name)}))
+                    .event("error", json!({"message":"select_again", "name": name}))
                     .await;
             };
             list.push_back(store::Transfer {
@@ -349,13 +349,13 @@ impl App {
         let name = self.tasks.active.as_ref().map(|t| &t.name);
         self.event(
             "waiting",
-            json!({"name":name,"operation":self.tasks.file_operation}),
+            json!({"name":name,"batch":self.batch_count(),"operation":self.tasks.file_operation}),
         )
         .await
     }
 
     pub(super) async fn snapshot(&mut self) -> io::Result<()> {
-        self.event("hello", json!({"version":env!("CARGO_PKG_VERSION"),"name":self.local_name,"count":self.tasks.selected.items.len(),"revision":self.tasks.selected.revision})).await?;
+        self.event("hello", json!({"version":super::VERSION,"language":self.language,"locale":self.locale,"name":self.local_name,"count":self.tasks.selected.items.len(),"revision":self.tasks.selected.revision})).await?;
         self.tasks.recent_dirty = true;
         if let Some(connected) = self.radio.connected() {
             let (peer, name) = self.identity()?;
@@ -374,7 +374,7 @@ impl App {
             if let Some((id, t)) = file.offer_id().zip(self.tasks.active.as_ref()) {
                 self.event(
                     "file_offer",
-                    json!({"transfer":id,"name":t.name,"size":t.size,"operation":self.tasks.file_operation}),
+                    json!({"transfer":id,"name":t.name,"batch":self.batch_count(),"size":t.size,"operation":self.tasks.file_operation}),
                 )
                 .await?;
             } else if let Some(stage) = self.file_stage() {
@@ -425,7 +425,7 @@ impl App {
         self.tasks.source = None;
         // Once queued, the PDF belongs to the file service.
         if pending && self.tasks.worker.is_none() {
-            self.export_error("导出已关闭").await?;
+            self.export_error("export_off").await?;
         }
         Ok(())
     }
@@ -440,7 +440,7 @@ impl App {
             self.tasks.source = None;
             match tokio::task::spawn_blocking(export::take)
                 .await
-                .unwrap_or(Err("读取失败"))
+                .unwrap_or(Err("read_failed"))
             {
                 Ok(source) => self.tasks.source = source,
                 Err(reason) => {
@@ -485,7 +485,7 @@ impl App {
             if let Err(error) = closed {
                 self.error(&error).await?;
                 if self.radio.blocked() {
-                    return self.export_error("无线连接未能释放，请重新分享").await;
+                    return self.export_error("release_failed").await;
                 }
             }
         }
@@ -577,8 +577,9 @@ impl App {
         let (cancel, stop) = watch::channel(false);
         self.tasks.stop = cancel;
         self.tasks.worker_name = Some(src.name.clone());
+        let locale = self.locale;
         self.tasks.worker = Some(tokio::task::spawn_blocking(move || {
-            src.convert(peer, stop, mode, pages)
+            src.convert(peer, stop, mode, pages, locale)
         }));
         self.event(
             "exporting",
@@ -614,7 +615,7 @@ impl App {
         self.tasks.release_export_lease();
         let recipient = self.tasks.target.take();
         if !self.services.export || *self.tasks.stop.borrow() {
-            return self.export_error("已取消导出").await;
+            return self.export_error("export_cancelled").await;
         }
         match result {
             Ok(p) => {
@@ -647,7 +648,7 @@ impl App {
         }
         let product = self.tasks.warning.take().ok_or(io::ErrorKind::NotFound)?;
         if !allow {
-            return self.export_error("已取消发送").await;
+            return self.export_error("send_cancelled").await;
         }
         self.queue_export(product).await
     }
@@ -656,7 +657,7 @@ impl App {
         // Re-check the annotation index after a potentially long user decision.
         // No session (or peer idle timer) exists during this check.
         if !product.source.current() {
-            return self.export_error("笔记已更改，请重新分享").await;
+            return self.export_error("changed_note").await;
         }
         self.tasks.source = None;
         self.event(
@@ -680,12 +681,10 @@ impl App {
         }
         let target = ready.product.recipient;
         if !self.runtime.is_pinned(target) {
-            return self.export_error("配对已失效，请重新配对").await;
+            return self.export_error("paired_expired").await;
         }
         if ready.since.elapsed() >= EXPORT_CONNECT_BUDGET || self.radio.blocked() {
-            return self
-                .export_error("PDF 已生成，未找到接收设备，请重新分享")
-                .await;
+            return self.export_error("pdf_target").await;
         }
         let row = self.radio.scan().and_then(|scan| {
             scan.rows.iter().find(|d| {
@@ -694,7 +693,7 @@ impl App {
         });
         if let Some(row) = row {
             if self.select(row.id().1).is_err() {
-                return self.export_error("无法连接接收设备，请重新分享").await;
+                return self.export_error("target_connection").await;
             }
             self.publish_handoff().await?;
         }
@@ -732,7 +731,7 @@ impl App {
         let ready = self.tasks.ready.take().ok_or(io::ErrorKind::NotFound)?;
         let product = ready.product;
         if !self.services.export || !self.runtime.is_pinned(peer) || !product.authorized(peer) {
-            return self.export_error("文档或设备已变化，请重新分享").await;
+            return self.export_error("changed_source").await;
         }
         let pending = store::Transfer {
             name: product.source.name,
@@ -744,7 +743,7 @@ impl App {
             .file_command(Command::PreparedKindle(product.pdf))
             .is_err()
         {
-            return self.export_error("无法发送 PDF，请重新分享").await;
+            return self.export_error("pdf_send").await;
         }
         self.tasks.sending = Some(product.dir);
         self.tasks.export_operation = None;

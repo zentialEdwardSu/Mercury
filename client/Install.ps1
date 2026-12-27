@@ -1,13 +1,30 @@
 param([switch]$Rollback)
 $ErrorActionPreference = 'Stop'
-$destination = Join-Path $env:LOCALAPPDATA 'Programs\Mercury'
-$names = @('Mercury.exe','peer_connection_windows.dll','vcruntime140.dll')
-if (Get-Process Mercury -ErrorAction SilentlyContinue) {
-    throw 'Exit Mercury from the system tray before updating or rolling back.'
+$executables = @('Mercury.exe','Mercury-Dev.exe') | Where-Object {
+    Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf
+}
+if (@($executables).Count -ne 1) {
+    throw 'Extract exactly one Mercury package into an empty directory first.'
+}
+$executable = [string]$executables
+$product = if ($executable -eq 'Mercury-Dev.exe') { 'Mercury Dev' } else { 'Mercury' }
+$image = Get-Item -LiteralPath (Join-Path $PSScriptRoot $executable)
+if ($image.VersionInfo.ProductName -ne $product) {
+    throw 'Executable name and product identity do not match.'
+}
+$destination = Join-Path $env:LOCALAPPDATA "Programs\$product"
+$names = @($executable,'peer_connection_windows.dll','vcruntime140.dll')
+$running = Get-Process -Name $image.BaseName -ErrorAction SilentlyContinue | Where-Object {
+    # Keep other portable copies intact. This also covers an updater running
+    # from a backup inside the installation we are about to modify.
+    -not $_.Path -or $_.Path.StartsWith("$destination\", [StringComparison]::OrdinalIgnoreCase)
+}
+if ($running) {
+    throw "Exit $product from the system tray before updating or rolling back."
 }
 if ($Rollback) {
     $backup = Get-ChildItem -LiteralPath $destination -Directory -ErrorAction SilentlyContinue |
-        Where-Object Name -like 'backup-*' | Sort-Object Name -Descending | Select-Object -First 1
+        Where-Object Name -like 'backup-*' | Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
     if (-not $backup) { throw 'No prior Mercury installation backup is available.' }
     foreach ($name in $names) {
         $source = Join-Path $backup.FullName $name
@@ -18,8 +35,8 @@ if ($Rollback) {
     }
 } else {
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
-    if (Test-Path -LiteralPath (Join-Path $destination 'Mercury.exe')) {
-        $backupPath = Join-Path $destination ('backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    if (Test-Path -LiteralPath (Join-Path $destination $executable)) {
+        $backupPath = Join-Path $destination ('backup-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))
         New-Item -ItemType Directory -Path $backupPath | Out-Null
         foreach ($name in $names) {
             $old = Join-Path $destination $name
@@ -33,9 +50,9 @@ if ($Rollback) {
 $shell = New-Object -ComObject WScript.Shell
 $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 New-Item -ItemType Directory -Force -Path $programs | Out-Null
-$shortcut = $shell.CreateShortcut((Join-Path $programs 'Mercury.lnk'))
-$shortcut.TargetPath = Join-Path $destination 'Mercury.exe'
+$shortcut = $shell.CreateShortcut((Join-Path $programs "$product.lnk"))
+$shortcut.TargetPath = Join-Path $destination $executable
 $shortcut.WorkingDirectory = $destination
 $shortcut.IconLocation = $shortcut.TargetPath
 $shortcut.Save()
-Write-Output "Mercury: $destination"
+Write-Output "${product}: $destination"

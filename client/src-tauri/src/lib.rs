@@ -5,6 +5,38 @@ use host::android;
 #[cfg(windows)]
 use host::desktop;
 mod host;
+mod language;
+
+#[cfg(all(test, windows))]
+#[test]
+fn context_matches_the_distribution_channel() {
+    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let id = if cfg!(mercury_dev) {
+        "io.peerconnection.mercury.dev"
+    } else {
+        "io.peerconnection.mercury"
+    };
+    assert_eq!(context.config().identifier, id);
+    assert_eq!(context.package_info().name, env!("MERCURY_PRODUCT_NAME"));
+    assert_eq!(
+        context.package_info().version.to_string(),
+        env!("MERCURY_VERSION")
+    );
+}
+
+#[tauri::command]
+async fn language(app: tauri::AppHandle, preference: Option<String>) -> Result<Value, String> {
+    language::resolve(app, preference).await
+}
+
+#[tauri::command]
+async fn update(
+    app: tauri::AppHandle,
+    action: String,
+    version: Option<String>,
+) -> Result<Value, &'static str> {
+    host::updater::command(app, action, version).await
+}
 
 #[tauri::command]
 async fn diagnostics(app: tauri::AppHandle, action: String) -> Result<Value, String> {
@@ -30,7 +62,7 @@ async fn preferences(app: tauri::AppHandle, action: String) -> Result<Value, Str
             "status" | "enableOpen" | "disableOpen" | "pickInbox" | "resetInbox" => None,
             "radios" => Some("ms-settings:privacy-radios"),
             "firewall" => Some("windowsdefender://network"),
-            _ => return Err("未知设置".into()),
+            _ => return Err("unknown_setting".into()),
         };
         if let Some(uri) = target {
             use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -46,7 +78,7 @@ async fn preferences(app: tauri::AppHandle, action: String) -> Result<Value, Str
                 )
             };
             if result as isize <= 32 {
-                return Err("无法打开系统设置".into());
+                return Err("system_settings_failed".into());
             }
         }
         desktop::inbox_preferences(app.clone(), action).await?
@@ -57,7 +89,11 @@ async fn preferences(app: tauri::AppHandle, action: String) -> Result<Value, Str
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    if !cfg!(mercury_dev) && host::updater::windows::run_helper() {
+        return;
+    }
+    let builder = tauri::Builder::default().manage(host::updater::Updates::default());
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
@@ -75,7 +111,13 @@ pub fn run() {
             Ok(())
         });
     builder
-        .invoke_handler(tauri::generate_handler![mercury, preferences, diagnostics])
+        .invoke_handler(tauri::generate_handler![
+            language,
+            mercury,
+            preferences,
+            diagnostics,
+            update
+        ])
         .run(tauri::generate_context!())
-        .expect("Mercury 启动失败");
+        .expect("Mercury failed to start");
 }

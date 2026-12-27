@@ -43,7 +43,7 @@ pub(super) fn run(ui: Shared, runtime: PeerRuntime, state: Arc<state::State>) {
         Ok(p) => Arc::new(p),
         Err(_) => {
             let mut m = ui.lock().unwrap();
-            m.error = Some("未加载设备连接组件".into());
+            m.error = Some("sdk_unavailable".into());
             m.notify_view();
             return;
         }
@@ -72,7 +72,7 @@ impl Transport {
                 {
                     let mut model = u.lock().unwrap();
                     model.journal.note(crate::host::Code::Handoff);
-                    model.set_stage("正在准备直连");
+                    model.set_stage("preparing_direct");
                 }
                 let a = paths
                     .direct_adapter
@@ -81,7 +81,7 @@ impl Transport {
                 if let Some(previous) = s.pending(&*p)? {
                     if question(
                         &u,
-                        json!({"kind":"confirm","message":"恢复上次中断的无线连接？"}),
+                        json!({"kind":"confirm","message":"restore_wifi"}),
                         until,
                         None,
                         false,

@@ -25,12 +25,13 @@ def zig_env(zig):
 
 def build(zig, offline=False):
     env = zig_env(zig)
-    stage = TARGET / "mercury"
+    stage = TARGET / kpm.package_config()["id"]
     stage.mkdir(parents=True, exist_ok=True)
     sdk = sdk_root(ROOT / "Cargo.toml", ARM, offline)
     if sys.platform.startswith("linux"):
         run(zig, "build", "test", cwd=KINDLE, env=env)
-    run(zig, "build", "--prefix", stage, f"-Dpeer-sdk={sdk}", cwd=KINDLE, env=env)
+    official = str(kpm.distribution()).lower()
+    run(zig, "build", "--prefix", stage, f"-Dpeer-sdk={sdk}", f"-Ddistribution={official}", cwd=KINDLE, env=env)
 
     # Rust links its own musl runtime. Compile bundled SQLite against matching headers.
     include = zig.parent / "lib/libc/include"
@@ -44,10 +45,15 @@ def build(zig, offline=False):
     cargo = ["cargo", "+nightly", "build", "--release", "--locked", "--target", ARM]
     if offline:
         cargo.append("--offline")
-    run(*cargo, "-p", "mercury-agent", env=env)
+    # Cargo's final binary path is shared between invocations, even when a
+    # compile-time env value differs. Keep parallel Dev and release agents apart.
+    agent_target = stage / "cargo"
+    agent_env = dict(env, CARGO_TARGET_DIR=str(agent_target),
+                     MERCURY_DISTRIBUTION="1" if kpm.distribution() else "0")
+    run(*cargo, "-p", "mercury-agent", env=agent_env)
+    shutil.copy(agent_target / ARM / "release/mercury-agent", stage / "mercury-agent")
     run(*cargo, "--manifest-path", KINDLE / "export/Cargo.toml", env=env)
-    for name in ("mercury-agent", "mercury-kfx"):
-        shutil.copy(TARGET / ARM / "release" / name, stage / name)
+    shutil.copy(TARGET / ARM / "release/mercury-kfx", stage / "mercury-kfx")
     for name in ("mercury-jxr", *kpm.LICENSES):
         shutil.copy(KINDLE / "jxr" / name, stage / name)
     return kpm.build(stage, stage)

@@ -124,7 +124,7 @@ async fn preparation_projects_the_batch_before_any_core_update() {
         }
         start(&mut model, &mut windows, "phone", None).unwrap();
         let active = model.active.as_ref().unwrap();
-        assert_eq!(active["name"], "2 个文件");
+        assert_eq!(active["name"], "/batch/2");
         assert_eq!(active["size"], 9);
         assert_eq!(active["count"], 2);
         assert!(active["index"].is_null());
@@ -159,7 +159,7 @@ async fn rejected_manifest_is_one_batch_on_both_sides_and_keeps_the_draft() {
             loop {
                 let active = ui.lock().unwrap().snapshot()["transfer"]["active"].clone();
                 if active["phase"] == phase {
-                    assert_eq!(active["name"], "2 个文件");
+                    assert_eq!(active["name"], "/batch/2");
                     assert_eq!(active["size"], 9);
                     assert!(active["index"].is_null());
                     break;
@@ -180,9 +180,9 @@ async fn rejected_manifest_is_one_batch_on_both_sides_and_keeps_the_draft() {
             }
             let mut m = ui.lock().unwrap();
             assert_eq!(m.history.len(), 1);
-            assert_eq!(m.history[0]["name"], "2 个文件");
+            assert_eq!(m.history[0]["name"], "/batch/2");
             assert_eq!(m.history[0]["size"], 9);
-            assert_eq!(m.history[0]["status"], "已拒绝");
+            assert_eq!(m.history[0]["status"], "rejected");
             assert!(m.completion.is_none());
             m.restart = true;
             m.wake();
@@ -258,16 +258,16 @@ async fn batch_approval_drives_both_queues_over_loopback() {
     let mut receiver = right.lock().unwrap();
     assert_eq!(sender.history.len(), 2);
     assert_eq!(receiver.history.len(), 2);
-    assert!(sender.history.iter().all(|r| r["status"] == "已发送"));
+    assert!(sender.history.iter().all(|r| r["status"] == "sent"));
     assert!(sender.draft.files.is_empty());
     assert!(!sender.busy && !receiver.busy);
     let sent = sender.snapshot()["transfer"]["completion"].clone();
-    assert_eq!(sent["name"], "2 个文件");
+    assert_eq!(sent["name"], "/batch/2");
     assert_eq!(sent["incoming"], false);
     assert_eq!(sender.snapshot()["transfer"]["completion"], sent);
     assert_eq!(
         receiver.snapshot()["transfer"]["completion"]["name"],
-        "2 个文件"
+        "/batch/2"
     );
     assert_eq!(
         receiver.snapshot()["transfer"]["completion"]["incoming"],
@@ -277,7 +277,7 @@ async fn batch_approval_drives_both_queues_over_loopback() {
         receiver
             .history
             .iter()
-            .all(|r| r["status"] == "已接收" && r["shareable"] == true)
+            .all(|r| r["status"] == "received" && r["shareable"] == true)
     );
     assert!(!receiver.snapshot().to_string().contains("content://"));
 }
@@ -335,17 +335,9 @@ async fn acknowledged_batch_files_stay_sent_when_clearing_the_draft_fails() {
     let mut sender = pc.lock().unwrap();
     assert!(sender.draft.files.is_empty());
     assert_eq!(sender.history.len(), 2);
-    assert!(
-        sender
-            .history
-            .iter()
-            .all(|entry| entry["status"] == "已发送")
-    );
-    assert_eq!(sender.completion.as_ref().unwrap()["name"], "2 个文件");
-    assert_eq!(
-        sender.error.as_deref(),
-        Some("文件已发送，无法更新待发清单")
-    );
+    assert!(sender.history.iter().all(|entry| entry["status"] == "sent"));
+    assert_eq!(sender.completion.as_ref().unwrap()["name"], "/batch/2");
+    assert_eq!(sender.error.as_deref(), Some("sent_queue_error"));
     assert!(!sender.snapshot().to_string().contains("sentItem"));
 
     sender
@@ -465,8 +457,8 @@ async fn phone_to_pc(size: u64, preparation: Duration) {
         Ok(())
     };
     tokio::try_join!(send, receive).unwrap();
-    assert_eq!(pc.lock().unwrap().history[0]["status"], "已接收");
-    assert_eq!(phone.lock().unwrap().history[0]["status"], "已发送");
+    assert_eq!(pc.lock().unwrap().history[0]["status"], "received");
+    assert_eq!(phone.lock().unwrap().history[0]["status"], "sent");
     assert!(phone.lock().unwrap().draft.files.is_empty());
     assert_eq!(
         fs::metadata(root.join("left/payload.bin")).unwrap().len(),
@@ -646,10 +638,10 @@ async fn retry_only_schedules_the_interrupted_queue_and_honors_cancellation() {
     let sender = phone.lock().unwrap();
     assert!(sender.reconnect.is_none());
     assert_eq!(sender.history.len(), 3);
-    assert_eq!(sender.history[0]["status"], "已发送");
+    assert_eq!(sender.history[0]["status"], "sent");
     assert_eq!(sender.draft.files.len(), 1);
     assert_eq!(sender.draft.files[0].name, "new.txt");
-    assert_eq!(sender.completion.as_ref().unwrap()["name"], "3 个文件");
+    assert_eq!(sender.completion.as_ref().unwrap()["name"], "/batch/3");
     assert_eq!(pc.lock().unwrap().history.len(), 2);
     assert_eq!(
         fs::metadata(dir.path().join("left/send.bin"))

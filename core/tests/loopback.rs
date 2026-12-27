@@ -279,6 +279,12 @@ async fn approve_batch(p: &ConnectedPeer, receiver: &mut Session, id: &str, mani
             panic!("missing batch")
         };
         assert_eq!(summary.id, id);
+        let files = manifest.as_array().unwrap();
+        if files.len() == 1 {
+            assert_eq!(summary.name, files[0]["name"]);
+        } else {
+            assert_eq!(summary.name, format!("{} files", files.len()));
+        }
         receiver.command(Command::Accept(summary.id)).unwrap();
     });
     assert_eq!(reply["ok"], true);

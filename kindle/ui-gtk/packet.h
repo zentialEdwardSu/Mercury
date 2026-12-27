@@ -9,7 +9,6 @@
 #include <unistd.h>
 
 #define LIMIT 32768
-#define AGENT "/pdata/.mercury/mercury-agent"
 typedef unsigned long long Number;
 typedef struct {
   char data[LIMIT + 1];

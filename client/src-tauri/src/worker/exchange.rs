@@ -30,6 +30,25 @@ enum OfferPolicy {
     Reject,
 }
 
+fn offer_policy(m: &Model, id: &str) -> OfferPolicy {
+    let automatic = m.preferences.get(id).is_some_and(|p| p.automatic);
+    if m.cancel
+        || m.stopping
+        || m.installing
+        || m.peers
+            .iter()
+            .any(|p| p["id"] == id && p["forgetPending"] == true)
+        || m.request.is_some()
+        || (cfg!(target_os = "android") && !m.foreground && !automatic)
+    {
+        OfferPolicy::Reject
+    } else if automatic {
+        OfferPolicy::Automatic
+    } else {
+        OfferPolicy::Manual
+    }
+}
+
 enum Event {
     Opened(Opening, Instant),
     Cancel(Instant),
@@ -223,7 +242,7 @@ impl Exchange {
             }
             Event::Offer { .. } => Self::incoming_offer(event, context, false),
             Event::RemoteError(error) if error == "idle_timeout" => {
-                Transition(State::done(Err("等待对方准备文件超时".into())))
+                Transition(State::done(Err("sender_timeout".into())))
             }
             _ => Super,
         }
@@ -454,9 +473,7 @@ impl Exchange {
     fn transferring(event: &Event, context: &mut Action) -> Outcome<State> {
         match event {
             Event::Cancel(now) => Self::cancel(*now, Direction::None, context),
-            Event::PeerClosed => {
-                Transition(State::done(Err("连接中断，未完成的文件已保留".into())))
-            }
+            Event::PeerClosed => Transition(State::done(Err("partial_kept".into()))),
             _ => Super,
         }
     }
@@ -477,9 +494,9 @@ impl Exchange {
             }
             Event::OutcomeUnknown { incoming } => Transition(State::needs_review(
                 (if *incoming {
-                    "无法确认收件是否已保存，请检查收件记录和保存位置"
+                    "verify_inbox"
                 } else {
-                    "未收到保存确认，请先核对对方收件记录"
+                    "check_receipt"
                 })
                 .into(),
             )),
@@ -511,16 +528,19 @@ impl Exchange {
 
 fn error_message(error: &str) -> &'static str {
     match error {
-        "resume_unavailable" => "对方没有可恢复的记录，请先核对收件文件",
-        "interrupted" => "连接中断，等待发送方重新连接",
-        "unsupported_file_type" => "文件格式不受支持",
-        "no_space" => "空间不足",
-        "too_large" => "文件或清单过大",
-        "expired" => "请求已过期",
-        "cancelled" => "已取消",
-        "mismatch" => "文件清单不匹配",
-        "saved_with_teardown_error" => "对方已保存，回执异常，请勿重复发送",
-        _ => "连接已中断",
+        "resume_unavailable" => "no_resume",
+        "interrupted" => "await_reconnect",
+        "unsupported_file_type" => "unsupported_file",
+        "io" => "io",
+        "hash" => "hash",
+        "length" => "length",
+        "no_space" => "no_space",
+        "too_large" => "too_large",
+        "expired" => "expired",
+        "cancelled" => "cancelled",
+        "mismatch" => "list_mismatch",
+        "saved_with_teardown_error" => "receipt_warning",
+        _ => "disconnected",
     }
 }
 
@@ -669,12 +689,12 @@ fn project(machine: &mut StateMachine<Exchange>, m: &mut Model, result: Result<(
         m.journal.phase(phase, active);
     }
     match state {
-        State::Idle { .. } | State::Draining { .. } => m.stage = "正在查找设备",
-        State::Preparing { .. } => m.stage = "正在准备文件",
-        State::AwaitingOffer {} => m.stage = "正在等待对方准备文件",
-        State::WaitingForData {} => m.stage = "正在等待接收",
-        State::Cancelling { .. } => m.stage = "正在取消",
-        State::Recovering {} => m.stage = "正在重新连接",
+        State::Idle { .. } | State::Draining { .. } => m.stage = "discovering",
+        State::Preparing { .. } => m.stage = "preparing",
+        State::AwaitingOffer {} => m.stage = "awaiting_files",
+        State::WaitingForData {} => m.stage = "awaiting_transfer",
+        State::Cancelling { .. } => m.stage = "cancelling",
+        State::Recovering {} => m.stage = "reconnecting",
         State::NeedsReview { message } => m.error = Some(message.clone()),
         State::Done { result: Err(error) } if !m.cancel && !m.stopping => {
             m.error = Some(error.clone());
@@ -759,7 +779,10 @@ impl ExchangeIo<'_> {
                 let message = offer.name.clone();
                 self.offer(m, machine, offer, message, 1)?;
             }
-            Some(Update::BatchOffer { summary, names }) => {
+            Some(Update::BatchOffer { mut summary, names }) => {
+                if names.len() > 1 {
+                    summary.name = format!("/batch/{}", names.len());
+                }
                 self.offer(m, machine, summary, preview(&names), names.len())?;
             }
             Some(Update::Waiting) => {
@@ -841,7 +864,7 @@ impl ExchangeIo<'_> {
                 let resumed = self.attempts > 0;
                 self.attempts = 0;
                 self.wire_id = None;
-                let item = self.files.get(self.sent).ok_or("文件清单已失效")?;
+                let item = self.files.get(self.sent).ok_or("list_expired")?;
                 m.sent(item, peer);
                 self.sent += 1;
                 if last {
@@ -862,7 +885,7 @@ impl ExchangeIo<'_> {
                 }
             }
             #[cfg(target_os = "android")]
-            Some(Update::Saved(_)) => return Err("收件位置不可用".into()),
+            Some(Update::Saved(_)) => return Err("no_destination".into()),
             #[cfg(windows)]
             Some(Update::Saved(path)) => {
                 if self.accept_receipt(machine) {
@@ -906,21 +929,7 @@ impl ExchangeIo<'_> {
         message: String,
         count: usize,
     ) -> Result<()> {
-        let automatic = m.preferences.get(self.id).is_some_and(|p| p.automatic);
-        let policy = if m.cancel
-            || m.stopping
-            || m.peers
-                .iter()
-                .any(|p| p["id"] == self.id && p["forgetPending"] == true)
-            || m.request.is_some()
-            || (cfg!(target_os = "android") && !m.foreground && !automatic)
-        {
-            OfferPolicy::Reject
-        } else if automatic {
-            OfferPolicy::Automatic
-        } else {
-            OfferPolicy::Manual
-        };
+        let policy = offer_policy(m, self.id);
         let action = dispatch(
             machine,
             Event::Offer {
@@ -1050,11 +1059,11 @@ impl ExchangeIo<'_> {
                 peer,
                 incoming,
                 match error.as_str() {
-                    "rejected" => "已拒绝",
-                    "cancelled" => "已取消",
-                    "outcome_unknown" => "保存结果未知",
-                    "saved_with_teardown_error" => "对方已保存，回执异常",
-                    _ => "未完成",
+                    "rejected" => "rejected",
+                    "cancelled" => "cancelled",
+                    "outcome_unknown" => "outcome_unknown",
+                    "saved_with_teardown_error" => "receipt_error",
+                    _ => "incomplete",
                 },
             );
         }
@@ -1065,7 +1074,7 @@ impl ExchangeIo<'_> {
         let event = match error.as_str() {
             "rejected" => {
                 if self.sent < self.files.len() {
-                    m.error = Some("对方已拒绝".into());
+                    m.error = Some("peer_declined".into());
                 }
                 m.prompt = None;
                 self.files.clear();
@@ -1081,6 +1090,34 @@ impl ExchangeIo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_blocks_automatic_receives_until_the_result_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::load_named(dir.path(), "device".into()).unwrap();
+        model
+            .preferences
+            .entry("peer".into())
+            .or_default()
+            .automatic = true;
+        assert!(matches!(
+            offer_policy(&model, "peer"),
+            OfferPolicy::Automatic
+        ));
+        model.request = Some(("peer".into(), true));
+        assert!(!model.set_installer_active(true));
+        model.request = None;
+        assert!(model.set_installer_active(true));
+        assert!(!model.set_installer_active(true));
+        model.set_foreground(false);
+        assert!(matches!(offer_policy(&model, "peer"), OfferPolicy::Reject));
+        assert!(model.set_installer_active(false));
+        assert!(!model.set_installer_active(true));
+        assert!(matches!(
+            offer_policy(&model, "peer"),
+            OfferPolicy::Automatic
+        ));
+    }
 
     #[test]
     fn final_receipt_keeps_session_open_without_consuming_the_next_send() {
@@ -1272,10 +1309,7 @@ mod tests {
     #[test]
     fn cancellation_preserves_the_direction_specific_warning_when_saving_is_uncertain() {
         let now = Instant::now();
-        for (incoming, message) in [
-            (true, "无法确认收件是否已保存，请检查收件记录和保存位置"),
-            (false, "未收到保存确认，请先核对对方收件记录"),
-        ] {
+        for (incoming, message) in [(true, "verify_inbox"), (false, "check_receipt")] {
             let temp = tempfile::tempdir().unwrap();
             let mut model = Model::load_named(temp.path(), "test".into()).unwrap();
             let mut machine = Exchange.state_machine();
@@ -1302,7 +1336,7 @@ mod tests {
             assert_eq!(model.error.as_deref(), Some(message));
             assert!(model.completion.is_none());
             assert!(matches!(machine.state(), State::NeedsReview { .. }));
-            assert_eq!(model.snapshot()["transfer"]["stage"], "正在关闭连接");
+            assert_eq!(model.snapshot()["transfer"]["stage"], "closing");
             assert_eq!(model.snapshot()["transfer"]["canCancel"], false);
         }
     }
@@ -1328,10 +1362,10 @@ mod tests {
         );
         project(&mut machine, &mut model, Ok(()));
         let view = model.snapshot();
-        assert_eq!(view["error"], "对方已保存，回执异常，请勿重复发送");
+        assert_eq!(view["error"], "receipt_warning");
         assert!(view["prompt"].is_null());
         assert!(view["transfer"]["active"].is_null());
-        assert_eq!(view["transfer"]["stage"], "正在关闭连接");
+        assert_eq!(view["transfer"]["stage"], "closing");
         assert_eq!(view["transfer"]["canCancel"], false);
     }
 

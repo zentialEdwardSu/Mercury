@@ -1,15 +1,20 @@
+import { useLanguage } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Icon } from './Icons'
+import { UpdatePanel } from './UpdatePanel'
+import type { LanguagePreference } from './i18n'
 import { Diagnostics } from './DiagnosticsPanel'
 
 type Operation = 'status' | 'grant' | 'settings' | 'radios' | 'firewall' | 'pickInbox' | 'resetInbox' | 'enableOpen' | 'disableOpen'
 type Info = { version: string; missing?: string[]; inbox?: string; customInbox?: boolean; openAfter?: boolean }
 
 export function Preferences({ android, close }: { android: boolean; close: () => void }) {
+  const { t, message, language, preference, change } = useLanguage()
   const [info, setInfo] = useState<Info>()
   const [problem, setProblem] = useState('')
-  const [part, setPart] = useState<'update' | 'log' | null>(null)
+  const [showLog, setShowLog] = useState(false)
+  const [savingLanguage, setSavingLanguage] = useState(false)
   const choosing = useRef(false)
   const revision = useRef(0)
   async function open(action: Operation) {
@@ -24,7 +29,7 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
       setProblem('')
     } catch (error) {
       if (ticket === revision.current) {
-        setProblem(choosing.current && typeof error === 'string' ? error : '无法读取应用信息或打开系统设置')
+        setProblem(choosing.current && typeof error === 'string' ? error : 'settings_failed')
       }
     } finally {
       if (ticket === revision.current) choosing.current = false
@@ -45,35 +50,44 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
   return (
     <section className="preferences">
       <div className="list-title">
-        <h1>应用设置</h1>
-        <button className="round" onClick={close} aria-label="关闭设置"><Icon name="remove" /></button>
+        <h1>{t('settings')}</h1>
+        <button className="round" onClick={close} aria-label={t('close_settings')}><Icon name="remove" /></button>
       </div>
-      <div className="pref-row"><span>版本</span><span className="measure">{info?.version ?? '—'}</span></div>
-      <button className="pref-row" aria-expanded={part === 'update'} onClick={() => setPart(part === 'update' ? null : 'update')}>
-        更新<span>手动更新 <Icon name="fold" /></span>
-      </button>
-      {part === 'update' && <div className="pref-detail">{android
-        ? '使用相同签名的新版 APK 覆盖安装。'
-        : '右键托盘图标，选择「退出 Mercury」，再解压并启动新版便携包。'}</div>}
+      <div className="pref-row"><span>{t('version')}</span><span className="measure">{info?.version ?? '—'}</span></div>
+      <label className="pref-row language-choice">
+        {t('language')}
+        <select value={preference} disabled={savingLanguage} onChange={async event => {
+          setSavingLanguage(true)
+          setProblem('')
+          try { await change(event.target.value as LanguagePreference) }
+          catch { setProblem('language_failed') }
+          finally { setSavingLanguage(false) }
+        }}>
+          <option value="system">{t('system')}</option>
+          <option value="en" lang="en">English</option>
+          <option value="zh-CN" lang="zh-CN">简体中文</option>
+        </select>
+      </label>
+      <UpdatePanel android={android} />
       {android ? <>
-        <button className="pref-row" onClick={() => void open('settings')}>应用权限
-          <span>{!info ? '—' : missing.length ? missing.join('、') : '已授权'}<Icon name="next" /></span>
+        <button className="pref-row" onClick={() => void open('settings')}>{t('permissions')}
+          <span>{!info ? '—' : missing.length ? missing.map(message).join(language === 'en' ? ', ' : '、') : t('granted')}<Icon name="next" /></span>
         </button>
-        {missing.length > 0 && <button className="grant" onClick={() => void open('grant')}>授予权限</button>}
+        {missing.length > 0 && <button className="grant" onClick={() => void open('grant')}>{t('grant')}</button>}
       </> : <>
         <button className="pref-row inbox" onClick={() => void open('pickInbox')} title={info?.inbox}>
-          保存位置<span>{info?.inbox ?? (info ? '重新选择' : '—')}<Icon name="next" /></span>
+          {t('inbox')}<span>{info?.inbox ?? (info ? t('choose_again') : '—')}<Icon name="next" /></span>
         </button>
-        {info?.customInbox && <button className="subtle reset-inbox" onClick={() => void open('resetInbox')}>恢复默认</button>}
+        {info?.customInbox && <button className="subtle reset-inbox" onClick={() => void open('resetInbox')}>{t('reset')}</button>}
         <button className="pref-row option" role="switch" aria-checked={!!info?.openAfter}
           disabled={!info} onClick={() => void open(info?.openAfter ? 'disableOpen' : 'enableOpen')}>
-          接收后打开文件夹<span />
+          {t('open_after')}<span />
         </button>
-        <button className="pref-row" onClick={() => void open('radios')}>无线设备权限<Icon name="next" /></button>
-        <button className="pref-row" onClick={() => void open('firewall')}>防火墙与网络保护<Icon name="next" /></button>
+        <button className="pref-row" onClick={() => void open('radios')}>{t('wireless_permissions')}<Icon name="next" /></button>
+        <button className="pref-row" onClick={() => void open('firewall')}>{t('firewall')}<Icon name="next" /></button>
       </>}
-      <Diagnostics expanded={part === 'log'} toggle={() => setPart(part === 'log' ? null : 'log')} />
-      {problem && <div role="alert" className="alert">{problem}</div>}
+      <Diagnostics expanded={showLog} toggle={() => setShowLog(!showLog)} />
+      {problem && <div role="alert" className="alert">{message(problem)}</div>}
     </section>
   )
 }

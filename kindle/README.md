@@ -4,6 +4,28 @@ Mercury lets you exchange reading documents with a phone or PC and send handwrit
 
 [Transfer screen](../docs/kindle-transfer.png) · [Document browser](../docs/kindle-files.png) · [Pairing keypad](../docs/kindle-keyboard.png)
 
+## Install from the Mercury KPM source
+
+Use [KPM 0.2.4](https://github.com/KindleModding/KPM) for `kindlehf` on the Scribe. Run these commands in a Kindle terminal with internet access. Add the [Mercury repository](https://github.com/zentialEdwardSu/Mercury/releases/latest/download/manifest.v2.json) once. If another repository also supplies `mercury`, resolve the conflict before installing.
+
+```sh
+/var/local/kmc/bin/kpm add-repo https://github.com/zentialEdwardSu/Mercury/releases/latest/download/manifest.v2.json
+/var/local/kmc/bin/kpm update
+/var/local/kmc/bin/kpm install mercury
+```
+
+Open **Mercury** in the Kindle library or run `/var/local/kmc/bin/kpm launch mercury`.
+
+## Language and updates
+
+In **Settings → Language**, choose **System**, **English** or **简体中文**. The default follows the reader's locale. Chinese locales use Simplified Chinese and other locales use English. Mercury saves the preference and refreshes the interface and floating share button immediately. Diagnostics and release notes are in English.
+
+To update, finish transfers and exports, disconnect, and tap **Settings → Check for updates**. The distribution build reads the latest KPM index and the tagged release's `CHANGELOG.md` over HTTPS. Read the notes, then choose **Install and restart**. Mercury checks the version and source again, refreshes the configured KPM indexes, and asks KPM to install the exact `mercury` package from the Mercury source. Other packages stay installed at their current versions. There is no background update check.
+
+The updater requires `/usr/bin/curl`, `sha256sum`, the stock KPM 0.2.4 paths and `/var/local/kmc/kindlehf/lib/libkpm.so`. It refuses unknown versions, missing subscriptions, conflicting package IDs, unrecognized installations and packages with dependencies. The install hook checks the downloaded archive against the digest from the index before replacing the program. As with other KPM packages, only use sources you trust. KPM runs installation scripts, and a checksum from the same source is not a separate signature.
+
+If installation fails, check the connection, source and available space. The upgrade hooks retain the previous application until the replacement is staged. Changed executables are backed up in `/pdata/.mercury.previous.*`. KPM can remove its own package registration before an installation fails. If the cover no longer launches, check `kpm list-repo`, confirm that the Mercury repository is the sole provider, then rerun the update and install commands above. Mercury never forces an uninstall. The matching uninstall hook preserves books, settings and pairings.
+
 ## Send and receive documents
 
 Open Mercury from the library and pair with a phone or PC using the six-digit code. Tap the input field to reopen the system keyboard. Swipe left or right to turn pages and pull down to refresh.
@@ -56,26 +78,19 @@ On Windows or Linux, install Python 3.11.4+, Rust nightly with the `armv7-unknow
 python build.py kindle
 ```
 
-Cargo builds the agent and exporter. [Zig](build.zig) builds the GTK UI, share overlay and Bluetooth helper using the same SDK checkout as Cargo. Packaging includes the [pinned JPEG XR decoder](jxr/README.md), checks the ARMv7 hard-float ABI, library requirements, GTK symbols, artwork and KPM scripts, then writes `target/mercury/mercury_<version>_kindlehf.kpkg`. For a coordinated release, use the [three-platform build](../README.md#build-all-three-packages-on-windows).
+Cargo builds the agent and exporter. [Zig](build.zig) builds the GTK UI, share overlay and Bluetooth helper using the same SDK checkout as Cargo. Packaging includes the [pinned JPEG XR decoder](jxr/README.md), checks the ARMv7 hard-float ABI, library requirements, GTK symbols, artwork and KPM scripts, then writes `target/mercury-dev/mercury-dev_0.0.1_kindlehf.kpkg`. Only the [distribution build](../docs/release.md) sets `MERCURY_DISTRIBUTION=1` and produces `target/mercury/mercury_<version>_kindlehf.kpkg`.
 
-On Linux, run `MERCURY_KPM_STAGE=target/mercury python3 -m unittest discover -s tests -p test_kpm.py` to check archive reproducibility and exercise the package hooks with a mock UI in a temporary directory.
+### Local builds
 
-## Installing and updating Mercury
-
-Copy the `.kpkg` to the Kindle. For a local package, KPM 0.2.4 expects an absolute `file://` URI. Replace the filename below with your build's package name.
+Copy a local package to the Kindle and install it with an absolute file URI.
 
 ```sh
-/var/local/kmc/bin/kpm install file:///tmp/mercury_1.1.14_kindlehf.kpkg
+/var/local/kmc/bin/kpm install file:///tmp/mercury-dev_0.0.1_kindlehf.kpkg
+/var/local/kmc/bin/kpm launch mercury-dev
 ```
 
-Launch Mercury from the Kindle library cover or run `/var/local/kmc/bin/kpm launch mercury`.
+**Mercury Dev** shows version `0.0.1-dev` and uses KPM version `[0, 0, 1]`. It has a separate library entry, program directory `/pdata/.mercury-dev`, state and IPC directory `/pdata/mercury-dev`, inbox `/mnt/us/documents/Mercury Dev` and export directory `/mnt/us/.mercury-dev`. Official updates are disabled. The floating share button defaults to off in Dev. Only one edition can own the share panel at a time. Disable the button in the other edition before enabling it.
 
-Wait for active transfers and exports to finish before updating. The installer accepts only the current Mercury file layout and its exact launcher. It leaves other applications, private profiles and custom library entries alone. If the package contents change, the installer stops the verified Mercury processes and retains the replaced files under `/pdata/.mercury.previous.*`.
+KPM records a `file://` installation without a repository and skips it during repository upgrades. An official package installed from a local file can still use the in-app updater after the official repository has been added. A successful update associates the installation with that repository.
 
-If KPM 0.2.4 fails to resolve dependencies during an update, back up `/pdata/mercury`, run `/var/local/kmc/bin/kpm uninstall mercury`, then install the local package. Uninstalling removes the Mercury program and its matching library launcher. It preserves private state in `/pdata/mercury` and books in `/mnt/us/documents/Mercury`.
-
-## Related Documentation
-
-- [Local IPC v1 specification](agent/IPC.md)
-- [KDF/KFX PDF exporter (`mercury-kfx`)](export/README.md)
-- [JPEG XR static ARMv7 decoder (`mercury-jxr`) and third-party licenses](jxr/README.md)
+On Linux, run `python3 -m unittest discover -s tests -p test_kpm.py` to exercise both sets of hooks with temporary storage and mock processes. Set `MERCURY_KPM_STAGE=target/mercury-dev` to additionally check the local package's reproducibility. Use `MERCURY_DISTRIBUTION=1 MERCURY_KPM_STAGE=target/mercury` for the distribution package.

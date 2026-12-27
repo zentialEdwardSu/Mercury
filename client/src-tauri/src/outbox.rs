@@ -45,7 +45,7 @@ pub fn remove(root: &Path, item: &Item) -> Result<()> {
         || item.path.parent() != Some(dir.as_path())
         || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
     {
-        return Err("待发文件位置无效".into());
+        return Err("outbox_invalid".into());
     }
     fs::remove_file(&item.path).map_err(err)?;
     let _ = fs::remove_dir(dir);
@@ -53,9 +53,9 @@ pub fn remove(root: &Path, item: &Item) -> Result<()> {
 }
 
 pub fn import(root: &Path, id: &str, name: &str, mut source: impl Read) -> Result<Item> {
-    let safe = mercury_core::book::canonical(name, false).map_err(|_| "文件名无效")?;
+    let safe = mercury_core::book::canonical(name, false).map_err(|_| "filename_invalid")?;
     if !valid_id(id) {
-        return Err("文件标识无效".into());
+        return Err("file_id_invalid".into());
     }
     let outbox = root.join("mercury-outbox");
     let scratch = tempfile::Builder::new()
@@ -139,11 +139,11 @@ pub fn consume_shares(root: &Path) -> Result<()> {
     // Keep the original ShareHub handoff until all moves are complete.
     // A repeated entry whose target already exists is idempotent.
     if retry {
-        return Err("部分分享文件导入失败".into());
+        return Err("share_import_failed".into());
     }
     fs::remove_file(manifest).map_err(err)?;
     if invalid {
-        return Err("部分分享文件无效或已丢失".into());
+        return Err("share_missing".into());
     }
     Ok(())
 }

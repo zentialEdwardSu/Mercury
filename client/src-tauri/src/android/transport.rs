@@ -56,7 +56,7 @@ pub(super) fn open(app: &AppHandle, ui: Shared) -> Result<AndroidSdk> {
     // access, identity I/O and adapter setup stay on the calling worker.
     let (tx, rx) = mpsc::sync_channel(1);
     app.get_webview_window("main")
-        .ok_or("主窗口缺失")?
+        .ok_or("window_missing")?
         .with_webview(move |view| {
             view.jni_handle().exec(move |env, activity, _| {
                 let _ = tx.send(AndroidContext::from_activity(env, activity));
@@ -96,7 +96,7 @@ impl Transport {
             && (!SERVICE.load(Ordering::Acquire) || round.runtime.paired_peers().is_empty())
         {
             if round.ui.lock().unwrap().request.is_some() {
-                return Err("请打开应用后重新发送".into());
+                return Err("send_foreground".into());
             }
             // Visibility and service callbacks wake discovery.
             let _ = changed.changed().await;
@@ -112,7 +112,7 @@ impl Transport {
                 .is_err()
                 && round.ui.lock().unwrap().request.is_some()
             {
-                return Err("没有可用的网络".into());
+                return Err("no_network".into());
             }
             return Ok(());
         }

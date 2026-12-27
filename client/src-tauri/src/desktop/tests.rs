@@ -24,8 +24,8 @@ fn receipts_follow_the_original_folder_and_refuse_modified_files() {
     assert!(m.received_action(&new_id, true).is_err());
     assert!(old.exists() && !new.exists());
     let restored = Model::load(root).unwrap();
-    assert_eq!(restored.history[0]["status"], "已删除");
-    assert_eq!(restored.history[1]["status"], "已接收");
+    assert_eq!(restored.history[0]["status"], "deleted");
+    assert_eq!(restored.history[1]["status"], "received");
 }
 
 #[test]
@@ -43,8 +43,8 @@ fn interrupted_delete_reconciles_only_missing_files() {
     drop(m);
     fs::write(root.join("replaced.txt"), b"new").unwrap();
     let m = Model::load(root).unwrap();
-    assert_eq!(m.history[1]["status"], "已删除");
-    assert_eq!(m.history[0]["status"], "已接收");
+    assert_eq!(m.history[1]["status"], "deleted");
+    assert_eq!(m.history[0]["status"], "received");
     assert_eq!(fs::read(root.join("replaced.txt")).unwrap(), b"new");
 }
 
@@ -118,8 +118,8 @@ fn legacy_history_is_ignored_and_sqlite_history_survives_restart() {
     fs::write(root.join("mercury-history.jsonl"),r#"{"direction":"Received","time":100,"size":33,"remote":"before","name":"a","result":"Saved"}"#).unwrap();
     let mut m = Model::load(root).unwrap();
     assert!(m.history.is_empty());
-    m.history("one.txt", 4, "手机", true, "已接收");
+    m.history("one.txt", 4, "手机", true, "received");
     let m = Model::load(root).unwrap();
     assert_eq!(m.history[0]["peer"], "手机");
-    assert_eq!(m.history[0]["status"], "已接收");
+    assert_eq!(m.history[0]["status"], "received");
 }

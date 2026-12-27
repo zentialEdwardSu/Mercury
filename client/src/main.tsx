@@ -1,3 +1,4 @@
+import { LanguageProvider, useLanguage } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { isTauri } from '@tauri-apps/api/core'
@@ -11,12 +12,17 @@ import { History } from './History'
 import { FileMark, Icon } from './Icons'
 import { WindowControls } from './WindowControls'
 import './style.css'
+import { useUpdateNotice } from './UpdatePanel'
 
-const pages = { send: '传输', devices: '设备', history: '记录' } as const
-const tabs = Object.keys(pages) as Page[]
+const productName = __MERCURY_DEV__ ? 'Mercury Dev' : 'Mercury'
+document.title = productName
+const tabs: Page[] = ['send', 'devices', 'history']
 type Editor = 'rename' | 'clear' | { peer: string } | null
 
 function App() {
+  const { t } = useLanguage()
+  const hasUpdate = useUpdateNotice()
+  const pages = { send: t('transfer'), devices: t('devices'), history: t('history') }
   const [page, setPage] = useState<Page>('send')
   const [editor, setEditor] = useState<Editor>(null)
   const [settings, setSettings] = useState(false)
@@ -46,7 +52,9 @@ function App() {
   const { snapshot, error, dispatch, dismiss, dragging, working } = useMercury(onUpdate)
   const transfer = snapshot?.transfer
   const receipt = transfer?.kind === 'completed' ? transfer.completion : null
-  const peers = visiblePeers(snapshot?.peers ?? [])
+  const peers = visiblePeers((snapshot?.peers ?? []).map(peer => peer.name ? peer : {
+    ...peer, name: peer.paired ? t('paired') + ' · ' + peer.id.slice(0, 6) : t('nearby'),
+  }))
   const selected = editor && typeof editor === 'object' ? peers.find(p => p.id === editor.peer) : null
   const prompt = snapshot?.prompt
   const busy = transfer?.kind === 'running'
@@ -88,7 +96,7 @@ function App() {
       <div className="stage">
         <FileMark />
         {error ? <Alert error={error} dismiss={dismiss} /> :
-          <progress aria-label="正在启动" />}
+          <progress aria-label={t('starting')} />}
       </div>
     )
     if (settings) return <Preferences android={snapshot.android} close={() => setSettings(false)} />
@@ -112,19 +120,21 @@ function App() {
   return (
     <div className={windows ? 'surface windows' : 'surface'}>
       <header data-tauri-drag-region={windows ? '' : undefined}>
-        <div className="word" aria-label="Mercury">Merc<em>ury</em></div>
+        <div className="word" aria-label={productName}>
+          Merc<em>ury</em>{__MERCURY_DEV__ && <small> Dev</small>}
+        </div>
         {snapshot && (
           <button className="self" disabled={busy} onClick={() => setEditor('rename')}
-            aria-label={'修改本机名称 ' + snapshot.name} title={snapshot.name}>
+            aria-label={t('rename') + ' ' + snapshot.name} title={snapshot.name}>
             <bdi className="truncate">{snapshot.name}</bdi><Icon name="rename" />
           </button>
         )}
         {snapshot && <button className="round preferences-toggle" onClick={() => setSettings(!settings)}
-          aria-label="应用设置" aria-pressed={settings}><Icon name="settings" /></button>}
+          aria-label={t('settings')} aria-pressed={settings}><Icon name="settings" />{hasUpdate && <span className="update-dot" />}</button>}
         {!overlay && windowControls}
       </header>
-      <main ref={work} aria-label={settings ? "应用设置" : pages[page]}>{display()}</main>
-      <nav aria-label="Mercury">
+      <main ref={work} aria-label={settings ? t('settings') : pages[page]}>{display()}</main>
+      <nav aria-label={productName}>
         {tabs.map(tab => (
           <button key={tab} aria-current={!settings && page === tab ? 'page' : undefined}
             onClick={() => { setSettings(false); setPage(tab) }} disabled={!snapshot}>
@@ -133,7 +143,7 @@ function App() {
         ))}
       </nav>
       {snapshot && !overlay && error && <Alert {...layer} />}
-      {dragging && <div className="dragging"><FileMark />添加文件</div>}
+      {dragging && <div className="dragging"><FileMark />{t('add')}</div>}
       {prompt ? <PromptDialog key={prompt.id + prompt.kind} prompt={prompt} {...layer} />
         : editor === 'rename' && snapshot ? <RenameDialog name={snapshot.name} {...layer} />
         : editor === 'clear' ? <ClearDialog {...layer} />
@@ -143,4 +153,4 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(<LanguageProvider><App /></LanguageProvider>)

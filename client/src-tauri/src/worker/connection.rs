@@ -274,7 +274,7 @@ pub(super) async fn serve(
                 round.cleanup_ok = link_result.is_ok() && discovery_result.is_ok();
                 Event::Closed(discovery_result.map_err(err).and_then(|()| {
                     link_result
-                        .map_err(|_| "请检查网络是否恢复".into())
+                        .map_err(|_| "check_network".into())
                         .and(result.clone())
                 }))
             }
@@ -304,7 +304,11 @@ impl Observed {
             let mut m = round.ui.lock().unwrap();
             let offline_at = rows(&mut m, round.runtime, &self.devices);
             // Closing to the tray can restart discovery while a send is queued.
-            if m.cancel || m.stopping || (m.restart && !matches!(m.request, Some((_, true)))) {
+            if m.cancel
+                || m.stopping
+                || m.installing
+                || (m.restart && !matches!(m.request, Some((_, true))))
+            {
                 return Event::Finished(Ok(()));
             }
             if let Some((id, sending)) = &m.request {
@@ -323,14 +327,14 @@ impl Observed {
                         || (*sending && key(&device) != *id)
                         || !original_route
                     {
-                        return Event::Finished(Err("请重新选择设备".into()));
+                        return Event::Finished(Err("reselect_device".into()));
                     }
                     *selected = Some(Selected {
                         device,
                         sending: *sending,
                     });
                     m.request.take();
-                    m.set_stage("正在连接");
+                    m.set_stage("connecting");
                     return Event::Selected {
                         confirm_pairing: false,
                     };
@@ -342,7 +346,7 @@ impl Observed {
                             .request_until
                             .get_or_insert(now + Duration::from_secs(8))
                 {
-                    return Event::Finished(Err("设备已离线".into()));
+                    return Event::Finished(Err("device_offline".into()));
                 }
             } else if m.reconnect.is_none()
                 && let Some(device) = self
@@ -368,9 +372,9 @@ impl Observed {
                 m.begin_operation();
                 m.journal.note(Code::Incoming);
                 m.stage = if confirm_pairing {
-                    "正在等待配对确认"
+                    "pair_wait"
                 } else {
-                    "正在连接"
+                    "connecting"
                 };
                 m.notify_view();
                 return Event::Selected { confirm_pairing };
@@ -391,7 +395,7 @@ impl Observed {
                     sending: false,
                 });
                 m.begin_operation();
-                m.set_stage("正在解除配对");
+                m.set_stage("unpairing");
                 return Event::Selected {
                     confirm_pairing: false,
                 };
@@ -405,7 +409,7 @@ impl Observed {
             event = picker.next_event() => match event {
                 Ok(event) => event,
                 Err(Error::Timeout) if self.request_until.is_some() => {
-                    return Event::Finished(Err("设备已离线".into()));
+                    return Event::Finished(Err("device_offline".into()));
                 }
                 Err(Error::Timeout) => return Event::Finished(Ok(())),
                 Err(error) => return discovery_failed(round, error),
@@ -453,8 +457,11 @@ fn discovery_failed(round: &Round<'_>, error: Error) -> Event {
 }
 
 async fn confirm_pairing(round: &Round<'_>, device: &Device) -> Event {
-    let name = device.display_name().unwrap_or("附近设备");
-    let prompt = json!({"kind":"confirm","message":format!("与 {name} 配对？")});
+    let message = device.display_name().map_or_else(
+        || "pair_nearby".to_owned(),
+        |name| format!("pair_with:{name}"),
+    );
+    let prompt = json!({"kind":"confirm","message":message});
     let model = round.ui.clone();
     let answer = tokio::task::spawn_blocking(move || {
         question(
@@ -486,14 +493,14 @@ async fn connect(
     let Selected { device, sending } = *selected;
     {
         let mut m = round.ui.lock().unwrap();
-        if m.cancel || m.stopping {
+        if m.cancel || m.stopping || m.installing {
             return Ok(None);
         }
         if matches!(device.authentication(), D1Authentication::Resume(pin) if m.forget.pending(pin))
         {
-            m.set_stage("正在解除配对");
+            m.set_stage("unpairing");
         } else {
-            m.set_stage("正在连接");
+            m.set_stage("connecting");
         }
         #[cfg(target_os = "android")]
         {
@@ -537,9 +544,9 @@ async fn connect(
             }
             #[cfg(target_os = "android")]
             if let Some(issue) = m.wifi_issue.take() {
-                return format!("{issue}\n{error}");
+                return format!("{issue}:{error}");
             }
-            format!("连接未成功，请重新选择设备\n{error}")
+            format!("connect_failed:{error}")
         }),
     }
 }
@@ -553,7 +560,7 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
         PathKind::DirectWifi => m.journal.note(Code::Direct),
         _ => {}
     }
-    m.set_stage("正在验证设备");
+    m.set_stage("verifying_device");
     let pin = link.info().peer_id;
     if matches!(device.authentication(), D1Authentication::Resume(expected) if expected != pin)
         || !round.runtime.is_pinned(pin)
@@ -561,12 +568,12 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
             .as_ref()
             .is_some_and(|retry| retry.id != hex::encode(pin) || link.info().path != PathKind::Lan)
     {
-        return Event::Finished(Err("设备身份已变更".into()));
+        return Event::Finished(Err("identity_changed".into()));
     }
     if m.prompt.take().is_some() {
         m.notify_view();
     }
-    if m.cancel || m.stopping {
+    if m.cancel || m.stopping || m.installing {
         return Event::Finished(Ok(()));
     }
     m.journal.note(
@@ -612,9 +619,9 @@ async fn open_session(
         session = opening => session.map_err(|error| {
             round.ui.lock().unwrap().journal.capture(Code::HandshakeFailed, "Session::start", &error);
             if queue.pending(link.info().peer_id) {
-                "解除配对尚未确认，请确保双方都已更新 Mercury 并保持在线".into()
+                "unpair_unconfirmed".into()
             } else {
-                "请检查对方的 Mercury 版本".into()
+                "check_version".into()
             }
         }),
     }

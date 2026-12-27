@@ -16,6 +16,15 @@ Send files directly between Windows, Android and Kindle Scribe. Move a PDF from 
 
 Windows and Android can exchange general files within local storage and operating system limits. Transfers to or from a Kindle require [supported reading documents](protocol/kindle-documents.md) between 1 byte and 1 GiB each. EPUB works between Windows and Android only.
 
+## Updates and language
+
+Download a matching build from [Mercury Releases](https://github.com/zentialEdwardSu/Mercury/releases/latest). All three platforms share a release number and the same English release notes.
+
+- **Windows x64 and Android ARM64** check for updates automatically. Open **Settings → Updates** to review the changes, download the package, then confirm installation. You can also disable automatic checks there. See [installation and recovery](client/README.md#updates-and-language).
+- **Kindle Scribe** uses the [Mercury KPM repository](https://github.com/zentialEdwardSu/Mercury/releases/latest/download/manifest.v2.json). Follow the [Kindle instructions](kindle/README.md) to subscribe. Check manually from settings and confirm the Mercury update.
+
+Each device follows its system language by default. Chinese locales select Simplified Chinese. Other locales select English. Choose **English**, **简体中文** or the system setting in the app. Diagnostic messages and release notes stay in English.
+
 ## Your first transfer
 
 Use [Mercury file protocol v3](protocol/README.md) on both devices. Update Windows, Android and Kindle together. The handshake rejects earlier versions.
@@ -37,11 +46,19 @@ python build.py android --arm64
 python build.py kindle
 ```
 
+These commands build **Mercury Dev** (`0.0.1-dev`), including optimized builds. You can install it alongside Mercury. It has its own settings, pairings and default inbox, and does not subscribe to production updates.
+
+| Local target | Development package | Installed identity |
+| --- | --- | --- |
+| Windows | `Mercury-Dev-Windows-x64-0.0.1-dev.zip` | `Mercury-Dev.exe` and a Mercury Dev shortcut |
+| Android | `Mercury-Dev-Android-{universal,arm64}-0.0.1-dev.apk` | `io.peerconnection.mercury.dev` |
+| Kindle | `mercury-dev_0.0.1_kindlehf.kpkg` | `mercury-dev` with numeric KPM version `[0, 0, 1]` |
+
 Use `python build.py --help` for the full list of targets. Add `--offline` once dependencies are cached.
 
 ### Build all three packages on Windows
 
-Install both sets of prerequisites. Supply a three-part version to the release command.
+Install both sets of prerequisites. Follow the [release guide](docs/release.md) to configure a permanent Android signing key and certificate fingerprint. The dry run only checks version edits.
 
 ```powershell
 python build.py release 1.1.14 --dry-run
@@ -57,7 +74,9 @@ The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Z
 }
 ```
 
-After all builds pass, `dist/1.1.14/` contains the Windows x64 ZIP, Android ARM64 APK, Kindle HF KPM package, a combined ZIP and `SHA256SUMS.txt`. Android uses the optimized `--arm64` build signed with the local debug key. Keep the same key for upgrades. The script verifies the executable version, APK version and signature, and Kindle manifest. It does not deploy or publish packages.
+After all builds pass, `dist/1.1.14/` contains the Windows x64 ZIP, signed Android ARM64 APK, Kindle HF KPM package, combined ZIP, KPM repository index and `SHA256SUMS.txt`. The local command verifies the executable version, APK version and signing certificate, and Kindle manifest. It leaves publication to the tag workflow.
+
+GitHub Actions runs linters on branch pushes. A stable tag such as `v1.2.0` builds all three packages, generates English release notes with git-cliff and publishes a single verified GitHub Release. See [release setup and troubleshooting](docs/release.md).
 
 By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.1.14-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
 

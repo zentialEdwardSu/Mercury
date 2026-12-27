@@ -10,7 +10,11 @@ use tokio::{
 };
 
 #[cfg(not(test))]
-const PROGRAM: &str = "/pdata/.mercury/mercury-share";
+const PROGRAM: &str = if super::DISTRIBUTION {
+    "/pdata/.mercury/mercury-share"
+} else {
+    "/pdata/.mercury-dev/mercury-share"
+};
 #[cfg(test)]
 const PROGRAM: &str = "./mock-overlay";
 
@@ -21,7 +25,7 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
-    fn start(&mut self, program: &str) -> io::Result<()> {
+    fn start(&mut self, program: &str, locale: &str) -> io::Result<()> {
         if self.child.is_some() {
             return Ok(());
         }
@@ -29,6 +33,7 @@ impl Overlay {
         let mut cmd = Command::new(program);
         cmd.arg("--managed")
             .env("DISPLAY", ":0")
+            .env("MERCURY_LOCALE", locale)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -116,17 +121,17 @@ impl App {
             Some(value) => value,
             None => match store::overlay_enabled() {
                 Ok(value) => value,
-                Err(_) => return self.overlay_state(Some("无法读取悬浮按钮设置")).await,
+                Err(_) => return self.overlay_state(Some("overlay_read")).await,
             },
         };
-        if enable && self.overlay.start(PROGRAM).is_err() {
-            return self.overlay_state(Some("悬浮按钮启动失败")).await;
+        if enable && self.overlay.start(PROGRAM, self.locale).is_err() {
+            return self.overlay_state(Some("overlay_start")).await;
         }
         if preference.is_some() && store::set_overlay(enable).is_err() {
             if enable && self.overlay.deadline.is_some() {
                 self.overlay.stop().await;
             }
-            return self.overlay_state(Some("无法保存悬浮按钮设置")).await;
+            return self.overlay_state(Some("overlay_write")).await;
         }
         if !enable {
             self.overlay.stop().await;
@@ -140,7 +145,7 @@ impl App {
             self.overlay_state(None).await
         } else {
             self.overlay.stop().await;
-            self.overlay_state(Some("悬浮按钮已停止")).await
+            self.overlay_state(Some("overlay_stopped")).await
         }
     }
 }
@@ -162,20 +167,20 @@ mod tests {
         fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
         let mut overlay = Overlay::default();
         let exe = mock.to_str().unwrap();
-        overlay.start(exe).unwrap();
+        overlay.start(exe, "en").unwrap();
         assert!(overlay.next().await);
         overlay.mark_ready();
         let id = overlay.child.as_ref().unwrap().id().unwrap();
-        overlay.start(exe).unwrap();
+        overlay.start(exe, "en").unwrap();
         assert_eq!(overlay.child.as_ref().unwrap().id(), Some(id));
         overlay.stop().await;
         assert!(overlay.child.is_none() && overlay.deadline.is_none());
         assert!(!std::path::Path::new(&format!("/proc/{id}")).exists());
         fs::write(&mock, "#!/bin/sh\nexit 3\n").unwrap();
-        overlay.start(exe).unwrap();
+        overlay.start(exe, "en").unwrap();
         assert!(!overlay.next().await);
         overlay.stop().await;
         fs::remove_file(&mock).unwrap();
-        assert!(overlay.start(exe).is_err());
+        assert!(overlay.start(exe, "en").is_err());
     }
 }

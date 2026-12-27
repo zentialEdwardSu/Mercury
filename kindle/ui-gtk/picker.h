@@ -1,6 +1,6 @@
 #pragma once
 #ifndef PREVIEW_ROOT
-#define PREVIEW_ROOT "/pdata/mercury"
+#define PREVIEW_ROOT APP_STATE
 #endif
 
 // Page numbers in the interface start at 1. Both the grid and mask use
@@ -26,7 +26,7 @@ static void page_caption(void) {
   char caption[100];
   unsigned count = picker.saved.count;
   if (count && count < u.export_pages) {
-    snprintf(caption, sizeof caption, "发送所选 %u 页", count);
+    snprintf(caption, sizeof caption, T(send_selected), count);
     if (count <= 3) {
       char numbers[60] = "";
       for (unsigned i = 0; i < u.export_pages; i++)
@@ -35,17 +35,17 @@ static void page_caption(void) {
           snprintf(numbers + n, sizeof numbers - n, "%s%u", n ? "、" : "",
                    i + 1);
         }
-      snprintf(picker.range, sizeof picker.range, "第 %s 页", numbers);
+      snprintf(picker.range, sizeof picker.range, T(page_list), numbers);
     } else {
-      snprintf(picker.range, sizeof picker.range, "已选 %u / %llu 页", count,
+      snprintf(picker.range, sizeof picker.range, T(selected_of), count,
                u.export_pages);
     }
   } else {
-    snprintf(caption, sizeof caption, "发送全部 %llu 页", u.export_pages);
-    snprintf(picker.range, sizeof picker.range, "全部 %llu 页", u.export_pages);
+    snprintf(caption, sizeof caption, T(send_all), u.export_pages);
+    snprintf(picker.range, sizeof picker.range, T(all_pages), u.export_pages);
   }
-  setlabel(u.primary, !u.export_pending ? "选择文件"
-                      : u.export_book   ? "整本带标注"
+  setlabel(u.primary, !u.export_pending ? T(choose_files)
+                      : u.export_book   ? T(book)
                                         : caption);
   redraw(picker.open);
 }
@@ -84,12 +84,12 @@ static void picker_preview(const Packet *p) {
 static void picker_controls(void) {
   char label[80];
   if (picker.draft.count)
-    snprintf(label, sizeof label, "已选 %u 页", picker.draft.count);
+    snprintf(label, sizeof label, T(selected_count), picker.draft.count);
   else
-    strcpy(label, "选择页面");
+    strcpy(label, T(choose_pages));
   setlabel(picker.title, label);
   setlabel(picker.all,
-           picker.draft.count == u.export_pages ? "取消全选" : "全选");
+           picker.draft.count == u.export_pages ? T(deselect) : T(select_all));
   sensitive(picker.ok, picker.draft.count > 0);
   redraw(picker.ok);
 }
@@ -101,9 +101,9 @@ static void picker_turn(unsigned start) {
     end = (unsigned)u.export_pages;
   char position[80];
   if (start + 1 == end)
-    snprintf(position, sizeof position, "%u / %llu 页", end, u.export_pages);
+    snprintf(position, sizeof position, T(page_position), end, u.export_pages);
   else
-    snprintf(position, sizeof position, "%u–%u / %llu 页", start + 1, end,
+    snprintf(position, sizeof position, T(page_span), start + 1, end,
              u.export_pages);
   setlabel(picker.position, position);
   picker.loading = command("preview_pages", ",\"first\":%u,\"serial\":%llu",
@@ -111,7 +111,7 @@ static void picker_turn(unsigned start) {
   for (unsigned i = 0; i < PAGE_TILES; i++) {
     char label[48] = "";
     if (start + i < end)
-      snprintf(label, sizeof label, "第 %u 页", start + i + 1);
+      snprintf(label, sizeof label, T(page), start + i + 1);
     setlabel(picker.tiles[i], label);
     sensitive(picker.tiles[i], start + i < end);
     redraw(picker.tiles[i]);
@@ -210,7 +210,7 @@ static gboolean paint_tile(W *widget, void *event, void *data) {
       c.restore(cr);
     } else {
       c.set_source_rgb(cr, 0.45, 0.45, 0.45);
-      text_at(cr, widget, picker.loading ? "加载中…" : "暂无预览", x + w / 2,
+      text_at(cr, widget, picker.loading ? T(loading) : T(no_preview), x + w / 2,
               y + h / 2, (int)w - 12, 1);
     }
     double edge = selected ? 0 : 0.58;
@@ -233,19 +233,19 @@ static void picker_screen(W *root) {
   W *v = picker.view = g.gtk_vbox_new(0, 4);
   pack(root, v, 1);
   W *top = grid(v, 1, 8, 0);
-  button(top, 0, 0, "返回", PAGE_BACK);
-  picker.mode = button(top, 0, 1, "选择", PAGE_MODE);
-  picker.all = button(top, 0, 2, "全选", PAGE_ALL);
-  picker.title = g.gtk_label_new("选择页面");
+  button(top, 0, 0, TXT_back, PAGE_BACK);
+  picker.mode = button(top, 0, 1, TXT_select, PAGE_MODE);
+  picker.all = button(top, 0, 2, TXT_select_all, PAGE_ALL);
+  picker.title = bind_text(g.gtk_label_new(T(choose_pages)), TXT_choose_pages);
   g.gtk_widget_set_name(picker.title, "section-title");
   g.gtk_table_attach_defaults((GtkTable *)top, picker.title, 3, 5, 0, 1);
-  picker.ok = button(top, 0, 7, "确定", PAGE_OK);
+  picker.ok = button(top, 0, 7, TXT_ok, PAGE_OK);
   rule(v);
   W *tiles = grid(v, 3, 3, 1);
   for (int i = 0; i < PAGE_TILES; i++) {
-    picker.tiles[i] = button(tiles, i / 3, i % 3, "", PAGE_TILE + i);
+    picker.tiles[i] = button(tiles, i / 3, i % 3, TXT_empty, PAGE_TILE + i);
     g.gtk_widget_set_name(picker.tiles[i], "mercury-status");
   }
-  picker.position = label(v, "", 0);
+  picker.position = label(v, TXT_empty, 0);
   g.gtk_widget_set_name(picker.position, "mercury-status");
 }

@@ -1,7 +1,9 @@
-"""Build a versioned Mercury Windows ZIP, local ARM64 APK and Kindle KPM package."""
+"""Build, sign and verify a coordinated Mercury release."""
 
 import argparse
+import base64
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -16,6 +18,8 @@ import zipfile
 
 from . import client, kindle
 from .common import ROOT, android_sdk, app_config, zig_tool
+
+REPOSITORY = "zentialEdwardSu/Mercury"
 
 
 def version_arg(value):
@@ -80,67 +84,149 @@ def versioned_sources(edits, keep):
                 print(f"Warning: preserving concurrent edits to {path}", file=sys.stderr)
 
 
-def check_apk(apk, sdk, version):
-    tools = sorted((sdk / "build-tools").glob("*/aapt2.exe"),
-                   key=lambda p: tuple(map(int, re.findall(r"\d+", p.parent.name))))
-    if not tools:
-        raise ValueError(f"Android SDK build-tools missing in {sdk}")
-    aapt = tools[-1]
-    info = subprocess.check_output([aapt, "dump", "badging", apk], encoding="utf-8")
-    package = re.search(r"^package: (.*)$", info, re.M)
+@dataclass(frozen=True, repr=False)
+class AndroidKey:
+    keystore: bytes
+    alias: str
+    store_password: str
+    key_password: str
+    fingerprint: str
+
+    @classmethod
+    def take(cls):
+        # Never pass signing credentials to npm, Gradle, Cargo or their subprocesses.
+        def required(name):
+            value = os.environ.pop("MERCURY_ANDROID_" + name, "")
+            if not value:
+                raise ValueError(f"Missing MERCURY_ANDROID_{name} (see docs/release.md)")
+            return value
+
+        fingerprint = required("CERT_SHA256").lower().replace(":", "")
+        if not re.fullmatch("[0-9a-f]{64}", fingerprint):
+            raise ValueError("Expected a SHA-256 fingerprint for the Android signing certificate")
+        return cls(base64.b64decode(required("KEYSTORE_BASE64"), validate=True),
+                   required("KEY_ALIAS"), required("STORE_PASSWORD"), required("KEY_PASSWORD"),
+                   fingerprint)
+
+
+def sign_apk(unsigned, apk, sdk, key):
+    with tempfile.TemporaryDirectory() as temp:
+        store = Path(temp) / "release.keystore"
+        store.write_bytes(key.keystore)
+        subprocess.run([
+            "java", "-jar", client.android_tools(sdk) / "lib/apksigner.jar", "sign",
+            "--ks", store, "--ks-key-alias", key.alias,
+            "--ks-pass", "env:STORE_PASSWORD", "--key-pass", "env:KEY_PASSWORD",
+            "--v4-signing-enabled", "false", "--out", apk, unsigned,
+        ], check=True, env=dict(os.environ, STORE_PASSWORD=key.store_password, KEY_PASSWORD=key.key_password))
+
+
+def check_apk(apk, sdk, version, fingerprint):
+    info = client.check_apk_identity(apk, sdk, version=version, code=android_code(version), distribution=True)
     identifier = app_config()["identifier"]
-    expected = (f"name='{identifier}'", f"versionName='{version}'",
-                f"versionCode='{android_code(version)}'")
-    if not package or not all(field in package[1] for field in expected):
-        raise ValueError(f"Expected Mercury {version} in {apk}")
     if "native-code: 'arm64-v8a'" not in info.splitlines() or "application-debuggable" in info:
         raise ValueError("Expected an optimized ARM64 APK")
     with zipfile.ZipFile(apk) as archive:
         library = archive.read("lib/arm64-v8a/libmercury_lib.so")
     prefix = "Java_" + identifier.replace(".", "_") + "_"
-    for callback in ("DirectWatch_lost", "MainActivity_shareReady", "MercuryService_running",
+    for callback in ("DirectWatch_lost", "MainActivity_shareReady", "MainActivity_installerActive", "MercuryService_running",
                      "MercuryService_working", "MercuryPlugin_visibility"):
         if (prefix + callback).encode() + b"\0" not in library:
             raise ValueError(f"Missing Android JNI callback {prefix}{callback}")
-    subprocess.run(["java", "-jar", aapt.parent / "lib/apksigner.jar", "verify", apk], check=True)
+    certificates = subprocess.run(
+        ["java", "-jar", client.android_tools(sdk) / "lib/apksigner.jar", "verify", "--print-certs", apk],
+        check=True, stdout=subprocess.PIPE, encoding="utf-8",
+    ).stdout
+    digests = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]+)$", certificates, re.M)
+    if digests != [fingerprint] or "CN=Android Debug" in certificates:
+        raise ValueError("Unexpected Android signing certificate or Android debug key")
 
 
 def check_kindle(package, version):
     with tarfile.open(package, "r:gz") as archive:
         manifest = json.load(archive.extractfile("manifest.json"))
-    if manifest["id"] != "mercury" or manifest["version"] != list(map(int, version.split("."))):
+    if (manifest["id"] != "mercury" or manifest["supported_platforms"] != ["kindlehf"] or
+            manifest["version"] != list(map(int, version.split(".")))):
         raise ValueError(f"Expected Mercury {version} in {package}")
+    return manifest
+
+
+def sha256(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def kpm_index(package, version):
+    manifest = check_kindle(package, version)
+    entry = {field: manifest[field] for field in ("name", "author", "description")}
+    artifact = {field: manifest[field] for field in ("version", "dependencies", "supported_platforms")}
+    artifact.update(url=f"https://github.com/{REPOSITORY}/releases/download/v{version}/{package.name}",
+                    sha256=sha256(package))
+    entry["artifacts"] = [artifact]
+    return {
+        "manifest_version": 2, "id": "mercury", "name": "Mercury",
+        "description": "Mercury releases for Kindle Scribe",
+        "packages": {"mercury": entry},
+    }
+
+
+def write_checksums(stage):
+    sums = stage / "SHA256SUMS.txt"
+    with sums.open("w", encoding="ascii", newline="\n") as handle:
+        for path in sorted(stage.iterdir()):
+            if path != sums:
+                handle.write(f"{sha256(path)}  {path.name}\n")
 
 
 def bundle(stage, version):
-    packages = sorted(stage.iterdir())
+    package = stage / f"mercury_{version}_kindlehf.kpkg"
+    packages = (stage / f"Mercury-Windows-x64-{version}.zip",
+                stage / f"Mercury-Android-arm64-{version}.apk", package)
+    index = kpm_index(package, version)
+    (stage / "manifest.v2.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
     combined = stage / f"Mercury-{version}-All.zip"
     with zipfile.ZipFile(combined, "w") as archive:
         for package in packages:
             archive.write(package, package.name)
-    with (stage / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as sums:
-        for path in [*packages, combined]:
-            with path.open("rb") as handle:
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
-            sums.write(f"{digest}  {path.name}\n")
+    write_checksums(stage)
+
+
+def prepare(stage, sdk, zig, offline):
+    previous = os.environ.get("MERCURY_DISTRIBUTION")
+    os.environ["MERCURY_DISTRIBUTION"] = "1"
+    try:
+        windows = client.windows(offline=offline)
+        shutil.copyfile(windows, stage / windows.name)
+        unsigned = client.android(sdk, arm64=True, offline=offline)
+        shutil.copyfile(unsigned, stage / "unsigned.apk")
+        package = kindle.build(zig, offline=offline)
+        shutil.copyfile(package, stage / package.name)
+    finally:
+        if previous is None:
+            os.environ.pop("MERCURY_DISTRIBUTION", None)
+        else:
+            os.environ["MERCURY_DISTRIBUTION"] = previous
+
+
+def finish(stage, version, sdk, key):
+    apk = stage / f"Mercury-Android-arm64-{version}.apk"
+    unsigned = stage / "unsigned.apk"
+    sign_apk(unsigned, apk, sdk, key)
+    check_apk(apk, sdk, version, key.fingerprint)
+    unsigned.unlink()
+    bundle(stage, version)
 
 
 def build(stage, version, sdk, zig, offline):
-    windows = client.windows(offline=offline)
-    shutil.copyfile(windows, stage / windows.name)
-    apk = stage / f"Mercury-Android-arm64-{version}-local.apk"
-    shutil.copyfile(client.android(sdk, arm64=True, offline=offline), apk)
-    check_apk(apk, sdk, version)
-    package = kindle.build(zig, offline=offline)
-    shutil.copyfile(package, stage / package.name)
-    check_kindle(stage / package.name, version)
-    bundle(stage, version)
+    key = AndroidKey.take()
+    prepare(stage, sdk, zig, offline)
+    finish(stage, version, sdk, key)
 
 
 def release(args):
     version = args.version
     output = args.out.resolve() if args.out else ROOT / "dist" / version
-    print(f"Mercury {version} | Windows x64, Android ARM64 (local key), Kindle HF -> {output}", flush=True)
+    print(f"Mercury {version} | Windows x64, Android ARM64, Kindle HF -> {output}", flush=True)
     if args.dry_run:
         for path in version_edits(ROOT, version):
             print(f"  update {path.relative_to(ROOT)}")

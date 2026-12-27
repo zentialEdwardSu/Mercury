@@ -66,6 +66,13 @@ impl Drop for Pin {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Hello {},
+    Language {
+        language: crate::preferences::Language,
+    },
+    CheckUpdate {},
+    InstallUpdate {
+        version: String,
+    },
     Services {
         service: Service,
         enabled: bool,

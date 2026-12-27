@@ -1,19 +1,21 @@
 #!/bin/sh
 # Shared KPM layout and ownership checks. Sourced by each lifecycle entry point.
-app=/pdata/.mercury
-state=/pdata/mercury
+package=mercury
+title='Mercury'
+app=/pdata/.$package
+state=/pdata/$package
 documents=/mnt/us/documents
-shortcut=$documents/Mercury.sh
-marker=mercury/kindlehf
+shortcut="$documents/$title.sh"
+marker=$package/kindlehf
 binaries="mercury-agent mercury-ui mercury-ble mercury-kfx mercury-jxr mercury-share"
 resources="icon.png LICENSE.jxrlib LICENSE.musl LICENSE.zig"
 payload="$binaries $resources"
-install_lock=/pdata/.mercury.install-lock
+install_lock=/pdata/.$package.install-lock
 lock=$app/.launch-lock
 service_record=$state/service.pid
 service_socket=$state/mercury.sock
 
-fail() { printf '%s\n' "mercury: $*" >&2; exit 1; }
+fail() { printf '%s\n' "$package: $*" >&2; exit 1; }
 
 plain_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
 plain_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
@@ -23,15 +25,25 @@ owned() {
 }
 
 launcher() {
-    printf '%s\n' '#!/bin/sh' '# Name: Mercury' '# Author: Mercury'
+    printf '%s\n' '#!/bin/sh' "# Name: $title" '# Author: Mercury'
     printf '%s' '# Icon: data:image/png;base64,'
     base64 -w 0 "$source_dir/launcher.png" || return 1
-    printf '\n%s\n%s\n' '# DontUseFBInk' 'exec /var/local/kmc/bin/kpm launch mercury'
+    printf '\n%s\n%s\n' '# DontUseFBInk' "exec /var/local/kmc/bin/kpm launch $package"
 }
 
 own_shortcut() {
     plain_file "$source_dir/launcher.png" && [ -s "$source_dir/launcher.png" ] &&
         plain_file "$shortcut" && launcher | cmp -s - "$shortcut"
+}
+
+# Only in-app installs carry a digest from the independently fetched index.
+verify_download() {
+    [ -n "${MERCURY_UPDATE_SHA256:-}" ] || return 0
+    case "${MERCURY_UPDATE_VERSION:-}" in ''|*[!0-9.]*) fail 'invalid update version';; esac
+    archive="/mnt/us/kmc/kpm/packages/tmp/${package}_${MERCURY_UPDATE_VERSION}_kindlehf.kpkg"
+    plain_file "$archive" || fail 'KPM archive is missing'
+    digest=$(sha256sum "$archive") || fail 'cannot verify the KPM archive'
+    [ "${digest%% *}" = "$MERCURY_UPDATE_SHA256" ] || fail 'unexpected KPM package digest'
 }
 
 safe_pid() {
@@ -53,7 +65,7 @@ stop_service() {
     old=$(cat "$service_record")
     safe_pid "$old" || fail 'service PID record is invalid'
     if pid=$(service_pid); then
-        kill -TERM "$pid" || fail 'could not stop Mercury service'
+        kill "-${1:-TERM}" "$pid" || fail 'could not stop Mercury service'
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             [ "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" != "$app/mercury-agent" ] && break
             sleep 1
@@ -70,7 +82,11 @@ stop_service() {
 
 stop_ui() {
     if [ -e "$lock" ] || [ -L "$lock" ]; then
-        pid=$(ui_pid) || fail 'existing launch lock could not be verified'
+        if ! pid=$(ui_pid); then
+            sleep 1
+            [ ! -e "$lock" ] && [ ! -L "$lock" ] && return 0
+            fail 'existing launch lock could not be verified'
+        fi
         kill -TERM "$pid"
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             [ -e "$lock" ] || break

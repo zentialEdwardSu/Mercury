@@ -10,6 +10,8 @@ pub(crate) mod diagnostics;
 #[cfg(any(target_os = "android", test))]
 #[path = "outbox.rs"]
 mod outbox;
+#[path = "updater/mod.rs"]
+pub(crate) mod updater;
 #[path = "worker.rs"]
 mod worker;
 use diagnostics::{Code, Journal, Metrics};
@@ -114,12 +116,12 @@ impl Item {
     fn new(path: PathBuf) -> Result<Self> {
         let meta = path.metadata().map_err(err)?;
         if !meta.is_file() || !path.is_absolute() {
-            return Err("请选择本地文件".into());
+            return Err("select_local".into());
         }
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or("文件名无效")?
+            .ok_or("filename_invalid")?
             .to_owned();
         Ok(Self {
             id: id(),
@@ -170,6 +172,8 @@ struct Model {
     last_seen: BTreeMap<String, std::time::Instant>,
     peers: Vec<Value>,
     stopping: bool,
+    installing: bool,
+    exporting_log: bool,
     foreground: bool,
     #[cfg(windows)]
     in_tray: bool,
@@ -206,7 +210,7 @@ impl Model {
     fn load_named(root: &Path, fallback: String) -> io::Result<Self> {
         let db = SqliteStore::open(root)?;
         #[cfg(windows)]
-        db.reconcile_deletions("已删除", |location| {
+        db.reconcile_deletions("deleted", |location| {
             mercury_core::database::file_exists(Path::new(location))
         })?;
         let mut draft = persistence::draft(&db, fallback)?;
@@ -227,6 +231,8 @@ impl Model {
             preferences: db.devices()?,
             forget: mercury_core::ForgetQueue::with_store(Arc::new(db.clone()))?,
             stopping: false,
+            installing: false,
+            exporting_log: false,
             foreground: true,
             #[cfg(windows)]
             in_tray: false,
@@ -234,7 +240,7 @@ impl Model {
             attention: None,
             #[cfg(windows)]
             open_after: db.get("open_after")?.unwrap_or(false),
-            stage: "正在查找设备",
+            stage: "discovering",
             last_seen: BTreeMap::new(),
             peers: vec![],
             restart: false,
@@ -273,7 +279,7 @@ impl Model {
     }
     fn sent(&mut self, item: &Item, peer: &str) {
         let receipt = json!({"id":id(),"time":millis(),"name":item.name,"size":item.size,
-            "peer":peer,"incoming":false,"status":"已发送"});
+            "peer":peer,"incoming":false,"status":"sent"});
         let saved = persistence::append(
             &self.db,
             &receipt,
@@ -290,9 +296,9 @@ impl Model {
             self.journal.note(Code::QueueFailed);
             self.error = Some(
                 if fallback.is_err() {
-                    "文件已发送，回执未保存，请勿重复发送"
+                    "receipt_lost"
                 } else {
-                    "文件已发送，无法更新待发清单"
+                    "sent_queue_error"
                 }
                 .into(),
             );
@@ -300,21 +306,21 @@ impl Model {
             #[cfg(target_os = "android")]
             if outbox::finish_cleanup(&self.db, &self.root, item).is_err() {
                 self.journal.note(Code::QueueFailed);
-                self.error = Some("文件已发送，待清理本地副本".into());
+                self.error = Some("sent_cleanup".into());
             }
         }
         self.remember(receipt);
     }
     fn published(&mut self, p: mercury_core::Publication, peer: &str) {
         self.append(json!({"id":id(),"time":millis(),"name":p.name,"size":p.size,
-            "peer":peer,"incoming":true,"status":"已接收","uri":p.uri,"deletable":true,"shareable":true}));
+            "peer":peer,"incoming":true,"status":"received","uri":p.uri,"deletable":true,"shareable":true}));
     }
     fn mark_deleted(&mut self, target: &str) -> Result<()> {
         let item = self
             .history
             .iter_mut()
             .find(|r| r["id"] == target && r["incoming"] == true)
-            .ok_or("收件记录不存在")?;
+            .ok_or("receipt_missing")?;
         persistence::mark_deleted(&self.db, target).map_err(err)?;
         if let Some(record) = item.as_object_mut() {
             record.remove("stamp");
@@ -322,7 +328,7 @@ impl Model {
             record.remove("shareable");
         }
         item["deletable"] = false.into();
-        item["status"] = "已删除".into();
+        item["status"] = "deleted".into();
         Ok(())
     }
     fn complete_transfer(&mut self, name: &str, peer: &str, incoming: bool, count: usize) {
@@ -338,7 +344,7 @@ impl Model {
             },
         );
         let name = if count > 1 {
-            format!("{count} 个文件")
+            format!("/batch/{count}")
         } else {
             name.into()
         };
@@ -347,18 +353,18 @@ impl Model {
     fn append(&mut self, value: Value) {
         if persistence::append(&self.db, &value, None).is_err() {
             self.journal.note(Code::History);
-            self.error = Some("无法保存记录".into());
+            self.error = Some("history_failed".into());
         }
         self.remember(value);
     }
     fn remember(&mut self, value: Value) {
         let code = match value["status"].as_str() {
-            Some("已发送") => Code::Sent,
-            Some("已接收") => Code::Saved,
-            Some("已取消") => Code::Cancelled,
-            Some("已拒绝") => Code::Rejected,
-            Some("保存结果未知") => Code::Unknown,
-            Some("对方已保存，回执异常") => Code::Teardown,
+            Some("sent") => Code::Sent,
+            Some("received") => Code::Saved,
+            Some("cancelled") => Code::Cancelled,
+            Some("rejected") => Code::Rejected,
+            Some("outcome_unknown") => Code::Unknown,
+            Some("receipt_error") => Code::Teardown,
             _ => Code::Failed,
         };
         let mut metrics = self
@@ -436,7 +442,7 @@ impl Model {
         if self.busy && !self.closing && self.request.is_none() && self.reconnect.is_none() {
             self.closing = true;
             self.journal.note(Code::Closing);
-            self.stage = "正在关闭连接";
+            self.stage = "closing";
             self.prompt_generation += 1;
             self.prompt = None;
             self.response = None;
@@ -449,6 +455,20 @@ impl Model {
     fn wake(&self) {
         self.changed.send_replace(());
         self.wake_blocking.notify_all();
+    }
+    // The system installer runs in a different activity. Its lifetime must
+    // exclude automatic receives as well as sends initiated by our UI.
+    #[cfg(any(test, target_os = "android"))]
+    fn set_installer_active(&mut self, active: bool) -> bool {
+        if active && (!self.foreground || updater::idle(self).is_err()) {
+            return false;
+        }
+        if self.installing != active {
+            self.installing = active;
+            self.restart = true;
+            self.wake();
+        }
+        true
     }
     fn set_foreground(&mut self, visible: bool) {
         // WebView visibility events may arrive after WM_CLOSE.
@@ -521,7 +541,7 @@ impl Model {
                 persistence::withdraw(&self.db, target).map_err(err)?;
                 self.draft.files.retain(|f| f.id != target);
                 if outbox::finish_cleanup(&self.db, &self.root, &file).is_err() {
-                    self.error = Some("已移除，待清理本地副本".into());
+                    self.error = Some("cleanup_pending".into());
                 }
             }
             Ok(())
@@ -558,7 +578,7 @@ impl Model {
             }
             "respond" => {
                 if self.prompt.as_ref().is_none_or(|p| p["id"] != target) {
-                    return Err("请求已失效".into());
+                    return Err("request_invalid".into());
                 }
                 self.response = Some(data["value"].as_str().unwrap_or("no").into());
                 if self.prompt.as_ref().is_some_and(|p| p["kind"] == "receive")
@@ -580,11 +600,11 @@ impl Model {
                 self.restart = true;
                 self.wake();
             }
-            _ if self.busy || self.prompt.is_some() => return Err("请等待当前操作完成".into()),
+            _ if self.installing || self.busy || self.prompt.is_some() => return Err("busy".into()),
             "rename" => {
                 let name = data["name"].as_str().unwrap_or("").trim();
                 if !valid(name) {
-                    return Err("名称须为 1–48 个 UTF-8 字节".into());
+                    return Err("name_invalid".into());
                 }
                 self.draft(|d| d.name = name.to_owned())?;
                 self.restart = true;
@@ -603,7 +623,7 @@ impl Model {
                     .iter()
                     .any(|p| p["id"] == target && p["forgetPending"] == true)
                 {
-                    return Err("正在等待对方确认解除配对".into());
+                    return Err("forget_pending".into());
                 }
                 if !self
                     .peers
@@ -611,18 +631,18 @@ impl Model {
                     .any(|p| p["id"] == target && p["paired"] == sending && p["online"] == true)
                 {
                     self.journal.note(Code::Offline);
-                    return Err("设备已离线，请重新选择".into());
+                    return Err("select_online".into());
                 }
                 if sending {
                     if self.draft.files.is_empty() {
-                        return Err("请先选择文件".into());
+                        return Err("select_files".into());
                     }
                     if let Some(file) = self.draft.files.iter().find(|f| f.missing()) {
                         self.journal.note(Code::SourceMissing);
-                        return Err(format!("请重新选择 {}", file.name));
+                        return Err(format!("reselect:{}", file.name));
                     }
                 }
-                self.stage = "正在查找设备";
+                self.stage = "discovering";
                 self.request = Some((target.into(), sending));
                 self.begin_operation();
                 self.journal
@@ -634,7 +654,7 @@ impl Model {
                 let mut pin = [0u8; 32];
                 hex::decode_to_slice(target, &mut pin).map_err(err)?;
                 if !runtime.is_pinned(pin) {
-                    return Err("设备未配对".into());
+                    return Err("unpaired_device".into());
                 }
                 if action == "forget" {
                     self.forget.request(pin).map_err(err)?;
@@ -648,7 +668,7 @@ impl Model {
                     self.wake();
                 } else {
                     if self.forget.pending(pin) {
-                        return Err("正在等待对方确认解除配对".into());
+                        return Err("forget_pending".into());
                     }
                     let before = self.preferences.clone();
                     self.preferences.entry(target.into()).or_default().automatic = value;
@@ -664,7 +684,7 @@ impl Model {
                     return Ok(());
                 }
             }
-            _ => return Err("不支持的操作".into()),
+            _ => return Err("operation_unknown".into()),
         }
         Ok(())
     }
@@ -710,7 +730,7 @@ mod view_tests {
         let in_flight = model.snapshot();
         assert!(in_flight["transfer"].get("completion").is_none());
         model.busy = false;
-        model.error = Some("无法保存记录".into());
+        model.error = Some("history_failed".into());
         let old = model.snapshot()["transfer"]["completion"].clone();
         assert_eq!(old["name"], "old");
         model.complete_transfer("new", "pc", true, 1);

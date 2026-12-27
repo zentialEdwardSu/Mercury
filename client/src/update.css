@@ -1,0 +1,14 @@
+.preferences-toggle { position: relative; }
+.update-dot { position: absolute; top: 7px; right: 7px; width: 9px; height: 9px; background: var(--accent); border: 1px solid var(--panel); border-radius: 50%; }
+.update-panel .pref-row { min-height: 46px; border: 0; }
+.update-panel .update-notes {
+  background: var(--panel); color: var(--ink); padding: 12px 14px; margin-block: 6px 10px;
+  border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(24vh, 220px); overflow-y: auto;
+}
+.update-progress, .update-actions { display: flex; align-items: center; gap: 4px 12px; }
+.update-progress progress { min-width: 0; flex: 1; accent-color: var(--ok-ink); }
+.update-verified { color: var(--ok-ink); }
+.update-actions { flex-wrap: wrap; margin-top: 6px; }
+.update-actions button:first-child { color: var(--ink); margin-right: auto; }
+.update-panel .grant { margin: 0; padding-inline: 14px; }
+.update-actions button:disabled { opacity: .6; }

@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
+#include "../edition.h"
 #include "gtk_abi.h"
 #include "packet.h"
+#include "strings.h"
+#include "kpm.h"
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
@@ -9,7 +12,7 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#define TITLE "L:A_N:application_ID:io.peerconnection.mercury_PC:T"
+#define TITLE "L:A_N:application_ID:" APP_ID "_PC:T"
 #define ROWS 16
 #define NEAR 6
 #define RECENT 6
@@ -26,6 +29,7 @@ enum page {
   PEERS,
   HISTORY,
   EXPORT_CONFIRM,
+  SETTINGS,
   PAGE_PICKER,
   PAGES
 };
@@ -54,10 +58,11 @@ static gboolean paint_tile(W *widget, void *event, void *data);
 struct row {
   Number id;
   int used, enabled, dir, automatic, incoming, selected, forget_pending;
+  bool lan_only, anonymous;
   char outcome[40], info[360];
   char label[520], peer[65], marker[24];
 };
-enum section { TRANSFERS, PAIRED, RECEIVED, LOG, SECTIONS };
+enum section { TRANSFERS, PAIRED, RECEIVED, LOG, PREFERENCES, SECTIONS };
 enum file_stage {
   FILE_PREPARING,
   FILE_OPENING_PIPE,
@@ -68,7 +73,15 @@ enum file_stage {
 struct recent_list {
   W *rows[RECENT], *empty, *more;
 };
+enum feedback_type { ORDINARY, CONNECTION, EXPORT_PROMPT, DELETE_PROMPT };
 struct ui {
+  enum feedback_type feedback_type;
+  W *language[3], *update_button, *update_state, *update_notes, *notes_page,
+      *notes_prev, *notes_next, *install, *restart_hint;
+  char update_version[24], notes[12289];
+  enum text_id update_message;
+  unsigned note_index, language_id;
+  bool checking_update, installing;
   W *sidebar, *tabs[SECTIONS], *rail_state, *warn_wrap, *pin_entry,
       *peer_connect;
   W *forget_button, *add_peer, *refresh, *stop_connect;
@@ -99,7 +112,7 @@ struct ui {
   enum file_stage file_stage;
   bool inbox;
   W *history_title;
-  char version[36];
+  char version[44];
   long long confirm_delete_until;
   W *history_delete, *history_clear, *switch_device;
   W *device[NEAR], *files[ROWS], *paired[ROWS], *accept, *reject, *send,
@@ -238,6 +251,7 @@ static void sensitive(W *w, bool active) {
 }
 static void show(W *widget, bool visible);
 static void status(const char *fmt, ...) {
+  u.feedback_type = ORDINARY;
   va_list args;
   va_start(args, fmt);
   vsnprintf(u.feedback, sizeof(u.feedback), fmt, args);
@@ -254,7 +268,7 @@ static bool command(const char *op, const char *fmt, ...) {
   bool ok = !u.closing && n >= 0 && n <= LIMIT && post(op, extra);
   clear_private(extra, sizeof(extra));
   if (!ok)
-    status("操作未发送，请重试或退出");
+    status(T(action_failed));
   return ok;
 }
 static void keyboard(bool open) {
@@ -264,9 +278,9 @@ static void keyboard(bool open) {
   pid_t pid = fork();
   if (pid == 0) {
     // 5.20.3 takes owner:layout:flags for open and just the owner for close.
-    const char *request = !open ? "io.peerconnection.mercury"
-                          : u.page == PIN ? "io.peerconnection.mercury:pad:0"
-                                          : "io.peerconnection.mercury:abc:1";
+    const char *request = !open ? APP_ID
+                          : u.page == PIN ? APP_ID ":pad:0"
+                                          : APP_ID ":abc:1";
     execl("/usr/bin/lipc-set-prop", "lipc-set-prop", "-s", "com.lab126.keyboard",
           open ? "open" : "close", request, (char *)NULL);
     _exit(127);
@@ -276,7 +290,7 @@ static void keyboard(bool open) {
     u.lipc_at = now();
     u.keyboard = open;
   } else
-    status("无法打开系统键盘，请轻点输入框重试");
+    status(T(keyboard_failed));
 }
 static void keyboard_tick(void) {
   if (u.lipc <= 0)
@@ -291,7 +305,7 @@ static void keyboard_tick(void) {
   if (u.keyboard_requested != u.keyboard)
     keyboard(u.keyboard_requested);
   else if (u.keyboard && status_code != 0)
-    status("无法打开系统键盘，请轻点输入框重试");
+    status(T(keyboard_failed));
 }
 static void open_keyboard(W *widget) {
   if (!widget)
@@ -341,9 +355,11 @@ static void wipe(void) {
   sensitive(u.submit, false);
   setlabel(u.code, "");
 }
-static const char *const title[PAGES] = {"Mercury",  "配对设备", "Mercury",
-                                         "本机名称", "选择文件", "已配对设备",
-                                         "传输历史", "Mercury", "选择页面"};
+static const enum text_id title[PAGES] = {
+    [PIN] = TXT_pair_device, [COMPOSE] = TXT_device_name, [FILES] = TXT_choose_files,
+    [PEERS] = TXT_paired, [HISTORY] = TXT_history, [SETTINGS] = TXT_settings,
+    [PAGE_PICKER] = TXT_choose_pages
+};
 static void redraw(W *w) {
   if (w)
     g.gtk_widget_queue_draw_area(w, 0, 0, 2480, 2480);
@@ -359,22 +375,23 @@ static bool busy(void) {
          *u.ticket;
 }
 static void rail_controls(void) {
-  bool idle = !busy();
+  bool idle = !busy() && !u.installing;
   for (int i = 0; i < SECTIONS; i++)
     sensitive(u.tabs[i], idle);
   sensitive(u.name_button, idle && u.page != COMPOSE);
   sensitive(u.overlay_button,
             idle && u.overlay_ready && u.services_ready && u.enabled[EXPORT]);
   for (int i = 0; i < SERVICES; i++)
-    sensitive(u.service[i], u.services_ready);
+    sensitive(u.service[i], u.services_ready && !u.installing);
 }
 static void navigation(void) {
   show(picker.main, u.page != PAGE_PICKER);
   show(picker.view, u.page == PAGE_PICKER);
   bool root = u.page == DISCOVER || u.page == SESSION || u.page == PEERS ||
-              u.page == HISTORY;
+              u.page == HISTORY || u.page == SETTINGS;
 
-  enum section section = u.page == PEERS     ? PAIRED
+  enum section section = u.page == SETTINGS ? PREFERENCES
+                         : u.page == PEERS     ? PAIRED
                          : u.page == HISTORY ? (u.inbox ? RECEIVED : LOG)
                                              : TRANSFERS;
   if (u.tab != section) {
@@ -391,9 +408,9 @@ static void navigation(void) {
   sensitive(u.recent_view[0].more, !busy());
   rail_controls();
   show(u.nav_back, !root && u.page != EXPORT_CONFIRM);
-  setlabel(u.head, u.page == FILES && u.outbox ? "待发文件"
-                   : root                      ? "Mercury"
-                                               : title[u.page]);
+  setlabel(u.head, u.page == FILES && u.outbox ? T(outbox)
+                   : root                      ? APP_NAME
+                                               : title[u.page] ? translated(title[u.page]) : APP_NAME);
 }
 static struct row *online_row(const char *peer) {
   if (!u.scanning || !*peer)
@@ -407,11 +424,11 @@ static struct row *online_row(const char *peer) {
 }
 static const char *presence(const char *peer) {
   if (u.connected && !strcmp(peer, u.connected_id))
-    return "已连接";
+    return T(connected);
   struct row *online = online_row(peer);
   if (online)
-    return u.ble_only ? "可直连" : online->incoming ? "请求连接" : "在线";
-  return !u.scanning ? "未查找" : u.scan_begin ? "查找中" : "未发现";
+    return u.ble_only ? T(direct) : online->incoming ? T(request_connect) : T(online);
+  return !u.scanning ? T(not_scanned) : u.scan_begin ? T(searching) : T(not_found);
 }
 // Each paired identity is counted once, including while discovery hints merge.
 static unsigned count_online(void) {
@@ -487,16 +504,16 @@ static void page_number(enum page section, unsigned page, unsigned total,
   if (total)
     snprintf(number, sizeof number, "%u / %u", page + 1, total);
   else
-    snprintf(number, sizeof number, "第 %u 页", page + 1);
+    snprintf(number, sizeof number, T(page), page + 1);
   setlabel(u.page_number[section], number);
   show(u.page_number[section], page || more);
 }
 static void render_near(void) {
   u.visible_n = 0;
   bool targets = u.chosen && !u.pairing && !u.export_pending;
-  setlabel(u.near_title, targets     ? "发送至"
-                         : u.pairing ? "配对新设备"
-                                     : u.scanning && u.ble_only ? "附近设备 · 无线直连" : "附近设备");
+  setlabel(u.near_title, targets     ? T(send_to)
+                         : u.pairing ? T(pair_new)
+                                     : u.scanning && u.ble_only ? T(direct_devices) : T(nearby));
   for (unsigned i = 0; i < 32; i++) {
     struct row *r = &u.nearby[i];
     if (r->used && (!targets || (r->automatic && r->enabled) || r->incoming))
@@ -518,8 +535,10 @@ static void render_near(void) {
         if (&u.nearby[j] != r && u.nearby[j].used &&
             !strcmp(u.nearby[j].label, r->label))
           conflict = true;
-      snprintf(caption, sizeof caption, "%s%s%s", r->label,
-               conflict ? "  " : "", conflict ? r->marker : "");
+      snprintf(caption, sizeof caption, "%.255s%s%s%s",
+               r->anonymous ? T(nearby) : r->label,
+               (r->anonymous || conflict) ? "  " : "",
+               (r->anonymous || conflict) ? r->marker : "", r->lan_only ? T(lan_only) : "");
     }
     row_label(u.device[i], caption);
     show(u.device[i], r->used);
@@ -534,8 +553,6 @@ static void render_near(void) {
   page_number(DISCOVER, u.near_page, (u.visible_n + NEAR - 1) / NEAR,
               u.visible_n > NEAR);
   update_presence();
-  if (has && u.page == DISCOVER && !strcmp(u.feedback, "正在查找设备…"))
-    status("%s", "");
 }
 static void show(W *widget, bool visible) {
   if (widget) {
@@ -546,21 +563,23 @@ static void show(W *widget, bool visible) {
   }
 }
 static void draft_controls(void) {
-  char label[64] = "选择文件";
+  char label[64];
+  snprintf(label, sizeof label, "%s", T(choose_files));
   if (u.chosen)
-    snprintf(label, sizeof label, "待发文件 (%llu)", u.chosen);
+    snprintf(label, sizeof label, T(outbox_count), u.chosen);
   for (int i = 0; i < 2; i++) {
     setlabel(u.draft[i], label);
     show(u.draft[i], !u.export_pending);
     sensitive(u.draft[i], !u.connecting);
   }
   show(u.send_now, u.chosen > 0);
-  char action[64] = "完成";
+  char action[64];
+  snprintf(action, sizeof action, "%s", T(done));
   if (u.chosen && !u.outbox)
-    snprintf(action, sizeof action, "%s (%llu)", u.connected ? "发送" : "完成",
+    snprintf(action, sizeof action, "%s (%llu)", u.connected ? T(send) : T(done),
              u.chosen);
   setlabel(u.send, action);
-  setlabel(u.up, u.outbox ? "添加文件" : "上一级");
+  setlabel(u.up, u.outbox ? T(add_files) : T(up));
   render_near();
 }
 static void transfer_controls(void) {
@@ -579,15 +598,15 @@ static void transfer_controls(void) {
   show(u.dismiss_share, sharing && !active && !u.export_book);
   show(u.export_title, sharing);
   show(u.offer, offer || (active && !sharing));
-  setlabel(u.dialog_title, offer               ? "接收文件"
-                           : active ? "文件传输"
-                                               : "分享");
+  setlabel(u.dialog_title, offer               ? T(receive_files)
+                           : active ? T(transfers)
+                                               : T(share));
   show(u.receive_controls, offer);
   show(u.primary, sharing && !active);
   show(u.summary,
        u.export_pending && u.export_book && !active && !*u.ticket);
   show(u.switch_device, !active && !*u.ticket);
-  setlabel(u.cancel_transfer, u.file_active ? "取消传输" : "取消本次导出");
+  setlabel(u.cancel_transfer, u.file_active ? T(cancel_transfer) : T(cancel_export));
   show(u.cancel_transfer, active);
   if (!u.file_active) {
     u.last_redraw = 0;
@@ -630,9 +649,9 @@ static void transfer_progress(const char *name, Number bytes, Number total) {
       g.gtk_progress_bar_set_fraction((GtkProgressBar *)u.bar,
                                       (double)percent / 100.0);
     if (bytes == total)
-      status("数据已传输，等待处理…");
+      status(T(processing));
     else if (start)
-      status("正在传输 · %u%% · %llu / %llu KiB", percent, bytes / 1024,
+      status(T(progress), percent, bytes / 1024,
              total / 1024);
     else
       status("%u%% · %llu / %llu KiB · %.0f KiB/s", percent, bytes / 1024,
@@ -655,57 +674,42 @@ static void clear_export_title(void) {
 }
 static const char *result_label(const char *result) {
   if (!strcmp(result, "sent"))
-    return "已发送";
-  if (!strcmp(result, "deleted")) return "已删除";
+    return T(sent);
+  if (!strcmp(result, "deleted")) return T(deleted);
   if (!strcmp(result, "saved"))
-    return "已保存";
+    return T(saved);
   if (!strcmp(result, "failed"))
-    return "失败";
+    return T(failed);
   if (!strcmp(result, "rejected"))
-    return "已拒绝";
+    return T(rejected);
   if (!strcmp(result, "cancelled"))
-    return "已取消";
+    return T(cancelled);
   if (!strcmp(result, "outcome_unknown"))
-    return "待核实";
-  return "未完成";
+    return T(uncertain);
+  return T(incomplete);
 }
 static const char *error_label(const char *message) {
-  // Localized service errors contain actionable, source-specific information.
-  if ((unsigned char)*message >= 0x80)
-    return message;
-  if (!strcmp(message, "busy"))
-    return "正在处理另一项任务";
-  if (!strcmp(message, "too_large"))
-    return "文件超过 1 GiB";
-  if (!strcmp(message, "unsupported_file_type") ||
-      !strcmp(message, "unsupported"))
-    return "文件格式不支持";
-  if (!strcmp(message, "cancelled"))
-    return "已取消";
-  if (!strcmp(message, "rejected"))
-    return "已拒绝";
-  if (!strcmp(message, "expired") || !strcmp(message, "timeout"))
-    return "操作超时";
+  if (!strcmp(message, "unsupported_file_type"))
+    return T(unsupported);
+  if (!strcmp(message, "expired"))
+    return T(timeout);
   if (!strcmp(message, "length") || !strcmp(message, "hash") ||
       !strcmp(message, "mismatch"))
-    return "文件校验失败";
-  if (!strcmp(message, "space") || !strcmp(message, "no_space"))
-    return "存储空间不足";
-  if (!strcmp(message, "outcome_unknown"))
-    return "保存结果待核实";
+    return T(checksum);
+  if (!strcmp(message, "no_space"))
+    return T(space);
   if (!strcmp(message, "saved_with_teardown_error"))
-    return "文件已保存，连接关闭异常";
-  if (!strcmp(message, "authentication") || !strcmp(message, "auth"))
-    return "身份验证失败";
-  if (!strcmp(message, "unsafe_name") || !strcmp(message, "name"))
-    return "文件名不支持";
-  if (!strcmp(message, "missing") || !strcmp(message, "not_found"))
-    return "来源文件不存在";
-  if (!strcmp(message, "conflict"))
-    return "文件请求冲突";
-  if (!strcmp(message, "io"))
-    return "文件读写失败";
-  return "操作未完成，请重试";
+    return T(teardown);
+  if (!strcmp(message, "auth"))
+    return T(authentication);
+  if (!strcmp(message, "name"))
+    return T(unsafe_name);
+  if (!strcmp(message, "not_found"))
+    return T(missing);
+  for (int i = 1; i < TXT_COUNT; i++)
+    if (!strcmp(message, catalog[i].code))
+      return translated(i);
+  return T(retry);
 }
 static void warning_page(unsigned page) {
   if (page >= u.warn_total)
@@ -723,10 +727,10 @@ static void warnings(const char *pages, Number unlocated) {
     const size_t cap = sizeof(u.warnings[0]);
     out[0] = 0;
     if (*pages && strlen(pages) <= 17) {
-      snprintf(out, cap, "第 %s 页有笔迹无法导出", pages);
+      snprintf(out, cap, T(pen_pages), pages);
       pages += strlen(pages);
     } else if (*pages) {
-      strcpy(out, "以下页面有笔迹无法导出");
+      strcpy(out, T(pen_header));
       for (int i = 0; i < 4 && *pages; i++) {
         size_t len = strlen(pages);
         if (len > 28) {
@@ -744,11 +748,11 @@ static void warnings(const char *pages, Number unlocated) {
     }
     if (unlocated) {
       size_t used = strlen(out);
-      snprintf(out + used, cap - used, "%s%llu 处标注无法定位",
+      snprintf(out + used, cap - used, T(missing_notes),
                used ? "\n" : "", unlocated);
     }
     if (!*out)
-      strcpy(out, "部分标注未能写入 PDF");
+      strcpy(out, T(missing_strokes));
   } while (*pages && u.warn_total < sizeof(u.warnings) / sizeof(u.warnings[0]));
   warning_page(0);
 }
@@ -764,7 +768,7 @@ static void history_item(struct row *r, const Packet *p, char *line, size_t n) {
   snprintf(r->outcome, sizeof r->outcome, "%s", result_label(STR(p, "result")));
   snprintf(r->label, sizeof r->label, "%.255s", name);
   if (*STR(p, "peer"))
-    snprintf(r->info, sizeof r->info, "%s    ·    %llu 字节    ·    %.255s",
+    snprintf(r->info, sizeof r->info, T(history_info),
              timestamp, number(p, "size"), STR(p, "peer"));
   else
     snprintf(r->info, sizeof r->info, "%s", timestamp);
@@ -776,7 +780,7 @@ static void clear_recent(void) {
     struct recent_list *list = &u.recent_view[i];
     for (int j = 0; j < RECENT; j++)
       show(list->rows[j], false);
-    setlabel(list->empty, u.recent_ok ? "暂无传输记录" : "传输记录暂不可用");
+    setlabel(list->empty, u.recent_ok ? T(history_empty) : T(history_unavailable));
     show(list->empty, true);
     show(list->more, false);
   }
@@ -784,9 +788,15 @@ static void clear_recent(void) {
 static void discover(void) {
   if (!u.radio_blocked && !u.scan_pending && command("discover", "")) {
     u.scan_pending = true;
-    setlabel(u.near_primary, "正在查找设备…");
+    setlabel(u.near_primary, T(scan));
   }
 }
+#include "preferences.h"
+
+static void batch_label(char *out, size_t cap, Number count) {
+  snprintf(out, cap, count == 1 ? T(one_file) : T(batch), count);
+}
+
 static void incoming(const Packet *p) {
   const char *event = STR(p, "event"), *name = STR(p, "name");
   Number gen = number(p, "gen"), row = number(p, "row");
@@ -799,6 +809,11 @@ static void incoming(const Packet *p) {
     render_near();
   }
 #define IS(s) (!strcmp(event, (s)))
+  char batch[64];
+  if ((IS("file_offer") || IS("waiting") || IS("file_preparing")) && number(p, "batch")) {
+    batch_label(batch, sizeof batch, number(p, "batch"));
+    name = batch;
+  }
   if (IS("closed")) {
     u.done = true;
     return;
@@ -821,8 +836,14 @@ static void incoming(const Packet *p) {
       u.outbox = YES(p, "outbox");
     draft_controls();
   }
+  if (IS("hello") || IS("language"))
+    apply_language(p);
+  if (IS("update")) {
+    update_event(p);
+    return;
+  }
   if (IS("hello") && *STR(p, "version")) {
-    snprintf(u.version, sizeof u.version, "Mercury %.24s", STR(p, "version"));
+    snprintf(u.version, sizeof u.version, APP_NAME " %.24s", STR(p, "version"));
     redraw(u.rail_state);
   }
   if (IS("hello") || IS("local_name")) {
@@ -848,11 +869,11 @@ static void incoming(const Packet *p) {
   } else if (IS("overlay")) {
     u.overlay_enabled = YES(p, "enabled");
     u.overlay_ready = !YES(p, "starting");
-    setlabel(u.overlay_button, u.overlay_enabled ? "悬浮按钮 ✓" : "悬浮按钮");
+    setlabel(u.overlay_button, u.overlay_enabled ? T(overlay_on) : T(overlay));
     rail_controls();
     redraw(u.overlay_button);
     if (*STR(p, "message"))
-      status("%s", STR(p, "message"));
+      status("%s", error_label(STR(p, "message")));
   } else if (IS("recent")) {
     u.free_bytes = number(p, "free");
     u.capacity = number(p, "total");
@@ -885,10 +906,10 @@ static void incoming(const Packet *p) {
     memset(u.nearby, 0, sizeof(u.nearby));
     render_near();
     update_rail();
-    if (u.page != PEERS && u.page != HISTORY && u.page != FILES &&
+    if (u.page != SETTINGS && u.page != PEERS && u.page != HISTORY && u.page != FILES &&
         u.page != PAGE_PICKER)
       go(DISCOVER);
-    setlabel(u.near_primary, u.radio_blocked ? "无线资源未释放" : "未发现设备");
+    setlabel(u.near_primary, u.radio_blocked ? T(radio_busy) : T(no_devices));
   } else if (IS("scanning")) {
     memset(u.nearby, 0, sizeof(u.nearby));
     u.scanning = true;
@@ -897,13 +918,11 @@ static void incoming(const Packet *p) {
     u.radio_blocked = false;
     u.handoff_operation = 0;
     u.scan_begin = now();
-    setlabel(u.near_primary, u.ble_only ? "正在通过蓝牙查找设备…" : "正在查找设备…");
+    setlabel(u.near_primary, u.ble_only ? T(bluetooth_scan) : T(scan));
     u.near_page = 0;
     render_near();
     update_rail();
-    if (u.page == DISCOVER &&
-        (!strcmp(u.feedback, "正在断开…") || !strcmp(u.feedback, "连接中…") ||
-         !strcmp(u.feedback, "正在验证…")))
+    if (u.page == DISCOVER && u.feedback_type == CONNECTION)
       status("%s", "");
   } else if (IS("candidate") || IS("candidate_lost")) {
     struct row *slot = NULL;
@@ -928,8 +947,9 @@ static void incoming(const Packet *p) {
       slot->used = true;
       slot->id = row;
       slot->enabled = YES(p, "enabled");
-      snprintf(slot->label, sizeof(slot->label), "%.255s%s",
-               *name ? name : "附近设备", u.ble_only && !YES(p, "direct") ? " · 仅局域网" : "");
+      slot->anonymous = !*name;
+      slot->lan_only = u.ble_only && !YES(p, "direct");
+      snprintf(slot->label, sizeof slot->label, "%.255s", name);
       snprintf(slot->marker, sizeof(slot->marker), "%.23s", STR(p, "mark"));
       slot->automatic = YES(p, "paired");
       slot->forget_pending = YES(p, "forget_pending");
@@ -952,7 +972,7 @@ static void incoming(const Packet *p) {
     show(u.pin_entry, false);
     setlabel(u.code, digits);
     go(PIN);
-    status("在另一台设备上输入配对码");
+    status(T(display_pin));
   } else if (IS("pin")) {
     show(u.code, false);
     show(u.pin_entry, true);
@@ -962,7 +982,7 @@ static void incoming(const Packet *p) {
                                                ? 60
                                                : number(p, "seconds")));
     go(PIN);
-    status("输入对方显示的六位码");
+    status(T(enter_pin));
     open_keyboard(u.digits);
   } else if (IS("stage")) {
     u.scanning = false;
@@ -973,10 +993,10 @@ static void incoming(const Packet *p) {
     sensitive(u.stop_connect, strcmp(name, "cleaning_up") != 0);
     if (u.page == PIN)
       go(DISCOVER);
-    status("%s", !strcmp(name, "cleaning_up") ? "正在取消连接…"
-                 : !strcmp(name, "forgetting") ? "正在等待对方确认解除配对…"
-                 : !strcmp(name, "verifying") ? "正在验证已配对设备，请确认对方仍保留配对"
-                                               : "正在连接…");
+    status("%s", !strcmp(name, "cleaning_up") ? T(cancel_connection)
+                 : !strcmp(name, "forgetting") ? T(waiting_forget)
+                 : !strcmp(name, "verifying") ? T(verify_pair)
+                                               : T(connection_start));
   } else if (IS("session") || IS("export_target")) {
     u.pairing = false;
     if (IS("session")) {
@@ -1012,10 +1032,10 @@ static void incoming(const Packet *p) {
     setlabel(u.offer, name);
     if (u.page != SESSION)
       go(SESSION);
-    status("%s", IS("waiting") ? "等待对方接收"
-                 : IS("file_batch_waiting") ? "等待下一份文件…"
-                 : IS("file_rejecting") ? "正在拒绝接收…"
-                : YES(p, "received") ? "正在准备接收…" : "正在准备文件…");
+    status("%s", IS("waiting") ? T(waiting_approval)
+                 : IS("file_batch_waiting") ? T(waiting_next)
+                 : IS("file_rejecting") ? T(rejecting)
+                : YES(p, "received") ? T(preparing_receive) : T(preparing_send));
   } else if (IS("sending")) {
     u.last_redraw = 0;
     u.percent = 0;
@@ -1023,11 +1043,11 @@ static void incoming(const Packet *p) {
     u.file_active = true;
     u.file_operation = number(p, "operation");
     char summary[64];
-    snprintf(summary, sizeof summary, "%llu 个文件", number(p, "count"));
+    batch_label(summary, sizeof summary, number(p, "count"));
     setlabel(u.offer, summary);
     transfer_controls();
     go(SESSION);
-    status("正在准备文件…");
+    status(T(preparing_send));
   } else if (IS("file_offer")) {
     const char *ticket = STR(p, "transfer");
     if (strlen(ticket) != 32 || strspn(ticket, "0123456789abcdef") != 32)
@@ -1042,7 +1062,7 @@ static void incoming(const Packet *p) {
     else if (size >= 1024)
       snprintf(line, sizeof(line), "%.255s\n%.1f KiB", name, size / 1024.0);
     else
-      snprintf(line, sizeof(line), "%.255s\n%llu 字节", name, size);
+      snprintf(line, sizeof(line), T(file_size), name, size);
     setlabel(u.offer, line);
     sensitive(u.accept, true);
     sensitive(u.reject, true);
@@ -1060,16 +1080,16 @@ static void incoming(const Packet *p) {
     const char *caption;
     if (!strcmp(stage, "verifying")) {
       u.file_stage = FILE_VERIFYING;
-      caption = "正在校验并保存…";
+      caption = T(saving);
     } else if (!strcmp(stage, "awaiting_receipt")) {
       u.file_stage = FILE_AWAITING_RECEIPT;
-      caption = "等待对方确认保存…";
+      caption = T(waiting_save);
     } else if (!strcmp(stage, "opening_pipe")) {
       u.file_stage = FILE_OPENING_PIPE;
-      caption = "正在打开传输通道…";
+      caption = T(opening_pipe);
     } else if (!strcmp(stage, "streaming")) {
       u.file_stage = FILE_STREAMING;
-      caption = "正在传输…";
+      caption = T(streaming);
     } else {
       return;
     }
@@ -1093,9 +1113,9 @@ static void incoming(const Packet *p) {
     u.file_id[0] = 0;
     u.last_redraw = 0;
     clear_offer();
-    const char *result = IS("file_saved") ? "已保存" : "对方已保存";
+    const char *result = IS("file_saved") ? T(saved) : T(peer_saved);
     if (u.file_active)
-      status("%s · 已保存，等待下一份文件…", name);
+      status(T(saved_next), name);
     else if (u.export_pending)
       status("%s", result);
     else
@@ -1128,7 +1148,7 @@ static void incoming(const Packet *p) {
     r->dir = YES(p, "directory");
     r->selected = YES(p, "selected");
     snprintf(r->label, sizeof(r->label), "%s%s",
-             YES(p, "missing") ? "失效 · " : "", name);
+             YES(p, "missing") ? T(invalid) : "", name);
     // Avoid breaking a multibyte path if the intermediate label is truncated.
     row_label(u.files[i], strlen(name) > 480 ? name : r->label);
     show(u.files[i], true);
@@ -1136,7 +1156,7 @@ static void incoming(const Packet *p) {
   } else if (IS("forgotten")) {
     if (u.page == PEERS)
       command("paired", ",\"page\":%u", u.peer_page);
-    status("%s", "已解除配对");
+    status("%s", T(forgotten));
   } else if (IS("peers")) {
     for (int j = 0; j < ROWS; j++)
       show(u.peer_actions[j], false);
@@ -1159,9 +1179,10 @@ static void incoming(const Packet *p) {
     memcpy(r->peer, peer, 65);
     r->automatic = YES(p, "auto");
     r->forget_pending = YES(p, "forget_pending");
-    snprintf(r->label, sizeof(r->label), "%.255s", *name ? name : "设备");
+    snprintf(r->label, sizeof(r->label), "%.255s", *name ? name : T(device));
     struct row *near = online_row(peer);
     if (near && strcmp(near->label, r->label)) {
+      near->anonymous = false;
       snprintf(near->label, sizeof near->label, "%.255s", name);
       render_near();
     }
@@ -1189,8 +1210,8 @@ static void incoming(const Packet *p) {
   } else if (IS("history")) {
     u.clear_history_pending = false;
     u.inbox = YES(p, "inbox");
-    setlabel(u.history_title, u.inbox ? "已收文件" : "传输历史");
-    setlabel(u.empty_history, u.inbox ? "暂无已收文件" : "暂无传输记录");
+    setlabel(u.history_title, u.inbox ? T(inbox) : T(history));
+    setlabel(u.empty_history, u.inbox ? T(inbox_empty) : T(history_empty));
     u.history_page = (unsigned)number(p, "page");
     u.more_history = YES(p, "more");
     u.history_n = 0;
@@ -1198,7 +1219,7 @@ static void incoming(const Packet *p) {
                 u.more_history);
     u.receipt = 0;
     u.confirm_delete_until = 0;
-    setlabel(u.history_delete, "删除文件");
+    setlabel(u.history_delete, T(delete_file));
     show(u.history_delete, u.inbox);
     sensitive(u.history_delete, false);
     show(u.history_clear, false);
@@ -1270,16 +1291,16 @@ static void incoming(const Packet *p) {
     u.file_active = true;
     u.file_operation = number(p, "operation");
     clear_export_title();
-    setlabel(u.primary, "选择文件");
+    setlabel(u.primary, T(choose_files));
     transfer_controls();
-    status("等待接收");
+    status(T(waiting));
   } else if (IS("exporting")) {
     if (*name)
       setlabel(u.offer, name);
     u.exporting = true;
     u.export_operation = number(p, "operation");
     transfer_controls();
-    status("%s", YES(p, "connecting") ? "PDF 已就绪，正在连接…" : "正在准备 PDF…");
+    status("%s", YES(p, "connecting") ? T(pdf_connect) : T(preparing_pdf));
     go(SESSION);
   } else if (IS("export_error")) {
     u.exporting = false;
@@ -1290,7 +1311,7 @@ static void incoming(const Packet *p) {
       u.export_pages = 0;
       u.export_name[0] = 0;
       clear_export_title();
-      setlabel(u.primary, "选择文件");
+      setlabel(u.primary, T(choose_files));
     }
     transfer_controls();
     status("%s", error_label(STR(p, "message")));
@@ -1301,7 +1322,10 @@ static void incoming(const Packet *p) {
     clear_offer();
     status("%s", error_label(STR(p, "message")));
   } else if (IS("error")) {
-    status("%s", error_label(STR(p, "message")));
+    if (!strcmp(STR(p, "message"), "select_again"))
+      status(T(select_again), name);
+    else
+      status("%s", error_label(STR(p, "message")));
   }
 #undef IS
 }
@@ -1367,6 +1391,9 @@ enum action {
   PAGE_OK,
   PAGE_ALL,
   PAGE_BACK,
+  CHECK_UPDATE,
+  INSTALL_UPDATE,
+  LANGUAGE_ROW,
   SERVICE_ROW = 50,
   TAB_ROW = 60,
   RECENT_ROW = 70,
@@ -1381,7 +1408,7 @@ static void text_count(W *widget, void *data) {
   (void)data;
   const char *text = g.text((GtkEntry *)widget);
   char counter[64];
-  snprintf(counter, sizeof(counter), "%zu / %d UTF-8 字节", strlen(text), 48);
+  snprintf(counter, sizeof(counter), T(name_size), strlen(text), 48);
   setlabel(u.counter, counter);
 }
 static void compose(void) {
@@ -1397,7 +1424,7 @@ static void submit_alias(void) {
   const char *s = g.text((GtkEntry *)u.entry);
   char escaped[LIMIT + 1];
   if (!*s || strlen(s) > 48 || !escape(s, escaped, sizeof(escaped))) {
-    status("内容为空或过长");
+    status(T(invalid_input));
     return;
   }
   if (u.editing) {
@@ -1415,6 +1442,12 @@ static void action(W *button, void *data) {
   int a = (int)(intptr_t)data;
   if (u.closing)
     return;
+  if (u.installing && a != EXIT)
+    return;
+  if (u.page == SETTINGS && a >= LANGUAGE_ROW && a < LANGUAGE_ROW + 3) {
+    command("language", ",\"language\":\"%s\"", locale_names[a - LANGUAGE_ROW]);
+    return;
+  }
   if (a == OPEN_PAGES || u.page == PAGE_PICKER) {
     picker_action(a);
     return;
@@ -1422,13 +1455,13 @@ static void action(W *button, void *data) {
   if (a != SERVICE_ROW + EXPORT)
     u.confirm_disable_until = 0;
   if (a != FORGET && u.forget) {
-    setlabel(u.forget_button, "忘记设备");
+    setlabel(u.forget_button, T(forget));
     u.forget = false;
     u.confirm_forget_until = 0;
   }
   if (a != HISTORY_DELETE && (u.receipt || u.confirm_delete_until)) {
     u.confirm_delete_until = 0;
-    setlabel(u.history_delete, "删除文件");
+    setlabel(u.history_delete, T(delete_file));
     show(u.history_delete, u.inbox);
     sensitive(u.history_delete, false);
     for (unsigned i = 0; i < u.history_n; ++i)
@@ -1444,7 +1477,8 @@ static void action(W *button, void *data) {
     if (i == EXPORT && u.enabled[i] && (u.running[i] || u.exporting) &&
         now() >= u.confirm_disable_until) {
       u.confirm_disable_until = now() + 8000;
-      status("再次点击笔记导出，将取消当前导出并关闭服务");
+      status(T(disable_confirm));
+      u.feedback_type = EXPORT_PROMPT;
       return;
     }
     u.confirm_disable_until = 0;
@@ -1467,6 +1501,9 @@ static void action(W *button, void *data) {
       u.pairing = false;
       draft_controls();
       go(u.connected ? SESSION : DISCOVER);
+    } else if (section == PREFERENCES) {
+      go(SETTINGS);
+      update_controls();
     } else if (section == PAIRED)
       command("paired", ",\"page\":0");
     else
@@ -1519,17 +1556,34 @@ static void action(W *button, void *data) {
       u.auto_button = u.automatic[i];
       u.peer_connect = u.connect[i];
       u.forget_button = u.forget_action[i];
-      setlabel(u.forget_button, r->forget_pending ? "立即重试" : "忘记设备");
+      setlabel(u.forget_button, r->forget_pending ? T(retry_now) : T(forget));
       sensitive(u.auto_button, !r->forget_pending);
       if (r->forget_pending)
-        status("%s", "等待对方确认解除配对，期间暂停收发文件");
+        status("%s", T(forget_pending));
       u.auto_checked = r->automatic;
-      setlabel(u.auto_button, r->automatic ? "自动接收 ✓" : "自动接收");
+      setlabel(u.auto_button, r->automatic ? T(auto_on) : T(auto));
       redraw(u.auto_button);
     }
     update_presence();
   } else
     switch (a) {
+    case CHECK_UPDATE:
+      if (OFFICIAL_BUILD && u.page == SETTINGS && !u.checking_update && command("check_update", "")) {
+        u.update_version[0] = u.notes[0] = 0;
+        u.checking_update = true;
+        u.update_message = TXT_checking;
+        update_controls();
+      }
+      break;
+    case INSTALL_UPDATE:
+      if (OFFICIAL_BUILD && u.page == SETTINGS && *u.update_version && *u.notes && !busy() &&
+          command("install_update", ",\"version\":\"%s\"", u.update_version)) {
+        u.installing = true;
+        u.update_message = TXT_installing;
+        rail_controls();
+        update_controls();
+      }
+      break;
     case NAV_BACK: {
       int next = u.page == PIN ? STOP : u.page == COMPOSE ? EDIT_BACK : BACK;
       action(NULL, (void *)(intptr_t)next);
@@ -1587,7 +1641,8 @@ static void action(W *button, void *data) {
       if (u.page == PIN && !u.display_pin && u.expiry > now() &&
           strlen(u.pin) == 6 && command("pin", ",\"code\":\"%s\"", u.pin)) {
         wipe();
-        status("正在验证…");
+        status(T(verifying));
+        u.feedback_type = CONNECTION;
       }
       break;
     case DRAFT:
@@ -1634,24 +1689,33 @@ static void action(W *button, void *data) {
       Number operation = u.file_active ? u.file_operation :
                          u.exporting ? u.export_operation : 0;
       if (operation && command("cancel", ",\"operation\":%llu", operation))
-        status("已请求取消…");
+        status(T(cancel_request));
       break;
     }
     case DISCONNECT:
       if (active_transfer() || *u.ticket) {
-        status("请先结束当前任务");
+        status(T(finish_task));
         break;
       }
       command("disconnect", "");
-      status("正在断开…");
+      status(T(disconnecting));
+      u.feedback_type = CONNECTION;
       break;
     case BACK:
       u.clear_history_pending = false;
-      status("%s", active_transfer() ? "传输中" : "");
+      status("%s", active_transfer() ? T(transferring) : "");
       go(u.connected ? SESSION : DISCOVER);
       break;
     case NEXT:
     case PREVIOUS: {
+      if (u.page == SETTINGS) {
+        if (a == NEXT)
+          u.note_index++;
+        else if (u.note_index)
+          u.note_index--;
+        update_controls();
+        break;
+      }
       if (u.page == EXPORT_CONFIRM) {
         warning_page(a == NEXT ? u.warn_page + 1 : u.warn_page - 1);
         break;
@@ -1699,12 +1763,12 @@ static void action(W *button, void *data) {
       if (!u.forget || now() >= u.confirm_forget_until) {
         u.forget = true;
         u.confirm_forget_until = now() + 8000;
-        setlabel(u.forget_button, "确认忘记");
-        status("%s", "对方确认收到后，双方将解除配对");
+        setlabel(u.forget_button, T(confirm_forget));
+        status("%s", T(forget_hint));
       } else if (command("forget", ",\"peer\":\"%s\"", u.peer)) {
         u.forget = false;
         u.confirm_forget_until = 0;
-        setlabel(u.forget_button, "忘记设备");
+        setlabel(u.forget_button, T(forget));
       }
       break;
     case RENAME:
@@ -1733,15 +1797,17 @@ static void action(W *button, void *data) {
           command("delete_received", ",\"receipt\":%llu,\"page\":%u", u.receipt, u.history_page);
         u.confirm_delete_until = 0;
         u.receipt = 0;
-        setlabel(u.history_delete, "删除文件");
+        setlabel(u.history_delete, T(delete_file));
         sensitive(u.history_delete, false);
         show(u.history_delete, u.inbox);
       } else {
         u.confirm_delete_until = now() + 8000;
-        setlabel(u.history_delete, "确认删除");
+        setlabel(u.history_delete, T(confirm_delete));
         for (unsigned i = 0; i < u.history_n; ++i)
-          if (u.history_data[i].id == u.receipt)
-            status("删除 %s？", u.history_data[i].label);
+          if (u.history_data[i].id == u.receipt) {
+            status(T(delete_prompt), u.history_data[i].label);
+            u.feedback_type = DELETE_PROMPT;
+          }
       }
       break;
     case HISTORY_CLEAR:
@@ -1751,7 +1817,7 @@ static void action(W *button, void *data) {
         command("clear_history", "");
       } else {
         u.clear_history_pending = true;
-        status("再次点击清空历史");
+        status(T(clear_prompt));
       }
       break;
     case OVERLAY:
@@ -1771,7 +1837,7 @@ static void action(W *button, void *data) {
             u.auto_checked = r->automatic;
             redraw(u.auto_button);
             redraw(u.paired[i]);
-            setlabel(u.auto_button, r->automatic ? "自动接收 ✓" : "自动接收");
+            setlabel(u.auto_button, r->automatic ? T(auto_on) : T(auto));
           }
         }
       break;
@@ -1811,28 +1877,28 @@ static gboolean tick(void *ctx) {
   }
   if (u.scanning && u.scan_begin && now() - u.scan_begin >= 5000) {
     u.scan_begin = 0;
-    setlabel(u.near_primary, u.ble_only ? "蓝牙扫描中，暂未发现设备" : "未发现设备");
+    setlabel(u.near_primary, u.ble_only ? T(no_bluetooth) : T(no_devices));
     update_rail();
   }
   if (u.confirm_disable_until && now() >= u.confirm_disable_until) {
     u.confirm_disable_until = 0;
-    if (!strcmp(u.feedback, "再次点击笔记导出，将取消当前导出并关闭服务"))
+    if (u.feedback_type == EXPORT_PROMPT)
       status("%s", "");
   }
   if (u.forget && now() >= u.confirm_forget_until) {
     u.forget = false;
     u.confirm_forget_until = 0;
-    setlabel(u.forget_button, "忘记设备");
+    setlabel(u.forget_button, T(forget));
   }
   if (u.confirm_delete_until && now() >= u.confirm_delete_until) {
     u.confirm_delete_until = 0;
-    setlabel(u.history_delete, "删除文件");
-    if (u.page == HISTORY && !strncmp(u.feedback, "删除 ", strlen("删除 ")))
+    setlabel(u.history_delete, T(delete_file));
+    if (u.page == HISTORY && u.feedback_type == DELETE_PROMPT)
       status("%s", "");
   }
   if (u.expiry && now() >= u.expiry) {
     wipe();
-    status("验证码已超时");
+    status(T(pin_expired));
   }
   if (u.done || (u.closing && now() - u.closing_at > 15000)) {
     if (u.window)
@@ -1885,7 +1951,7 @@ static gboolean touch_up(W *widget, void *event, void *data) {
     if (u.page == DISCOVER)
       CLICK(dx < 0 ? NEAR_NEXT : NEAR_PREV);
     else if (u.page == FILES || u.page == PEERS || u.page == HISTORY ||
-             u.page == EXPORT_CONFIRM || u.page == PAGE_PICKER)
+             u.page == EXPORT_CONFIRM || u.page == SETTINGS || u.page == PAGE_PICKER)
       CLICK(dx < 0 ? NEXT : PREVIOUS);
   } else if (u.page == PAGE_PICKER && fabs(dy) > 120 && fabs(dy) > fabs(dx)) {
     CLICK(dy < 0 ? NEXT : PREVIOUS);
@@ -1922,8 +1988,8 @@ static void page_hint(enum page section, W *box) {
   g.gtk_widget_set_name(hint, "mercury-status");
   pack(box, hint, 0);
 }
-static W *button(W *t, int row, int col, const char *name, int a) {
-  W *b = g.gtk_button_new_with_label(name);
+static W *button(W *t, int row, int col, enum text_id id, int a) {
+  W *b = bind_text(g.gtk_button_new_with_label(translated(id)), id);
   bool tab = a >= TAB_ROW && a < TAB_ROW + SECTIONS;
   bool entry = tab || (a >= SERVICE_ROW && a < SERVICE_ROW + SERVICES) ||
                (a >= RECENT_ROW && a < RECENT_ROW + RECENT) || a == OVERLAY ||
@@ -1962,8 +2028,8 @@ static W *page(void) {
   g.gtk_notebook_append_page((GtkNotebook *)u.pages, v, NULL);
   return v;
 }
-static W *label(W *box, const char *text, int fill) {
-  W *w = g.gtk_label_new(text);
+static W *label(W *box, enum text_id id, int fill) {
+  W *w = bind_text(g.gtk_label_new(translated(id)), id);
   // GTK 2 on Scribe can reserve one full line per glyph when wrapping
   // before allocation. Newlines are explicit. Keep long basenames legible.
   g.set(w, "wrap", 0, "ellipsize", 2, "selectable", 0, NULL);
@@ -1973,21 +2039,21 @@ static W *label(W *box, const char *text, int fill) {
 #include "picker.h"
 static void recent_block(W *parent, int which) {
   struct recent_list *list = &u.recent_view[which];
-  W *gap = label(parent, "", 0);
+  W *gap = label(parent, TXT_empty, 0);
   g.set(gap, "height-request", 55, NULL);
   W *t = grid(parent, 1, 8, 0);
-  W *title = g.gtk_label_new("最近传输");
+  W *title = bind_text(g.gtk_label_new(T(recent)), TXT_recent);
   g.set(title, "xalign", 0.0f, NULL);
   g.gtk_widget_set_name(title, "section-title");
   g.gtk_table_attach_defaults((GtkTable *)t, title, 0, 7, 0, 1);
-  list->more = button(t, 0, 7, "全部", HISTORY_LIST);
+  list->more = button(t, 0, 7, TXT_all, HISTORY_LIST);
   rule(parent);
-  list->empty = label(parent, "暂无传输记录", 0);
+  list->empty = label(parent, TXT_history_empty, 0);
   g.set(list->empty, "xalign", 0.0f, "height-request", 98, NULL);
   g.gtk_widget_set_name(list->empty, "mercury-status");
   t = grid(parent, RECENT, 1, 0);
   for (int i = 0; i < RECENT; i++)
-    list->rows[i] = button(t, i, 0, "", RECENT_ROW + i);
+    list->rows[i] = button(t, i, 0, TXT_empty, RECENT_ROW + i);
 }
 static W *settings_body(W *v) {
   W *body = c.hbox(0, 0);
@@ -1998,16 +2064,16 @@ static W *settings_body(W *v) {
   g.set(rail, "width-request", 335, NULL);
   pack(u.sidebar, rail, 0);
   W *t = grid(rail, SECTIONS, 1, 0);
-  const char *const titles[SECTIONS] = {"文件传输", "已配对设备", "已收文件", "传输历史"};
+  const enum text_id titles[SECTIONS] = {TXT_transfers, TXT_paired, TXT_inbox, TXT_history, TXT_settings};
   for (int i = 0; i < SECTIONS; i++)
     u.tabs[i] = button(t, i, 0, titles[i], TAB_ROW + i);
-  label(rail, "", 1);
+  label(rail, TXT_empty, 1);
   t = grid(rail, 5, 1, 0);
-  u.name_button = button(t, 0, 0, "本机名称", RENAME);
-  const char *const names[] = {"Wi-Fi 待命", "蓝牙待命", "笔记导出"};
+  u.name_button = button(t, 0, 0, TXT_device_name, RENAME);
+  const enum text_id names[] = {TXT_wifi, TXT_bluetooth, TXT_export};
   for (int i = 0; i < SERVICES; i++)
     u.service[i] = button(t, 1 + i, 0, names[i], SERVICE_ROW + i);
-  u.overlay_button = button(t, 4, 0, "悬浮按钮", OVERLAY);
+  u.overlay_button = button(t, 4, 0, TXT_overlay, OVERLAY);
   sensitive(u.overlay_button, false);
   u.rail_state = g.gtk_drawing_area_new();
   g.set(u.rail_state, "height-request", 277, NULL);
@@ -2069,13 +2135,13 @@ static void screen(void) {
   pack(root, v, 1);
   picker_screen(root);
   W *top = grid(v, 1, 12, 0);
-  u.nav_back = button(top, 0, 0, "返回", NAV_BACK);
-  u.head = g.gtk_label_new("Mercury");
+  u.nav_back = button(top, 0, 0, TXT_back, NAV_BACK);
+  u.head = g.gtk_label_new(APP_NAME);
   g.gtk_widget_set_name(u.head, "mercury-title");
   g.gtk_table_attach_defaults((GtkTable *)top, u.head, 1, 11, 0, 1);
-  button(top, 0, 11, "关闭", EXIT);
+  button(top, 0, 11, TXT_close, EXIT);
   rule(v);
-  u.status = label(v, "", 0);
+  u.status = label(v, TXT_empty, 0);
   g.set(u.status, "xalign", 0.0f, NULL);
   g.gtk_widget_set_name(u.status, "mercury-status");
   W *body = settings_body(v);
@@ -2083,29 +2149,29 @@ static void screen(void) {
   g.set(u.pages, "show-tabs", 0, "show-border", 0, NULL);
   pack(body, u.pages, 1);
   W *p = page();
-  u.near_export = label(p, "", 0);
+  u.near_export = label(p, TXT_empty, 0);
   g.set(u.near_export, "xalign", 0.0f, NULL);
   W *t = grid(p, 1, 1, 0);
-  u.draft[0] = button(t, 0, 0, "选择文件", DRAFT);
+  u.draft[0] = button(t, 0, 0, TXT_choose_files, DRAFT);
   t = grid(p, 1, 8, 0);
-  W *near = u.near_title = g.gtk_label_new("附近设备");
+  W *near = u.near_title = bind_text(g.gtk_label_new(T(nearby)), TXT_nearby);
   g.set(near, "xalign", 0.0f, NULL);
   g.gtk_widget_set_name(near, "section-title");
   g.gtk_table_attach_defaults((GtkTable *)t, near, 0, 7, 0, 1);
-  u.refresh = button(t, 0, 7, "刷新", REFRESH);
-  u.stop_connect = button(t, 0, 7, "取消", STOP);
+  u.refresh = button(t, 0, 7, TXT_refresh, REFRESH);
+  u.stop_connect = button(t, 0, 7, TXT_cancel, STOP);
   rule(p);
-  u.near_primary = label(p, "正在查找设备…", 0);
+  u.near_primary = label(p, TXT_scan, 0);
   g.set(u.near_primary, "xalign", 0.0f, "height-request", 98, NULL);
   g.gtk_widget_set_name(u.near_primary, "mercury-status");
   t = g.gtk_table_new(NEAR, 1, 0);
   pack(p, t, 0);
   for (int i = 0; i < NEAR; i++)
-    u.device[i] = button(t, i, 0, "", NEAR_ROW + i);
+    u.device[i] = button(t, i, 0, TXT_empty, NEAR_ROW + i);
   recent_block(p, 0);
   page_hint(DISCOVER, p);
   p = page();
-  u.code = label(p, "", 0);
+  u.code = label(p, TXT_empty, 0);
   g.set(u.code, "height-request", 200, NULL);
   g.gtk_widget_set_name(u.code, "pair-code");
   u.pin_entry = g.gtk_vbox_new(0, 0);
@@ -2123,28 +2189,28 @@ static void screen(void) {
                           NULL, 0);
   pack(p, u.digits, 0);
   t = grid(p, 1, 1, 0);
-  u.submit = button(t, 0, 0, "确认", SUBMIT);
+  u.submit = button(t, 0, 0, TXT_confirm, SUBMIT);
   p = page();
   u.session_list = g.gtk_vbox_new(0, 0);
   pack(p, u.session_list, 0);
   t = g.gtk_table_new(3, 1, 0);
   pack(u.session_list, t, 0);
-  u.draft[1] = button(t, 0, 0, "选择文件", DRAFT);
-  u.send_now = button(t, 1, 0, "发送至", SEND_NOW);
-  u.switch_device = button(t, 2, 0, "切换设备", DISCONNECT);
+  u.draft[1] = button(t, 0, 0, TXT_choose_files, DRAFT);
+  u.send_now = button(t, 1, 0, TXT_send_to, SEND_NOW);
+  u.switch_device = button(t, 2, 0, TXT_switch_device, DISCONNECT);
 
   u.session_dialog = g.gtk_vbox_new(0, 0);
   pack(p, u.session_dialog, 0);
-  W *sheet = panel(u.session_dialog, &u.dialog_title, "分享");
-  u.export_title = label(sheet, "", 0);
-  u.offer = label(sheet, "", 0);
-  u.peer_label = label(sheet, "", 0);
+  W *sheet = panel(u.session_dialog, &u.dialog_title, T(share));
+  u.export_title = label(sheet, TXT_empty, 0);
+  u.offer = label(sheet, TXT_empty, 0);
+  u.peer_label = label(sheet, TXT_empty, 0);
   g.set(u.export_title, "xalign", 0.0f, "max-width-chars", 26, NULL);
   g.set(u.offer, "xalign", 0.0f, "max-width-chars", 26, NULL);
   g.set(u.peer_label, "xalign", 0.0f, "max-width-chars", 26, NULL);
   g.gtk_widget_set_name(u.peer_label, "mercury-status");
-  u.target_action = button(footer(sheet), -1, 0, "发送至", CHANGE_TARGET);
-  picker.open = button(footer(sheet), -1, 0, "选择页面", OPEN_PAGES);
+  u.target_action = button(footer(sheet), -1, 0, TXT_send_to, CHANGE_TARGET);
+  picker.open = button(footer(sheet), -1, 0, TXT_choose_pages, OPEN_PAGES);
   u.bar = g.gtk_progress_bar_new();
   g.set(u.bar, "height-request", 69, NULL);
   g.gtk_widget_set_name(u.bar, "mercury-status");
@@ -2152,63 +2218,63 @@ static void screen(void) {
                           NULL, 0);
   pack(sheet, u.bar, 0);
   t = u.receive_controls = footer(sheet);
-  u.reject = button(t, -1, 0, "拒绝", REJECT);
-  u.accept = button(t, -1, 1, "接收", ACCEPT);
+  u.reject = button(t, -1, 0, TXT_reject, REJECT);
+  u.accept = button(t, -1, 1, TXT_receive, ACCEPT);
   t = u.dialog_buttons = footer(sheet);
-  u.dismiss_share = button(t, -1, 0, "取消", CLOSE_SHARE);
-  u.summary = button(t, -1, 1, "标注汇总", EXPORT_SUMMARY);
-  u.primary = button(t, -1, 2, "发送", PICK);
+  u.dismiss_share = button(t, -1, 0, TXT_cancel, CLOSE_SHARE);
+  u.summary = button(t, -1, 1, TXT_summary, EXPORT_SUMMARY);
+  u.primary = button(t, -1, 2, TXT_send, PICK);
   t = footer(sheet);
-  u.cancel_transfer = button(t, -1, 1, "取消任务", CANCEL);
+  u.cancel_transfer = button(t, -1, 1, TXT_cancel_task, CANCEL);
   recent_block(p, 1);
-  label(p, "", 1);
+  label(p, TXT_empty, 1);
   p = page();
   u.entry = g.gtk_entry_new();
   attach_keyboard(u.entry);
   g.set(u.entry, "height-request", 90, "truncate-multiline", 0, NULL);
   pack(p, u.entry, 0);
-  u.counter = label(p, "", 0);
+  u.counter = label(p, TXT_empty, 0);
   g.g_signal_connect_data(u.entry, "changed", (GCallback)text_count, NULL, NULL,
                           0);
   t = grid(p, 1, 1, 0);
-  button(t, 0, 0, "保存", EDIT_DONE);
+  button(t, 0, 0, TXT_save, EDIT_DONE);
   p = page();
   t = grid(p, 1, 2, 0);
-  u.up = button(t, 0, 0, "上一级", UP);
-  u.send = button(t, 0, 1, "完成", SEND);
+  u.up = button(t, 0, 0, TXT_up, UP);
+  u.send = button(t, 0, 1, TXT_done, SEND);
   rule(p);
-  u.empty_files = label(p, "此文件夹中没有可发送的文档", 0);
+  u.empty_files = label(p, TXT_files_empty, 0);
   t = grid(p, ROWS, 1, 0);
   for (int i = 0; i < ROWS; i++)
-    u.files[i] = button(t, i, 0, "—", BOOK_ROW + i);
+    u.files[i] = button(t, i, 0, TXT_empty, BOOK_ROW + i);
   page_hint(FILES, p);
   p = page();
   t = grid(p, 1, 1, 0);
-  u.add_peer = button(t, 0, 0, "配对新设备", ADD_PEER);
-  u.empty_peers = label(p, "暂无已配对设备", 0);
+  u.add_peer = button(t, 0, 0, TXT_pair_new, ADD_PEER);
+  u.empty_peers = label(p, TXT_paired_empty, 0);
   t = g.gtk_table_new(ROWS * 2, 1, 0);
   pack(p, t, 0);
   for (int i = 0; i < ROWS; i++) {
-    u.paired[i] = button(t, 2 * i, 0, "—", PEER_ROW + i);
+    u.paired[i] = button(t, 2 * i, 0, TXT_empty, PEER_ROW + i);
     W *actions = u.peer_actions[i] = c.hbox(1, 0);
     g.gtk_table_attach_defaults((GtkTable *)t, actions, 0, 1, 2 * i + 1,
                                 2 * i + 2);
-    u.connect[i] = button(actions, -1, 0, "连接设备", CONNECT_PAIRED);
-    u.automatic[i] = button(actions, -1, 0, "自动接收", AUTO_RECEIVE);
-    u.forget_action[i] = button(actions, -1, 0, "忘记设备", FORGET);
+    u.connect[i] = button(actions, -1, 0, TXT_connect, CONNECT_PAIRED);
+    u.automatic[i] = button(actions, -1, 0, TXT_auto, AUTO_RECEIVE);
+    u.forget_action[i] = button(actions, -1, 0, TXT_forget, FORGET);
   }
   page_hint(PEERS, p);
   p = page();
   t = grid(p, 1, 8, 0);
-  W *history_label = u.history_title = g.gtk_label_new("传输历史");
+  W *history_label = u.history_title = bind_text(g.gtk_label_new(T(history)), TXT_history);
   g.gtk_widget_set_name(history_label, "section-title");
   g.set(history_label, "xalign", 0.0f, NULL);
   g.gtk_table_attach_defaults((GtkTable *)t, history_label, 0, 5, 0, 1);
-  u.history_delete = button(t, 0, 5, "删除文件", HISTORY_DELETE);
+  u.history_delete = button(t, 0, 5, TXT_delete_file, HISTORY_DELETE);
   g.set(u.history_delete, "width-request", 214, NULL);
-  u.history_clear = button(t, 0, 7, "清空", HISTORY_CLEAR);
+  u.history_clear = button(t, 0, 7, TXT_clear, HISTORY_CLEAR);
   rule(p);
-  u.empty_history = label(p, "暂无传输记录", 0);
+  u.empty_history = label(p, TXT_history_empty, 0);
   W *empty[] = {u.empty_files, u.empty_peers, u.empty_history};
   for (int i = 0; i < 3; i++) {
     g.set(empty[i], "xalign", 0.0f, "height-request", 98, NULL);
@@ -2216,23 +2282,44 @@ static void screen(void) {
   }
   t = grid(p, HISTORY_ROWS, 1, 0);
   for (int i = 0; i < HISTORY_ROWS; i++)
-    u.history_rows[i] = button(t, i, 0, "", HISTORY_ROW + i);
+    u.history_rows[i] = button(t, i, 0, TXT_empty, HISTORY_ROW + i);
   page_hint(HISTORY, p);
   p = page();
   u.warn_wrap = g.gtk_vbox_new(0, 0);
   pack(p, u.warn_wrap, 0);
-  sheet = panel(u.warn_wrap, &u.warning_title, "部分标注无法导出");
-  u.warning_doc = label(sheet, "", 0);
+  sheet = panel(u.warn_wrap, &u.warning_title, T(warning));
+  bind_text(u.warning_title, TXT_warning);
+  u.warning_doc = label(sheet, TXT_empty, 0);
   g.set(u.warning_doc, "xalign", 0.0f, "max-width-chars", 25, NULL);
-  u.export_warning = label(sheet, "", 0);
+  u.export_warning = label(sheet, TXT_empty, 0);
   g.set(u.export_warning, "xalign", 0.0f, "max-width-chars", 25, NULL);
-  W *warning_note = label(sheet, "继续发送的 PDF 将缺少这些标注。", 0);
+  W *warning_note = label(sheet, TXT_warning_detail, 0);
   g.set(warning_note, "xalign", 0.0f, NULL);
   g.gtk_widget_set_name(warning_note, "mercury-status");
   t = footer(sheet);
-  button(t, -1, 0, "取消", EXPORT_REJECT);
-  button(t, -1, 1, "仍然发送", EXPORT_ALLOW);
+  button(t, -1, 0, TXT_cancel, EXPORT_REJECT);
+  button(t, -1, 1, TXT_send_anyway, EXPORT_ALLOW);
   page_hint(EXPORT_CONFIRM, p);
+  p = page();
+  W *language = label(p, TXT_language, 0);
+  g.set(language, "xalign", 0.0f, NULL);
+  g.gtk_widget_set_name(language, "section-title");
+  t = grid(p, 1, 3, 0);
+  for (int i = 0; i < 3; ++i)
+    u.language[i] = button(t, 0, i, language_labels[i], LANGUAGE_ROW + i);
+  rule(p);
+  u.update_button = button(grid(p, 1, 1, 0), 0, 0, TXT_check_update, CHECK_UPDATE);
+  u.update_state = label(p, TXT_empty, 0);
+  u.update_notes = label(p, TXT_empty, 0);
+  g.set(u.update_notes, "xalign", 0.0f, NULL);
+  g.gtk_widget_set_name(u.update_notes, "mercury-status");
+  t = grid(p, 1, 3, 0);
+  u.notes_prev = button(t, 0, 0, TXT_prev, PREVIOUS);
+  u.notes_page = g.gtk_label_new("");
+  g.gtk_table_attach_defaults((GtkTable *)t, u.notes_page, 1, 2, 0, 1);
+  u.notes_next = button(t, 0, 2, TXT_next, NEXT);
+  u.restart_hint = label(p, TXT_restart_hint, 0);
+  u.install = button(grid(p, 1, 1, 0), 0, 0, TXT_install, INSTALL_UPDATE);
   clear_offer();
   render_near();
   g.gtk_widget_show_all(root);
@@ -2240,6 +2327,7 @@ static void screen(void) {
     show(u.peer_actions[i], false);
   for (int i = 0; i < PAGES; i++)
     show(u.page_number[i], false);
+  update_controls();
   u.recent_ok = true;
   clear_recent();
   show(u.near_export, false);
@@ -2255,7 +2343,7 @@ static void screen(void) {
 static bool start_agent(void) {
   struct sockaddr_un address = {.sun_family = AF_UNIX,
                                 .sun_path =
-                                    "/pdata/mercury/mercury.sock"};
+                                    APP_STATE "/mercury.sock"};
   long long until = now() + 3000;
   do {
     channel = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -2276,6 +2364,8 @@ static bool stop_agent(void) {
   return true;
 }
 int main(int argc, char **argv) {
+  if (OFFICIAL_BUILD && argc == 4 && (!strcmp(argv[1], "--kpm-check") || !strcmp(argv[1], "--kpm-install")))
+    return kpm_bridge(!strcmp(argv[1], "--kpm-install"), argv[2], argv[3]);
   signal(SIGTERM, signal_ui);
   signal(SIGINT, signal_ui);
   signal(SIGHUP, signal_ui);

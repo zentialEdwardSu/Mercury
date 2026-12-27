@@ -14,7 +14,7 @@ impl Model {
         let folder = path
             .parent()
             .filter(|p| p.is_absolute() && p.is_dir())
-            .ok_or("文件夹已移动")?;
+            .ok_or("folder_moved")?;
         std::process::Command::new("explorer.exe")
             .arg(folder)
             .spawn()
@@ -22,9 +22,9 @@ impl Model {
         Ok(())
     }
     fn stamp(path: &Path) -> Result<String> {
-        let meta = path.symlink_metadata().map_err(|_| "文件不存在或已移动")?;
+        let meta = path.symlink_metadata().map_err(|_| "file_moved")?;
         if !path.is_absolute() || !meta.is_file() {
-            return Err("文件已变更".into());
+            return Err("file_changed".into());
         }
         Ok(format!(
             "{:?}-{:?}-{}",
@@ -36,7 +36,7 @@ impl Model {
     pub(super) fn saved(&mut self, path: &Path, peer: &str, open: bool) {
         let stamp = Self::stamp(path).ok();
         self.append(json!({"id":id(),"time":millis(),"name":path.file_name().unwrap_or_default().to_string_lossy(),
-          "size":path.metadata().map_or(0,|m|m.len()),"peer":peer,"incoming":true,"status":"已接收",
+          "size":path.metadata().map_or(0,|m|m.len()),"peer":peer,"incoming":true,"status":"received",
           "storedPath":path,"stamp":stamp,"deletable":stamp.is_some(),"folder":true}));
         if open
             && self.open_after
@@ -50,24 +50,38 @@ impl Model {
             .history
             .iter_mut()
             .find(|v| v["id"] == target && v["incoming"] == true)
-            .ok_or("收件记录不存在")?;
-        let path = PathBuf::from(item["storedPath"].as_str().ok_or("没有保存位置")?);
+            .ok_or("receipt_missing")?;
+        let path = PathBuf::from(item["storedPath"].as_str().ok_or("location_missing")?);
         if !delete {
             return Self::open_parent(&path);
         }
         if item["deletable"] != true
-            || item["status"] != "已接收"
+            || item["status"] != "received"
             || item["stamp"] != Self::stamp(&path)?
         {
-            return Err("文件已变更，未删除".into());
+            return Err("file_changed_kept".into());
         }
         persistence::prepare_delete(&self.db, target).map_err(err)?;
         if item["stamp"] != Self::stamp(&path)? {
-            return Err("文件已变更，未删除".into());
+            return Err("file_changed_kept".into());
         }
         fs::remove_file(&path).map_err(err)?;
         self.mark_deleted(target)
     }
+}
+
+pub(crate) fn language(app: &tauri::AppHandle, preference: Option<&str>) -> Result<Value> {
+    let host = app.state::<Host>();
+    let db = host.shared.lock().unwrap().db.clone();
+    let choice = if let Some(pref) = preference {
+        db.set("language", pref).map_err(err)?;
+        pref.to_owned()
+    } else {
+        db.get::<String>("language")
+            .map_err(err)?
+            .unwrap_or_else(|| "system".into())
+    };
+    Ok(crate::language::windows_preference(&choice))
 }
 
 fn shutdown(ui: &Shared, thread: std::thread::JoinHandle<()>) {
@@ -92,7 +106,7 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
     });
     let main = app
         .get_webview_window("main")
-        .ok_or_else(|| io::Error::other("主窗口缺失"))?;
+        .ok_or_else(|| io::Error::other("window_missing"))?;
     // Limit this to the embedded browser. The native tray menu and text editing
     // shortcuts are independent of the WebView2 page menu.
     main.with_webview(|view| {
@@ -104,10 +118,11 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
                 .and_then(|settings| settings.SetAreDefaultContextMenusEnabled(false))
         };
         if let Err(error) = result {
-            eprintln!("无法关闭 WebView2 默认菜单（{error}）");
+            eprintln!("Could not disable default WebView2 menus ({error})");
         }
     })?;
     // If the shell cannot create a tray icon, keep the normal close behavior.
+    language(app.handle(), None)?;
     let tray_ready = tray::install(app).is_ok();
     if tray_ready {
         shared.lock().unwrap().attention = Some(app.handle().clone());
@@ -141,7 +156,7 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
         let current = host.state.inbox_override();
         let mut selected = None;
         if action == "pickInbox" {
-            let mut picker = app.dialog().file().set_title("选择接收文件夹");
+            let mut picker = app.dialog().file().set_title(crate::language::text("Choose download folder", "选择接收文件夹"));
             if let Some(start) = current
                 .as_ref()
                 .ok()
@@ -159,17 +174,17 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
         if selected.is_some() || action == "resetInbox" {
             let mut m = host.shared.lock().unwrap();
             if m.busy || m.active.is_some() || m.prompt.is_some() || m.request.is_some() {
-                return Err("请在当前传输或配对结束后更改保存位置".into());
+                return Err("location_busy".into());
             }
             if let Some(path) = selected {
                 host.state
                     .set_inbox(&path)
-                    .map_err(|_| "该文件夹不可写或不可用，请重新选择")?;
+                    .map_err(|_| "folder_unwritable")?;
             } else {
-                state::default_inbox().map_err(|_| "无法获取系统下载目录")?;
+                state::default_inbox().map_err(|_| "downloads_unavailable")?;
                 host.state
                     .reset_inbox()
-                    .map_err(|_| "无法恢复默认保存位置")?;
+                    .map_err(|_| "reset_failed")?;
             }
             // Config holds a snapshot of the inbox. Retire any idle session.
             m.restart = true;
@@ -211,7 +226,7 @@ pub async fn mercury(app: tauri::AppHandle, action: String, data: Value) -> Resu
                 .collect::<Result<Vec<_>>>()?;
             let mut m = host.shared.lock().unwrap();
             if m.busy {
-                return Err("请等待当前操作完成".into());
+                return Err("busy".into());
             }
             if !paths.is_empty() {
                 m.add(paths)?

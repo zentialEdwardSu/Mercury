@@ -21,6 +21,10 @@ export const files = [
 ]
 
 interface Driver {
+  updateActions: string[]
+  updateAvailable?: boolean
+  updateReady?: boolean
+  updateError?: string
   exportResult?: 'cancel' | 'fail'
   running(): RunningTransfer
   failedReads: number
@@ -63,6 +67,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
     const listeners = new Map<string, number>()
     let revision = 0
     window.driver = {
+      updateActions: [],
       requests: [],
       windowActions: [],
       maximized: false,
@@ -89,7 +94,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
       __TAURI_INTERNALS__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback: (cb: (event: unknown) => void) => callbacks.push(cb) - 1,
-        async invoke(command: string, args: { action: string; data: object; event: string; handler: number }) {
+        async invoke(command: string, args: { preference?: string; action: string; data: object; event: string; handler: number }) {
           if (command === 'plugin:event|listen') {
             if (failSubscription && args.event === 'mercury-change') {
               failSubscription = false
@@ -119,11 +124,35 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
             if (args.action === 'disable') log.enabled = false
             if (args.action === 'clear') log.entries = []
             if (args.action === 'export') {
-              if (window.driver.exportResult === 'fail') throw '日志包写入失败'
+              if (window.driver.exportResult === 'fail') throw 'log_write_short'
               return { saved: window.driver.exportResult !== 'cancel', records: log.entries.length }
             }
             localStorage.setItem('test-journal', JSON.stringify(log))
             return { ...log, limit: 500, storageError: false }
+          }
+          if (command === 'language') {
+            if (args.preference) localStorage.setItem('test-language', args.preference)
+            const preference = localStorage.getItem('test-language') ?? 'system'
+            const system = navigator.language.startsWith('zh') ? 'zh-CN' : 'en'
+            return { preference, language: preference === 'system' ? system : preference }
+          }
+          if (command === 'update') {
+            const driver = window.driver
+            driver.updateActions.push(args.action)
+            if (localStorage.getItem('test-dev')) {
+              return { automatic: false, development: true, ready: false, offer: null }
+            }
+            if (driver.updateError) throw driver.updateError
+            if (args.action === 'enable' || args.action === 'disable') {
+              localStorage.setItem('test-auto', String(args.action === 'enable'))
+            }
+            if (args.action === 'download') driver.updateReady = true
+            return {
+              automatic: localStorage.getItem('test-auto') !== 'false',
+              offer: driver.updateAvailable ? { version: '1.2.0', size: 3145728,
+                notes: '## Mercury v1.2.0\n### Fixes\n- **client** - Improve file transfers ([deadbee](https://github.com/zentialEdwardSu/Mercury/commit/deadbeef))' } : null,
+              ready: !!driver.updateReady,
+            }
           }
           if (command === 'preferences') {
             if (args.action === 'grant') window.driver.permissions = true
@@ -135,7 +164,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
               return { version: '1.1.5', inbox: driver.customFolder ?? 'C:\\Users\\Alex\\Downloads\\Mercury',
                 customInbox: !!driver.customFolder, openAfter: !!driver.openAfter }
             }
-            return { version: '1.1.5', missing: window.driver.permissions ? [] : ['通知', '附近设备'] }
+            return { version: '1.1.5', missing: window.driver.permissions ? [] : ['notifications', 'nearby'] }
           }
           if (command !== 'mercury') throw new Error('unknown command')
           const request = { action: args.action, ...args.data } as Action
@@ -158,7 +187,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
             }
             case 'deleteReceived': {
               const entry = state.history.find(r => r.id === request.id)!
-              entry.status = '已删除'; entry.deletable = false
+              entry.status = 'deleted'; entry.deletable = false
               break
             }
             case 'clear': state.history = []; break
@@ -173,18 +202,18 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
               break
             case 'pair':
               if (log.enabled) {
-                log.entries.unshift({ seq: 1, time: Date.now(), level: 'info', message: '开始配对' })
+                log.entries.unshift({ seq: 1, time: Date.now(), level: 'info', message: 'Pairing started' })
                 localStorage.setItem('test-journal', JSON.stringify(log))
               }
               state.prompt = { kind: 'code', id: 'pair', code: '123456', message: '在客厅平板上输入' }
               break
             case 'respond':
-              if (state.prompt?.id !== request.id) throw new Error('请求已失效')
+              if (state.prompt?.id !== request.id) throw new Error('request_invalid')
               if (state.prompt?.kind === 'pin' && request.value === '001234') state.peers[2].paired = true
               state.prompt = null
               break
             case 'send':
-              state.transfer = { kind: 'running', id: 'send-' + revision, stage: '正在发送', canCancel: true, active: {
+              state.transfer = { kind: 'running', id: 'send-' + revision, stage: 'sending', canCancel: true, active: {
                 name: state.files[0].name, bytes: 2400000, size: 4800000,
                 peer: state.peers.find(p => p.id === request.id)!.name,
                 incoming: false, index: 1, count: state.files.length, phase: 'sending',
@@ -200,7 +229,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
             window.driver.snapshotReads++
             if (window.driver.failedReads > 0) {
               window.driver.failedReads--
-              throw new Error('读取状态失败')
+              throw new Error('read_failed')
             }
             if (window.driver.holdNextSnapshot) {
               window.driver.holdNextSnapshot = false
@@ -213,5 +242,5 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
     })
   }, { initial: { ...base, ...override }, files, failSubscription })
   await page.goto('/')
-  await page.getByRole('button', { name: /修改本机名称/ }).waitFor()
+  await page.getByRole('button', { name: /修改本机名称|Rename device/ }).waitFor()
 }

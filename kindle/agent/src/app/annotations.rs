@@ -20,7 +20,7 @@ fn bad() -> io::Error {
 }
 
 pub(super) fn locate(path: &Path, book: bool) -> Result<Option<Notes>, &'static str> {
-    let missing = "无法核对原文和笔迹";
+    let missing = "source_mismatch";
     let name = literal(path.to_str().ok_or(missing)?);
     let sql = format!(
         "SELECT DISTINCT json_array(p_cdeKey,p_titles_0_nominal)
@@ -42,7 +42,7 @@ pub(super) fn locate(path: &Path, book: bool) -> Result<Option<Notes>, &'static 
         return Ok(None);
     }
     if !ink.is_file() || fs::canonicalize(&ink).ok().as_ref() != Some(&ink) {
-        return Err("未找到本机手写批注");
+        return Err("no_annotations");
     }
     let mut notes = Notes {
         key,
@@ -51,8 +51,8 @@ pub(super) fn locate(path: &Path, book: bool) -> Result<Option<Notes>, &'static 
         map: String::new(),
     };
     notes.map = notes.snapshot(book).map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock => "请等待批注保存完成",
-        _ => "无法核对批注位置",
+        io::ErrorKind::WouldBlock => "saving_annotations",
+        _ => "annotation_position",
     })?;
     Ok(Some(notes))
 }

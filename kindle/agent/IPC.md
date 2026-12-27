@@ -2,6 +2,8 @@
 
 The KPM launcher starts a single persistent daemon (`mercury-agent --service`) with `umask 077`. The GTK 2 UI (`mercury-ui`) connects to `/pdata/mercury/mercury.sock`, a mode `0600` `AF_UNIX` / `SOCK_SEQPACKET` socket inside `/pdata/mercury` (mode `0700`, owned by the service UID). The agent holds an exclusive non-blocking `flock` on `service.lock` and verifies the client's effective UID via `SO_PEERCRED`.
 
+Mercury Dev uses `/pdata/mercury-dev/mercury.sock` and its own state, inbox and launcher. The local language preference is independent for each installation. The agent emits stable codes for errors and status, and the UI formats them in the active language. User data such as peer and document names is displayed verbatim. The `batch` field on `file_offer`, `waiting` and `file_preparing` supplies a file count when a batch label is needed.
+
 Each datagram is a single flat UTF-8 JSON object of at most `32,768` bytes. The UI has three seconds to send its initial greeting after the agent accepts the socket. Outbound event writes time out after `300 ms` so a stalled UI cannot hold radio ownership. This local IPC remains protocol version `1`; network transfers use [Mercury File Protocol v3](../../protocol/README.md).
 
 ## Envelope and Lifecycle
@@ -21,6 +23,9 @@ The [request parser](src/ipc.rs) validates the following fields.
 | --- | --- | --- |
 | `hello` | *(none; `gen: 0`)* | Initial handshake; triggers a full state snapshot and overlay sync. |
 | `services` | `service` (`"wifi"`, `"bluetooth"`, or `"export"`), `enabled` (bool) | Updates persisted standby/export preference. |
+| `language` | `language` (`system`, `en`, `zh-CN`) | Save the preference and republish the effective locale, restarting the share watcher if needed. |
+| `check_update` | *(none)* | Check the official Kindle source and request English notes on demand. |
+| `install_update` | `version` | Confirm the exact offer sent to this UI. Recheck the source and require an idle reader before closing and installing. |
 | `overlay` | `enabled` (bool) | Enables or disables `mercury-share` and saves the preference. |
 | `discover` | *(none)* | Starts or refreshes automatic nearby discovery. |
 | `select` | `row` (u64) | Selects a discovery candidate for pairing/connect or as a pending export recipient. |
@@ -57,7 +62,9 @@ The [agent](src/app.rs) and its [background tasks](src/app/tasks.rs) emit these 
 
 | `event` | Additional Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `version`, `name`, `count`, `revision` | Initial attach snapshot header (agent version, local name, outbox count and revision). |
+| `hello` | `version`, `name`, `count`, `revision`, `language`, `locale` | Initial attach snapshot, including saved language and effective locale. |
+| `language` | `language`, `locale` | Update existing labels using the effective locale (`zh-CN` or `en`). |
+| `update` | `state`, optional `version` and `notes` | `available` supplies the offered version and plain-text notes. Other states are `current`, `busy`, `invalid`, `source`, `kpm`, `failed`, `recovery` and `dev`. Detach invalidates offers and cancels checks. |
 | `ack` | `id` | Confirms acceptance of request `id`. |
 | `local_name` | `name` | Updated local display name. |
 | `idle`, `closed` | *(none)* | Agent is idle (no active session/connect/export) or shutting down. |
@@ -100,11 +107,11 @@ The [agent](src/app.rs) and its [background tasks](src/app/tasks.rs) emit these 
 | `export_warning` | `operation`, `name`, `pages` (1-based damaged source pages for fixed layouts), `unlocated` (count) | Partial conversion warning awaiting `confirm_export`. |
 | `export_queued` | `operation` (file exchange), `name` | Checked PDF handed off to the transfer session; final outcome still requires a saved receipt. |
 | `export_error` | `message`, `reset` (bool) | Export failed or stopped (`reset: true` clears the share selection). |
-| `error` | `message` | Display the agent's current error. |
+| `error` | `message` | Localize the agent’s error code. |
 
 ## Security, Detach, and Export Rules
 
 - **No UI filesystem paths:** The UI passes only page-local integer handles; `mercury-agent` opens files relative to its own `/mnt/us/documents` directory descriptor.
 - **Window close and standby:** Disconnecting the UI socket stops unpaired discovery and cancels in-progress pairing, while approved transfers and pending export decisions survive. When either standby transport is disabled, idle foreground sessions are released and only enabled trusted standby transports resume; with both disabled, only the local daemon and any enabled share watcher remain active. Reattaching with `hello` receives a fresh snapshot.
-- **Share overlay (`mercury-share`):** On UI attach, the agent restores the saved share-button preference (default on) and spawns `mercury-share --managed` if needed. The child signals readiness only after subscribing to X11 (4-second timeout, independent of discovery). Detaching the UI leaves the watcher running; disabling the toggle, disabling `export`, or shutting down stops it.
+- **Share overlay (`mercury-share`):** On UI attach, the agent restores the saved share-button preference (default on for distribution, off for Dev) and spawns `mercury-share --managed` if needed. The child signals readiness only after subscribing to X11 (4-second timeout, independent of discovery). Detaching the UI leaves the watcher running; disabling the toggle, disabling `export`, or shutting down stops it.
 - **Export recipient binding:** Selecting a paired peer pins its identity while conversion, validation, SHA-256 hashing, and any warning confirmation run locally without holding a wireless session open. After confirmation, the agent allows up to `30 seconds` to rediscover that exact paired identity. Cancellation, a modified source file, or an identity mismatch aborts release of the PDF.

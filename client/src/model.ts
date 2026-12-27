@@ -105,10 +105,6 @@ export function fileSize(bytes: number) {
   return Number(value.toFixed(value < 10 ? 2 : 1)) + ' ' + units[index]
 }
 
-export function bundleName(files: DraftFile[]) {
-  return files.length === 1 ? files[0].name : files.length + ' 个文件'
-}
-
 // The service owns identity and pairing. Equal names never grant access.
 export function visiblePeers(peers: Peer[]) {
   const byId = new Map<string, Peer>()

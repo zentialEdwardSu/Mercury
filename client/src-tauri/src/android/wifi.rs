@@ -20,10 +20,10 @@ fn status(app: &AppHandle, ui: &Shared, check_direct: bool) -> Value {
 
 fn prerequisites(state: &Value) -> Result<(), &'static str> {
     for (key, reason) in [
-        ("supported", "手机不支持 Wi-Fi Direct"),
-        ("nearby", "缺少附近设备权限"),
-        ("fine", "缺少精确位置权限"),
-        ("location", "系统定位服务已关闭"),
+        ("supported", "direct_unsupported"),
+        ("nearby", "nearby_missing"),
+        ("fine", "precise_missing"),
+        ("location", "location_off"),
     ] {
         if state[key] == false {
             return Err(reason);
@@ -66,13 +66,13 @@ pub(super) fn authorize(
         m.wifi_issue = Some(reason.into());
         return false;
     }
-    m.set_stage("正在连接");
+    m.set_stage("connecting");
     attempt.check().is_ok()
 }
 
 fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), &'static str> {
     if !visible() {
-        return Err("应用在后台，无法确认直连");
+        return Err("direct_background");
     }
     let initial = status(app, ui, true);
     let wifi = initial["wifi"].as_str();
@@ -91,9 +91,9 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
         .min(Instant::now() + Duration::from_secs(60));
     let needs_panel = wifi == Some("off") && initial["direct"] == false;
     let message = if needs_panel {
-        "Wi-Fi Direct 已停用，是否打开系统 Wi-Fi 面板并继续传输？"
+        "open_wifi_panel"
     } else {
-        "需要允许系统调整无线连接以传输文件"
+        "direct_consent"
     };
     ui.lock().unwrap().journal.note(Code::DirectConsent);
     let answer = worker::question(
@@ -105,28 +105,28 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
     );
     match answer {
         Ok(answer) if answer == "yes" => ui.lock().unwrap().journal.note(Code::DirectAllowed),
-        Ok(_) => return Err("本机拒绝了无线连接请求"),
+        Ok(_) => return Err("direct_declined"),
         Err(error) => {
             ui.lock()
                 .unwrap()
                 .journal
                 .capture(Code::DirectCheckFailed, "worker::question", &error);
             return Err(if Instant::now() >= until {
-                "等待确认无线连接超时"
+                "direct_timeout"
             } else {
-                "无线连接确认已中断"
+                "direct_interrupted"
             });
         }
     }
     if !visible() || !ui.lock().unwrap().can_cancel() || attempt.check().is_err() {
-        return Err("无线连接确认已中断");
+        return Err("direct_interrupted");
     }
     if needs_panel {
         match call(app, "openWifiPanel", json!({})) {
             Ok(data) if data["opened"] == true => {
                 let mut m = ui.lock().unwrap();
                 m.journal.note(Code::WifiPanel);
-                m.set_stage("等待开启 Wi-Fi");
+                m.set_stage("waiting_wifi");
             }
             Ok(_) => {}
             Err(error) => {
@@ -134,7 +134,7 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
                     Code::DirectCheckFailed,
                     Failure::text("openWifiPanel", error),
                 );
-                return Err("无法打开系统 Wi-Fi 面板");
+                return Err("wifi_panel_failed");
             }
         }
     }
@@ -148,7 +148,7 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
     let mut p2p_until = None;
     loop {
         if attempt.check().is_err() || !ui.lock().unwrap().can_cancel() {
-            return Err("等待无线网络时连接请求已失效");
+            return Err("direct_expired");
         }
         let state = status(app, ui, !needs_panel);
         if state != previous {
@@ -167,10 +167,10 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
             return Ok(());
         }
         match state["wifi"].as_str() {
-            Some("off") if !panel || now >= deadline => return Err("手机 Wi-Fi 仍未开启"),
+            Some("off") if !panel || now >= deadline => return Err("phone_wifi_off"),
             Some("off" | "starting") => {
                 if now >= deadline {
-                    return Err("等待 Wi-Fi 开启超时");
+                    return Err("wifi_timeout");
                 }
             }
             Some("on") if state["direct"] == false => {
@@ -179,12 +179,12 @@ fn check(app: &AppHandle, ui: &Shared, attempt: &WirelessAttempt) -> Result<(), 
                     deadline.min(now + Duration::from_secs(6))
                 });
                 if now >= end {
-                    return Err("Wi-Fi 已开启，但 Wi-Fi Direct 服务未就绪");
+                    return Err("direct_unavailable");
                 }
             }
             // If the vendor cannot report P2P state, let the SDK try as before.
             _ if visible() => return Ok(()),
-            _ if now >= deadline => return Err("等待返回 Mercury 超时"),
+            _ if now >= deadline => return Err("foreground_timeout"),
             _ => {}
         }
         std::thread::sleep(Duration::from_millis(200));

@@ -12,7 +12,19 @@ Extract the ZIP on a Windows x64 machine with WebView2. Keep `Mercury.exe`, `pee
 
 The installer puts the app in `%LOCALAPPDATA%\Programs\Mercury` and adds a Start menu shortcut. Portable and installed copies share the same user data. Run only one at a time.
 
-Closing the window leaves Mercury in the tray. Click its icon to reopen it. Before updating, exit Mercury from the tray menu. The installer backs up the previous executable and libraries. To restore them from the latest backup, run `.\Install.ps1 -Rollback`. An incomplete backup stops the rollback.
+Closing the window leaves Mercury in the tray. Click its icon to reopen it. Exit from the tray before a manual installation or rollback. To restore an installed copy from its latest backup, run `.\Install.ps1 -Rollback` from an extracted ZIP. An incomplete backup stops the rollback.
+
+## Updates and language
+
+Mercury checks the latest stable GitHub Release at startup and periodically while visible. A dot on the settings button indicates an available update. In **Settings → Updates**, turn off **Check automatically** for manual checks only. Review the English release notes and select **Download**. After verification, confirm installation or choose **Later**. Finish transfers and pairing before installing.
+
+On Windows, **Install and restart** backs up the three binaries to a `backup-*` directory beside the running application. The updater waits for Mercury to exit, replaces those files in the same folder and restarts it. If replacement or launch fails it attempts to restore the backup. For manual recovery of a portable copy, close Mercury and copy all three binaries from the backup to the original folder.
+
+On Android, allow Mercury to install apps from this source if prompted, return to Mercury, select **Install update** again and confirm in the system installer. The APK must have the same application ID and signing certificate and a higher version code. Mercury leaves the app and data intact on a mismatch.
+
+The [shared updater](src-tauri/src/updater) accepts HTTPS downloads from the Mercury repository and GitHub asset hosts. It checks the size and SHA-256 digest against the same release's metadata and `SHA256SUMS.txt`. This trusts the release publisher. A replacement of both package and checksum cannot be detected by the checksum alone.
+
+Choose the system language, English or Simplified Chinese under **Settings → Language**. The selection persists on this device. Interface labels and transfer history change immediately. Logs, exported reports and release notes are in English. Original filenames, device names and external error details are preserved.
 
 ## Send and receive
 
@@ -24,7 +36,7 @@ If the computer uses Ethernet and the phone is off the local network, leave Wi-F
 
 With Bluetooth enabled, Windows keeps scanning and advertising when Wi-Fi is off, including when Ethernet is disconnected. A visible device can still require Wi-Fi Direct to transfer files.
 
-**忘记设备** keeps the pairing until both devices confirm removal over an authenticated connection. **待解除配对** persists across restarts and pauses file transfers with that device. Open an updated version of Mercury on both devices and keep a usable LAN or Wi-Fi Direct route available. Discovery retries the request, or you can tap **立即重试**. For a Scribe using Bluetooth discovery alone, select the phone or PC from the Scribe. Previously received files stay in place.
+**Forget device** keeps the pairing until both devices confirm removal over an authenticated connection. **Unpairing pending** persists across restarts and pauses file transfers with that device. Open an updated version of Mercury on both devices and keep a usable LAN or Wi-Fi Direct route available. Discovery retries the request, or you can tap **Retry now**. For a Scribe using Bluetooth discovery alone, select the phone or PC from the Scribe. Previously received files stay in place.
 
 The progress bar counts bytes. Even at 100%, the receiver still needs to verify and save the file, and the sender needs confirmation of that save. A batch success screen appears only after every item succeeds. If the transfer stops partway through, history still lists the files already delivered.
 
@@ -42,11 +54,11 @@ Windows saves to `Downloads\Mercury` by default. Change the destination in setti
 
 ### Diagnostic logs
 
-Open **应用设置** and enable **记录诊断日志** before reproducing a problem. Both clients default to off. The native worker keeps the latest 500 events locally, including the selected route, transfer phases, disconnect reason, retries and cleanup. **查看日志** shows the newest event first. **仅看异常** filters the view to warnings and errors. Task numbers are local to one installation. Compare elapsed milliseconds within one task, since device clocks may differ.
+Open **Settings** and enable **Record diagnostics** before reproducing a problem. Both clients default to off. The native worker keeps the latest 500 events locally, including the selected route, transfer phases, disconnect reason, retries and cleanup. **View log** shows the newest event first. **Issues only** filters the view to warnings and errors. Task numbers are local to one installation. Compare elapsed milliseconds within one task, since device clocks may differ.
 
-Choose **导出日志包** and select a location in the system save dialog. The ZIP includes a readable UTC timeline (`report.txt`), structured events in chronological order (`events.jsonl`) and app version, OS family, architecture and export metadata (`environment.json`). An export always includes the full retained log, even with the filter on or recording paused. Schema 2 keeps event labels separate from the original error text, debug representation, source chain and available OS or peer codes. Connection events include discovery paths, wireless roles and Android radio state. Raw errors can include identifying information.
+Choose **Export logs** and select a location in the system save dialog. The ZIP includes a readable UTC timeline (`report.txt`), structured events in chronological order (`events.jsonl`) and app version, OS family, architecture and export metadata (`environment.json`). An export always includes the full retained log, even with the filter on or recording paused. Schema 2 keeps event labels separate from the original error text, debug representation, source chain and available OS or peer codes. Connection events include discovery paths, wireless roles and Android radio state. Raw errors can include identifying information.
 
-Pausing keeps existing entries. **清空日志** requires confirmation and clears the in-app log independently of file history or any exported copies.
+Pausing keeps existing entries. **Clear log** requires confirmation and clears the in-app log independently of file history or any exported copies.
 
 ## Client architecture
 
@@ -62,8 +74,6 @@ Android uses the Tauri dialog and filesystem plugins for document selection and 
 
 Windows and Android keep settings, device preferences, pending removals, draft metadata, receipts and diagnostics in the profile's `mercury.sqlite`. The diagnostic log commits new events, their error chains, retention and sequence together. Android records pending MediaStore downloads and private outbox cleanup there as well. Payload files stay in their original storage. The SDK manages its binary identity and trust records separately.
 
-Version 1.1.14 starts with fresh application metadata. It does not import previous settings, requests or history. Existing received files remain in place. Android can rediscover completed copies in the private outbox. ShareHub manifests are temporary handoffs, and diagnostic exports still use JSON for interoperability.
-
 ## Build from source
 
 Run these commands from the repository root with Python 3.11.4+, Node.js and Rust nightly. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection). [CMake](CMakeLists.txt) builds and tests its Windows DLL. Gradle consumes the Android bindings directly from that checkout.
@@ -73,9 +83,17 @@ Run these commands from the repository root with Python 3.11.4+, Node.js and Rus
 | Windows x64 | Visual Studio C++ x64 tools, CMake 3.24+, WebView2 | `python build.py windows` |
 | Android | JDK, SDK 37, NDK 30.0.16248370, Rust targets `aarch64-linux-android` and `x86_64-linux-android` | `python build.py android --android-sdk $env:ANDROID_HOME` |
 
-The Windows ZIP is written to `target/`. The Android build prints the path to a dual-ABI debug APK by default. Use `python build.py android --arm64` for an optimized ARM64 APK signed with the local debug key. Set `MERCURY_DEBUG_KEYSTORE` to select a debug keystore. Keep the same key for updates.
+Both commands write **Mercury Dev** packages under `target/`. The local version is `0.0.1-dev`. The development app skips production update checks. Use the [release workflow](../docs/release.md) to build the official app.
 
-Android uses the application ID `io.peerconnection.mercury`. Windows keeps private state in `%LOCALAPPDATA%\Mercury`. A new application ID or profile directory starts with fresh settings and pairings.
+| Resource | Mercury Dev | Mercury |
+| --- | --- | --- |
+| Windows executable | `Mercury-Dev.exe` | `Mercury.exe` |
+| Windows installation under `%LOCALAPPDATA%` | `Programs\Mercury Dev` | `Programs\Mercury` |
+| Windows profile under `%LOCALAPPDATA%` | `Mercury Dev` | `Mercury` |
+| Android application ID | `io.peerconnection.mercury.dev` | `io.peerconnection.mercury` |
+| Default folder in Downloads | `Mercury Dev` | `Mercury` |
+
+On Windows, extract each ZIP into its own directory. Each copy of `Install.ps1` manages only its own installation, shortcut and backups. On Android the default build is a dual-ABI debug APK. Use `python build.py android --arm64` for an optimized ARM64 development APK. Both use the local debug key and version code 1. Set `MERCURY_DEBUG_KEYSTORE` to select a debug keystore. Keep the same key when replacing a development build.
 
 Mercury targets Android 17 (API 37) and requests local network access through the SDK permission list on Android 17 or newer. If discovery only sees Bluetooth peers, check Nearby devices in system settings.
 

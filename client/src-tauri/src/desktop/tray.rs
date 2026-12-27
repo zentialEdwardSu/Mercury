@@ -50,16 +50,44 @@ pub(in crate::host) fn pending(app: &AppHandle, id: String) {
     });
 }
 
+struct Labels {
+    open: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+fn open_text() -> String {
+    format!(
+        "{} {}",
+        crate::language::text("Open", "打开"),
+        env!("MERCURY_PRODUCT_NAME")
+    )
+}
+
+fn quit_text() -> String {
+    format!(
+        "{} {}",
+        crate::language::text("Quit", "退出"),
+        env!("MERCURY_PRODUCT_NAME")
+    )
+}
+
+pub(crate) fn refresh_labels(app: &AppHandle) {
+    if let Some(labels) = app.try_state::<Labels>() {
+        let _ = labels.open.set_text(open_text());
+        let _ = labels.quit.set_text(quit_text());
+    }
+}
+
 pub(super) fn install(app: &tauri::App) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "mercury-open", "打开 Mercury", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "mercury-quit", "退出 Mercury", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "mercury-open", open_text(), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "mercury-quit", quit_text(), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
     let icon = app
         .default_window_icon()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Mercury icon missing"))?;
     TrayIconBuilder::with_id("mercury")
         .icon(icon.clone())
-        .tooltip("Mercury")
+        .tooltip(env!("MERCURY_PRODUCT_NAME"))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|icon, event| {
@@ -85,5 +113,6 @@ pub(super) fn install(app: &tauri::App) -> tauri::Result<()> {
             _ => {}
         })
         .build(app)?;
+    app.manage(Labels { open, quit });
     Ok(())
 }

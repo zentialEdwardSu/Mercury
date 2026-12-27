@@ -273,7 +273,7 @@ pub fn prepare_share(
         "mediaInspect",
         json!({"uri":uri,"name":name,"size":size}),
     )?;
-    let safe = book::canonical(name, false).map_err(|_| "收件文件名不可用")?;
+    let safe = book::canonical(name, false).map_err(|_| "invalid_inbox_name")?;
     let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let directory = tempfile::Builder::new()
@@ -283,10 +283,9 @@ pub fn prepare_share(
     let path = directory.path().join(&safe);
     let input = open_content(app, uri, false).map_err(|e| e.to_string())?;
     let mut output = File::create_new(&path).map_err(|e| e.to_string())?;
-    copy_checked(input, Some(&mut output), size, &|| false)
-        .map_err(|_| "收件文件已变更或无法读取")?;
+    copy_checked(input, Some(&mut output), size, &|| false).map_err(|_| "unreadable_received")?;
     drop(output);
-    let url = Url::from_file_path(path).map_err(|_| "无法读取收件文件")?;
+    let url = Url::from_file_path(path).map_err(|_| "read_received_failed")?;
     Ok(ShareFile {
         url: url.to_string(),
         name: safe,

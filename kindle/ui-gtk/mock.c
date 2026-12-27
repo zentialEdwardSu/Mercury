@@ -1,5 +1,6 @@
 // A headless GTK controller test. All requests travel through a real seqpacket
 // pair.
+#define MERCURY_DISTRIBUTION 1
 #define main desktop_entry
 #include "main.c"
 #undef main
@@ -45,9 +46,52 @@ int main(void) {
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ends) == 0);
   channel = ends[0];
   mock = ends[1];
-  event("{\"v\":1,\"gen\":0,\"event\":\"hello\"}");
+  event("{\"v\":1,\"gen\":0,\"event\":\"hello\",\"locale\":\"zh-CN\"}");
   event("{\"v\":1,\"gen\":0,\"event\":\"idle\"}");
   no_request();
+  CLICK(TAB_ROW + PREFERENCES);
+  assert(u.page == SETTINGS && chinese);
+  CLICK(LANGUAGE_ROW + 1);
+  read_request("language");
+  assert(!strcmp(STR(&p, "language"), "en"));
+  event("{\"v\":1,\"gen\":0,\"event\":\"language\",\"language\":\"en\",\"locale\":\"en\"}");
+  assert(!chinese && u.language_id == 1);
+  char label[64];
+  batch_label(label, sizeof label, 1);
+  assert(!strcmp(label, "1 file"));
+  batch_label(label, sizeof label, 2);
+  assert(!strcmp(label, "2 files"));
+  CLICK(INSTALL_UPDATE);
+  no_request();
+  CLICK(CHECK_UPDATE);
+  read_request("check_update");
+  assert(u.checking_update);
+  CLICK(CHECK_UPDATE);
+  no_request();
+  event("{\"v\":1,\"gen\":0,\"event\":\"update\",\"state\":\"available\","
+        "\"version\":\"2.0.0\",\"notes\":\"New version\\n- Fixed an issue\"}");
+  assert(!u.checking_update && !u.installing && u.update_message == TXT_available);
+  assert(strstr(u.notes, "Fixed an issue"));
+  CLICK(INSTALL_UPDATE);
+  read_request("install_update");
+  assert(!strcmp(STR(&p, "version"), "2.0.0") && u.installing);
+  CLICK(INSTALL_UPDATE);
+  no_request();
+  event("{\"v\":1,\"gen\":0,\"event\":\"update\",\"state\":\"source\"}");
+  assert(!u.installing && !*u.update_version && u.update_message == TXT_update_source);
+  CLICK(INSTALL_UPDATE);
+  no_request();
+  event("{\"v\":1,\"gen\":0,\"event\":\"update\",\"state\":\"busy\"}");
+  assert(u.update_message == TXT_update_busy);
+  CLICK(LANGUAGE_ROW + 2);
+  read_request("language");
+  assert(!strcmp(STR(&p, "language"), "zh-CN"));
+  event("{\"v\":1,\"gen\":0,\"event\":\"language\",\"language\":\"zh-CN\",\"locale\":\"zh-CN\"}");
+  assert(chinese && u.language_id == 2);
+  batch_label(label, sizeof label, 2);
+  assert(!strcmp(label, "2 个文件"));
+  CLICK(TAB_ROW + TRANSFERS);
+  puts("PASS language switch, release notes, exact confirmation, busy and source errors");
   CLICK(REFRESH);
   read_request("discover");
   CLICK(REFRESH);
@@ -252,7 +296,7 @@ int main(void) {
   CLICK(ACCEPT);
   read_request("accept");
   assert(*u.ticket && !active_transfer());
-  event("{\"v\":1,\"gen\":1,\"event\":\"error\",\"message\":\"操作失败，请重试\"}");
+  event("{\"v\":1,\"gen\":1,\"event\":\"error\",\"message\":\"retry\"}");
   assert(*u.ticket && !active_transfer());
   CLICK(ACCEPT);
   read_request("accept");

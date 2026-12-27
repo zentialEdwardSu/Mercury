@@ -17,6 +17,14 @@ use tauri_plugin_sharehub::{ShareFileOptions, SharehubExt};
 pub(super) use transport::Transport;
 
 struct Mobile(PluginHandle<Wry>);
+
+pub(super) fn install_update(app: &AppHandle, file_name: &str, version: &str) -> Result<Value> {
+    call(
+        app,
+        "installUpdate",
+        json!({"fileName":file_name, "version":version}),
+    )
+}
 pub fn init() -> TauriPlugin<Wry> {
     Builder::new("mercury-mobile")
         .setup(|app, api| {
@@ -37,9 +45,20 @@ fn call(app: &AppHandle, action: &str, data: Value) -> Result<Value> {
         .map_err(err)
 }
 
+pub(crate) async fn language(app: &AppHandle, preference: Option<String>) -> Result<Value> {
+    app.state::<Mobile>()
+        .0
+        .run_mobile_plugin_async(
+            "execute",
+            json!({"action":"language", "data":{"preference":preference}}),
+        )
+        .await
+        .map_err(err)
+}
+
 pub async fn preferences(app: &AppHandle, action: &str) -> Result<Value> {
     if !matches!(action, "status" | "grant" | "settings") {
-        return Err("未知设置".into());
+        return Err("unknown_setting".into());
     }
     let mut result: Value = app
         .state::<Mobile>()
@@ -54,13 +73,13 @@ pub async fn preferences(app: &AppHandle, action: &str) -> Result<Value> {
     if let Some(missing) = result["missing"].as_array() {
         for permission in missing {
             let group = match permission.as_str() {
-                Some("android.permission.POST_NOTIFICATIONS") => "通知",
+                Some("android.permission.POST_NOTIFICATIONS") => "notifications",
                 Some(
                     "android.permission.ACCESS_FINE_LOCATION"
                     | "android.permission.ACCESS_COARSE_LOCATION",
-                ) => "位置",
-                Some("android.permission.ACCESS_LOCAL_NETWORK") => "本地网络",
-                _ => "附近设备",
+                ) => "location",
+                Some("android.permission.ACCESS_LOCAL_NETWORK") => "local_network",
+                _ => "nearby",
             };
             if !groups.contains(&group) {
                 groups.push(group)
@@ -99,7 +118,7 @@ pub(super) fn host(app: &AppHandle) -> Result<&'static Host> {
     media::recover(app, &staging, &model.db)?;
     model
         .db
-        .reconcile_deletions("已删除", |uri| {
+        .reconcile_deletions("deleted", |uri| {
             call(app, "mediaExists", json!({"uri":uri})).ok()?["exists"].as_bool()
         })
         .map_err(err)?;
@@ -170,21 +189,21 @@ impl Host {
         let _guard = self.state.imports.lock().unwrap();
         for path in paths {
             let FilePath::Url(uri) = path else {
-                return Err("文件来源不受支持".into());
+                return Err("invalid_source".into());
             };
             if uri.scheme() != "content" {
-                return Err("文件来源不受支持".into());
+                return Err("invalid_source".into());
             }
             let name = app
                 .path()
                 .file_name(uri.as_str())
-                .unwrap_or_else(|| "文件".into());
+                .unwrap_or_else(|| "File".into());
             let mut options = OpenOptions::new();
             options.read(true);
             let source = app
                 .fs()
                 .open(uri, options)
-                .map_err(|_| "无法读取所选文件")?;
+                .map_err(|_| "unreadable_selection")?;
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).map_err(err)?;
             let item = outbox::import(&self.state.root, &hex::encode(bytes), &name, source)?;
@@ -204,12 +223,12 @@ impl Host {
         let row = model
             .history
             .iter()
-            .find(|r| r["id"] == id && r["incoming"] == true && r["status"] == "已接收")
-            .ok_or("收件记录不存在")?;
+            .find(|r| r["id"] == id && r["incoming"] == true && r["status"] == "received")
+            .ok_or("receipt_missing")?;
         Ok((
-            row["uri"].as_str().ok_or("收件文件不可用")?.into(),
-            row["name"].as_str().ok_or("收件文件名不可用")?.into(),
-            row["size"].as_u64().ok_or("文件大小无效")?,
+            row["uri"].as_str().ok_or("received_missing")?.into(),
+            row["name"].as_str().ok_or("invalid_inbox_name")?.into(),
+            row["size"].as_u64().ok_or("size_invalid")?,
         ))
     }
 }
@@ -266,7 +285,7 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
         Outcome::Snapshot(value) => return Ok(value),
         Outcome::Share(host, info) => (host, info),
     };
-    let window = app.get_webview_window("main").ok_or("窗口当前不可用")?;
+    let window = app.get_webview_window("main").ok_or("window_unavailable")?;
     let opts = ShareFileOptions {
         mime_type: Some(info.mime_type.clone()),
         title: Some(info.name.clone()),
@@ -275,9 +294,29 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
     match app.share().share_file(window, info.url.clone(), opts).await {
         Ok(()) => (),
         Err(e) if e.to_string().contains("Share cancelled") => (),
-        Err(e) => return Err(format!("分享失败：{e}")),
+        Err(e) => return Err(format!("share_failed:{e}")),
     }
     Ok(host.shared.lock().unwrap().snapshot())
+}
+
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MainActivity_installerActive"))]
+extern "system" fn installer_active(_: JNIEnv, _: JObject, active: jboolean) -> jboolean {
+    let Some(host) = HOST.get() else {
+        return 0;
+    };
+    if active != 0 {
+        // Never block the UI on an in-flight operation or start while it is busy.
+        return (!cfg!(mercury_dev)
+            && host
+                .shared
+                .try_lock()
+                .is_ok_and(|mut model| model.set_installer_active(true)))
+        .into();
+    }
+    if let Ok(mut model) = host.shared.lock() {
+        model.set_installer_active(false);
+    }
+    1
 }
 
 #[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MainActivity_shareReady"))]

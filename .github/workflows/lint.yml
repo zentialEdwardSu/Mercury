@@ -1,0 +1,65 @@
+name: Lint
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Python packaging scripts and tests
+        run: |
+          python -m pip install ruff==0.12.12
+          ruff check build.py tools tests
+      - name: React and TypeScript
+        run: npx --yes oxlint@1.26.0 -D correctness client/src client/tests client/*.ts
+      - name: Kotlin and Gradle scripts
+        run: |
+          curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/com/pinterest/ktlint/ktlint-cli/1.6.0/ktlint-cli-1.6.0-all.jar -o "$RUNNER_TEMP/ktlint.jar"
+          echo "049afbda7706aa53a314a0d93b416e5ef5d3cc7a90ff5884818843a5bcbc9485  $RUNNER_TEMP/ktlint.jar" | sha256sum --check
+          git ls-files -z '*.kt' '*.kts' | xargs -0 java -jar "$RUNNER_TEMP/ktlint.jar" --editorconfig=.github/ktlint.editorconfig --relative
+      - name: Kindle C sources and KPM hooks
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only kindle/ui-gtk/*.c
+          clang --target=armv7-linux-gnueabihf -fno-builtin -Wall -Wextra -Werror -fsyntax-only kindle/share/floating.c
+          shellcheck --severity=error kindle/package/*.sh
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            manifest: Cargo.toml
+          - runner: ubuntu-24.04
+            manifest: kindle/export/Cargo.toml
+          - runner: windows-2025
+            manifest: client/src-tauri/Cargo.toml
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt,clippy
+      - run: cargo +nightly fmt --manifest-path ${{ matrix.manifest }} --all --check
+      - run: cargo +nightly clippy --manifest-path ${{ matrix.manifest }} --workspace --locked --all-targets -- -D clippy::correctness

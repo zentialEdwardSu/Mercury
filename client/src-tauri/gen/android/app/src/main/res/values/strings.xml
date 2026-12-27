@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">"Mercury"</string>
-    <string name="main_activity_title">"Mercury"</string>
+    <string name="app_name">@string/mercury_display_name</string>
+    <string name="main_activity_title">@string/mercury_display_name</string>
 </resources>

@@ -141,6 +141,14 @@ header {
   line-height: 1;
   user-select: none;
 }
+.word small {
+  margin-left: 6px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
 .word em {
   color: var(--soft);
   font: italic 1.06em Georgia, "Times New Roman", serif;
@@ -321,6 +329,10 @@ input:focus { border-bottom-color: var(--accent); }
 .pref-row {
   display: flex; width: 100%; text-align: left; align-items: center; justify-content: space-between;
   border-top: 1px solid var(--line); gap: 12px; min-height: 58px; padding-block: 7px;
+}
+.language-choice select {
+  max-width: 62%; min-height: 42px; padding: 6px 10px; border-radius: 9px;
+  color: var(--ink); background: var(--panel); border: 1px solid var(--line); font: inherit;
 }
 .pref-row:not(.option) > span { display: inline-flex; align-items: center; gap: 10px; text-align: right; max-width: 62%; color: var(--soft); font-size: .91rem; }
 .pref-row svg { width: 16px; color: var(--soft); }

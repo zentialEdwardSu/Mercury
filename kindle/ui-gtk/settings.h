@@ -75,6 +75,17 @@ static void list_icon(cairo_t *cr, int action, double x, double y) {
     c.line_to(cr, 0, 0);
     c.line_to(cr, 13, 9);
     c.stroke(cr);
+  } else if (action == TAB_ROW + PREFERENCES) {
+    for (int i = -1; i <= 1; ++i) {
+      int x = i ? -10 : 12, y = i * 22;
+      c.move_to(cr, -30, y);
+      c.line_to(cr, x - 7, y);
+      c.move_to(cr, x + 7, y);
+      c.line_to(cr, 30, y);
+      c.stroke(cr);
+      c.arc(cr, x, y, 7, 0, 6.284);
+      c.stroke(cr);
+    }
   } else if (action == PICK || action == DRAFT) {
     c.move_to(cr, -32, -22);
     c.line_to(cr, -5, -22);
@@ -112,7 +123,7 @@ static void peer_action(cairo_t *cr, W *widget, int action, int width,
   double ink = dim ? 0.58 : 0.04;
   c.set_source_rgb(cr, ink, ink, ink);
   if (action == AUTO_RECEIVE)
-    caption = "自动接收";
+    caption = T(auto);
   void *layout = c.layout(widget, caption);
   int label_width = 0, label_height = 0;
   if (layout) {
@@ -283,7 +294,7 @@ static gboolean paint_control(W *widget, void *event, void *data) {
       option = true;
       check = service ? u.enabled[a - SERVICE_ROW] : u.overlay_enabled;
       if (!service)
-        caption = "悬浮按钮";
+        caption = T(overlay);
       c.set_line_width(cr, 4);
       path_box(cr, width - 58, mid - 20, 42, 40);
       c.stroke(cr);
@@ -309,19 +320,19 @@ static gboolean paint_control(W *widget, void *event, void *data) {
         return 1;
       }
       struct row *r = &u.nearby[u.visible_near[pos]];
-      value = r->forget_pending ? "待解除配对"
-              : !r->enabled  ? "不可用"
-              : r->incoming && !r->automatic ? "请求配对"
-              : r->incoming  ? "请求连接"
-              : r->automatic ? "在线"
-                             : "配对";
+      value = r->forget_pending ? T(unpairing)
+              : !r->enabled  ? T(unavailable)
+              : r->incoming && !r->automatic ? T(pair_request)
+              : r->incoming  ? T(request_connect)
+              : r->automatic ? T(online)
+                             : T(pair);
     }
     char peer_state[80];
     if (paired) {
       struct row *r = &u.peers[a - PEER_ROW];
       snprintf(peer_state, sizeof peer_state, "%s    ·    %s",
-               r->automatic ? "自动接收" : "接收前询问", presence(r->peer));
-      value = r->forget_pending ? "待解除配对" : peer_state;
+               r->automatic ? T(auto) : T(ask_first), presence(r->peer));
+      value = r->forget_pending ? T(unpairing) : peer_state;
     }
     struct row *record = NULL;
     if (a >= HISTORY_ROW && a < HISTORY_ROW + HISTORY_ROWS)
@@ -359,7 +370,7 @@ static gboolean paint_control(W *widget, void *event, void *data) {
     }
     bool file = a >= BOOK_ROW && a < BOOK_ROW + ROWS;
     if (file && u.outbox)
-      value = "移除";
+      value = T(remove);
     bool selected = file && !u.outbox && u.books[a - BOOK_ROW].selected;
     bool folder = file && u.books[a - BOOK_ROW].dir;
     int reserve = paired ? 490
@@ -369,12 +380,12 @@ static gboolean paint_control(W *widget, void *event, void *data) {
                       : (value && *value ? 186 : 0);
     if (service) {
       int i = a - SERVICE_ROW;
-      const char *state = !u.services_ready ? "更新中"
-                          : i == EXPORT     ? (u.running[i]   ? "导出中"
-                                               : u.enabled[i] ? "已启用"
-                                                              : "已关闭")
-                          : u.running[i]    ? "前台查找中"
-                                            : "未在查找";
+      const char *state = !u.services_ready ? T(updating)
+                          : i == EXPORT     ? (u.running[i]   ? T(exporting)
+                                               : u.enabled[i] ? T(enabled)
+                                                              : T(disabled))
+                          : u.running[i]    ? T(scanning)
+                                            : T(paused);
       text_at(cr, widget, caption, x, mid - 24, width - x - 70, 0);
       c.set_source_rgb(cr, 0.30, 0.30, 0.30);
       text_at(cr, widget, state, x, mid + 24, width - x - 70, 0);
@@ -459,20 +470,20 @@ static gboolean rail_draw(W *widget, void *event, void *data) {
   else
     c.stroke(cr);
   char count[40];
-  snprintf(count, sizeof count, "%u 台在线", u.online_count);
-  const char *state = u.connected                  ? "已连接"
-                      : u.connecting               ? "连接中"
+  snprintf(count, sizeof count, T(online_count), u.online_count);
+  const char *state = u.connected                  ? T(connected)
+                      : u.connecting               ? T(linking)
                       : u.online_count             ? count
-                      : u.scanning && u.scan_begin ? "正在查找"
-                                                   : "待命";
+                      : u.scanning && u.scan_begin ? T(looking)
+                                                   : T(standby);
   text_at(cr, widget, state, 62, 42, w - 39, 0);
   if (u.capacity && u.free_bytes <= u.capacity) {
     char free_space[64];
     if (u.free_bytes >= 1073741824ULL)
-      snprintf(free_space, sizeof free_space, "可用 %.1f GiB",
+      snprintf(free_space, sizeof free_space, T(free_gib),
                u.free_bytes / 1073741824.0);
     else
-      snprintf(free_space, sizeof free_space, "可用 %llu MiB",
+      snprintf(free_space, sizeof free_space, T(free_mib),
                u.free_bytes / 1048576ULL);
     c.set_source_rgb(cr, 0.73, 0.73, 0.73);
     path_box(cr, 24, 109, w, 9);

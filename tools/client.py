@@ -8,6 +8,8 @@ import zipfile
 
 from .common import CLIENT, TARGET, TAURI, app_config, run, sdk_root, tool
 
+DEV_VERSION = "0.0.1-dev"
+
 
 def npm(*args, env=None, offline=False):
     exe = tool("npm.cmd" if os.name == "nt" else "npm")
@@ -28,17 +30,32 @@ def check_exe(exe, version):
             or length.value < 24 or info[0] != 0xFEEF04BD):
         raise ValueError(f"Cannot read version of {exe}")
     actual = f"{info[4] >> 16}.{info[4] & 65535}.{info[5] >> 16}"
-    if actual != version:
+    if actual != version.split("-")[0]:
         raise ValueError(f"Expected Mercury.exe {version}, found {actual}")
+    # The fixed numeric resource loses the Dev suffix. Verify the same name
+    # and version Windows Explorer and the installer see, even at v0.0.1.
+    translation = ctypes.POINTER(ctypes.c_uint16)()
+    if (not api.VerQueryValueW(data, r"\VarFileInfo\Translation", ctypes.byref(translation), ctypes.byref(length))
+            or length.value < 4):
+        raise ValueError(f"Cannot read product information from {exe}")
+    root = fr"\StringFileInfo\{translation[0]:04x}{translation[1]:04x}"
+    product = "Mercury Dev" if version == DEV_VERSION else "Mercury"
+    for name, expected in (("ProductName", product), ("ProductVersion", version), ("FileVersion", version)):
+        field = ctypes.c_wchar_p()
+        if (not api.VerQueryValueW(data, root + "\\" + name, ctypes.byref(field), ctypes.byref(length))
+                or field.value != expected):
+            raise ValueError(f"Expected {name} {expected} in {exe}, found {field.value}")
 
 
 def windows(offline=False):
     if os.name != "nt":
         raise ValueError("The Windows target requires Visual Studio on Windows")
-    version = app_config()["version"]
+    distribution = os.getenv("MERCURY_DISTRIBUTION") == "1"
+    version = app_config()["version"] if distribution else DEV_VERSION
+    product = "Mercury" if distribution else "Mercury-Dev"
     sdk = sdk_root(TAURI / "Cargo.toml", "x86_64-pc-windows-msvc", offline)
     build = TARGET / "windows" / sdk.name
-    stage = TARGET / f"Mercury-Windows-x64-{version}"
+    stage = TARGET / f"{product}-Windows-x64-{version}"
     run("cmake", "-S", CLIENT, "-B", build, "-A", "x64",
         f"-DPEER_SDK={sdk.as_posix()}", "-DBUILD_TESTING=ON")
     run("cmake", "--build", build, "--config", "Release", "--parallel")
@@ -50,15 +67,41 @@ def windows(offline=False):
     target = TAURI / os.getenv("CARGO_TARGET_DIR", "target")
     exe = target / "release/Mercury.exe"
     check_exe(exe, version)
-    shutil.copyfile(exe, stage / "Mercury.exe")
+    shutil.copyfile(exe, stage / f"{product}.exe")
     output = TARGET / f"{stage.name}.zip"
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
-        for name in ("Mercury.exe", "peer_connection_windows.dll", "vcruntime140.dll", "Install.ps1", "README.md"):
+        for name in (f"{product}.exe", "peer_connection_windows.dll", "vcruntime140.dll", "Install.ps1", "README.md"):
             package.write(stage / name, name)
     return output
 
 
+def android_tools(sdk):
+    tools = sorted((sdk / "build-tools").glob("*/aapt2.exe"),
+                   key=lambda p: tuple(map(int, re.findall(r"\d+", p.parent.name))))
+    if not tools:
+        raise ValueError(f"Android SDK build-tools missing in {sdk}")
+    return tools[-1].parent
+
+
+def check_apk_identity(apk, sdk, *, version, code, distribution):
+    info = subprocess.check_output([android_tools(sdk) / "aapt2.exe", "dump", "badging", apk], encoding="utf-8")
+    package = re.search(r"^package: (.*)$", info, re.M)
+    namespace = app_config()["identifier"]
+    app_id = namespace if distribution else namespace + ".dev"
+    label = "Mercury" if distribution else "Mercury Dev"
+    expected = (f"name='{app_id}'", f"versionName='{version}'", f"versionCode='{code}'")
+    if (not package or not all(field in package[1] for field in expected)
+            or f"application-label:'{label}'" not in info.splitlines()
+            or f"launchable-activity: name='{namespace}.MainActivity'" not in info
+            or ("name='android.permission.REQUEST_INSTALL_PACKAGES'" in info) != distribution):
+        raise ValueError(f"Unexpected Android identity or update permission for {app_id} {version} in {apk}")
+    return info
+
+
 def android(sdk, arm64=False, offline=False):
+    distribution = os.getenv("MERCURY_DISTRIBUTION") == "1"
+    if distribution and not arm64:
+        raise ValueError("Distribution builds require ARM64")
     gradle = TAURI / "gen/android/app"
     config = (gradle / "build.gradle.kts").read_text(encoding="utf-8")
     version = re.search(r'ndkVersion\s*=\s*"([\d.]+)"', config)
@@ -68,8 +111,8 @@ def android(sdk, arm64=False, offline=False):
     if not ndk.is_dir():
         raise ValueError(f"Install the Android NDK at {ndk}")
     env = dict(os.environ, ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk),
-               ANDROID_NDK_HOME=str(ndk), NDK_HOME=str(ndk), RUSTUP_TOOLCHAIN="nightly",
-               MERCURY_LOCAL_ARM64="1" if arm64 else "0",
+               ANDROID_NDK_HOME=str(ndk), ANDROID_NDK_ROOT=str(ndk), ANDROID_NDK=str(ndk),
+               NDK_HOME=str(ndk), RUSTUP_TOOLCHAIN="nightly",
                PATH=str(sdk / "platform-tools") + os.pathsep + os.environ["PATH"])
     if offline:
         env.update(CARGO_NET_OFFLINE="true", npm_config_offline="true", MERCURY_OFFLINE="1")
@@ -85,5 +128,13 @@ def android(sdk, arm64=False, offline=False):
     targets = ["--target", "aarch64", "--split-per-abi"] if arm64 else [
         "--debug", "--target", "aarch64", "--target", "x86_64"]
     npm("tauri", "--", "android", "build", *targets, "--apk", "--ci", env=env, offline=offline)
+    apks = gradle / "build/outputs/apk"
+    if distribution:
+        return (apks / "arm64/release/app-arm64-release-unsigned.apk").resolve(strict=True)
     name = "arm64/release/app-arm64-release.apk" if arm64 else "universal/debug/app-universal-debug.apk"
-    return (gradle / "build/outputs/apk" / name).resolve(strict=True)
+    check_apk_identity(apks / name, sdk, version=DEV_VERSION, code=1, distribution=False)
+    abi = "arm64" if arm64 else "universal"
+    TARGET.mkdir(parents=True, exist_ok=True)
+    output = TARGET / f"Mercury-Dev-Android-{abi}-{DEV_VERSION}.apk"
+    shutil.copyfile(apks / name, output)
+    return output

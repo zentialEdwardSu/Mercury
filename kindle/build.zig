@@ -5,7 +5,7 @@ const Path = Build.LazyPath;
 
 pub fn build(b: *Build) !void {
     const tests = b.step("test", "Run the GTK host tests on Linux");
-    for ([_][]const u8{ "mock", "test-inbox" }) |name| {
+    for ([_][]const u8{ "mock", "test-inbox", "test-kpm" }) |name| {
         const cc = b.addSystemCommand(&.{"cc"});
         cc.addArgs(&c_flags);
         cc.addFileArg(b.path(b.fmt("ui-gtk/{s}.c", .{name})));
@@ -40,19 +40,21 @@ pub fn build(b: *Build) !void {
     ble.addArg("-ldl");
     installProgram(b, ble, "mercury-ble");
 
+    const official = b.option(bool, "distribution", "Build the distribution package") orelse false;
     const ui = firmwareCompiler(b);
+    if (official) ui.addArg("-DMERCURY_DISTRIBUTION=1");
     ui.addFileArg(b.path("ui-gtk/main.c"));
     uiInputs(b, ui);
     ui.addArg("-ldl");
     installProgram(b, ui, "mercury-ui");
-    try share(b);
+    try share(b, official);
 }
 
 const c_flags = [_][]const u8{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2" };
 
 fn uiInputs(b: *Build, cc: *Run) void {
     // The host tests include main.c directly.
-    for ([_][]const u8{ "ui-gtk/gtk_abi.h", "ui-gtk/packet.h", "ui-gtk/picker.h", "ui-gtk/settings.h" }) |header|
+    for ([_][]const u8{ "edition.h", "ui-gtk/gtk_abi.h", "ui-gtk/packet.h", "ui-gtk/strings.h", "ui-gtk/kpm.h", "ui-gtk/preferences.h", "ui-gtk/picker.h", "ui-gtk/settings.h" }) |header|
         cc.addFileInput(b.path(header));
 }
 
@@ -68,11 +70,12 @@ fn installProgram(b: *Build, link: *Run, name: []const u8) void {
     b.getInstallStep().dependOn(&b.addInstallFile(link.addOutputFileArg(name), name).step);
 }
 
-fn armObject(b: *Build, input: Path, name: []const u8, is_c: bool) Path {
+fn armObject(b: *Build, input: Path, name: []const u8, is_c: bool, official: bool) Path {
     const cc = b.addSystemCommand(&.{ "clang", "--target=armv7-linux-gnueabihf", "-mcpu=cortex-a7", "-marm", "-c" });
     if (is_c) {
+        if (official) cc.addArg("-DMERCURY_DISTRIBUTION=1");
         cc.addArgs(&.{ "-Os", "-fPIE", "-Wall", "-Wextra", "-Werror", "-fno-builtin" });
-        for ([_][]const u8{ "share/watch.h", "share/source.h", "share/handoff.h" }) |header|
+        for ([_][]const u8{ "edition.h", "share/watch.h", "share/source.h", "share/handoff.h" }) |header|
             cc.addFileInput(b.path(header));
     }
     cc.addFileArg(input);
@@ -82,10 +85,10 @@ fn armObject(b: *Build, input: Path, name: []const u8, is_c: bool) Path {
 
 // Build link-only symbol tables from the overlay's C declarations. Only the
 // firmware SONAMEs are recorded in the executable; the reader supplies the DSOs.
-fn share(b: *Build) !void {
+fn share(b: *Build, official: bool) !void {
     const link = b.addSystemCommand(&.{ "ld.lld", "-pie", "-s", "-z", "now", "-z", "relro", "-z", "noexecstack", "--dynamic-linker=/lib/ld-linux-armhf.so.3" });
-    link.addFileArg(armObject(b, b.path("share/entry.s"), "entry", false));
-    link.addFileArg(armObject(b, b.path("share/floating.c"), "floating", true));
+    link.addFileArg(armObject(b, b.path("share/entry.s"), "entry", false, false));
+    link.addFileArg(armObject(b, b.path("share/floating.c"), "floating", true, official));
 
     const libs = [_][2][]const u8{
         .{ "sqlite3_", "libsqlite3.so.0" },      .{ "gtk_", "libgtk-x11-2.0.so.0" },
@@ -115,7 +118,7 @@ fn share(b: *Build) !void {
     for (stubs.keys(), stubs.values()) |lib, stub| {
         const source = sources.add(b.fmt("{s}.s", .{lib}), stub.items);
         const dso = b.addSystemCommand(&.{ "ld.lld", "-shared", "-soname", lib });
-        dso.addFileArg(armObject(b, source, lib, false));
+        dso.addFileArg(armObject(b, source, lib, false, false));
         dso.addArg("-o");
         link.addFileArg(dso.addOutputFileArg(lib));
     }

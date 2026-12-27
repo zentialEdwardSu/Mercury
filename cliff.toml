@@ -1,0 +1,33 @@
+# One release per invocation. tools.publish supplies the published range and tag.
+[changelog]
+body = """
+## Mercury {{ version }}
+{% for group, changes in commits | group_by(attribute="group") %}
+### {{ group }}
+{% for change in changes %}
+{%- set subject = change.message | split(pat="\n") | first | trim %}
+- {% if change.breaking %}**Breaking change** - {% endif %}\
+{% if change.scope and change.scope is matching("^[[:print:]]+$") %}**{{ change.scope }}** - {% endif %}\
+{% if subject is matching("^[[:print:]]+$") %}{{ subject | upper_first }}{% else %}See the linked commit for details.{% endif %} \
+([{{ change.id | truncate(length=7, end="") }}](https://github.com/zentialEdwardSu/Mercury/commit/{{ change.id }}))\
+{% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+# Ignore every git tag, including failed builds, in the explicitly selected range.
+tag_pattern = "^$"
+commit_preprocessors = [
+    { pattern = '\(#([0-9]+)\)', replace = "([#${1}](https://github.com/zentialEdwardSu/Mercury/pull/${1}))" },
+]
+commit_parsers = [
+    { message = "^feat", group = "Features" },
+    { message = "^fix", group = "Fixes" },
+    { message = "^perf", group = "Performance" },
+    { message = "^docs", group = "Documentation" },
+    { message = "^(refactor|chore|ci|build|test|style)", group = "Maintenance" },
+    { message = ".*", group = "Other changes" },
+]

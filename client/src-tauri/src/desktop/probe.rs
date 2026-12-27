@@ -73,7 +73,7 @@ fn local_radio() {
                     .filter(|p| p["name"].as_str().unwrap_or_default().contains(arg))
                     .collect();
                 if names.len() != 1 {
-                    Err("请指定唯一测试目标".into())
+                    Err("Specify exactly one test device".into())
                 } else {
                     let d = json!({"id":names[0]["id"]});
                     m.act(action, d, &runtime)

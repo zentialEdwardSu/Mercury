@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react'
 const host = process.env.TAURI_DEV_HOST
 
 export default defineConfig({
+  define: { __MERCURY_DEV__: JSON.stringify(process.env.MERCURY_DISTRIBUTION !== '1') },
   plugins: [react()],
   clearScreen: false,
   server: {

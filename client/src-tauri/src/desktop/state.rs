@@ -232,9 +232,8 @@ impl State {
     pub fn open(override_path: Option<PathBuf>) -> io::Result<Self> {
         let root = match override_path {
             Some(path) => path,
-            None => {
-                PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?).join("Mercury")
-            }
+            None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?)
+                .join(env!("MERCURY_PRODUCT_NAME")),
         };
         let root = std::path::absolute(root)?;
         let mut components = root.components();
@@ -399,7 +398,7 @@ pub fn default_inbox() -> io::Result<PathBuf> {
     };
     // SAFETY: raw is null or a pointer owned by this call from the COM allocator.
     unsafe { CoTaskMemFree(raw.cast()) };
-    Ok(PathBuf::from(folder?).join("Mercury"))
+    Ok(PathBuf::from(folder?).join(env!("MERCURY_PRODUCT_NAME")))
 }
 
 fn downloads() -> io::Result<PathBuf> {
@@ -444,7 +443,11 @@ mod tests {
         state.reset_inbox().unwrap();
         state.reset_inbox().unwrap();
         assert!(state.inbox_override().unwrap().is_none());
-        assert!(default_inbox().unwrap().ends_with("Mercury"));
+        assert!(
+            default_inbox()
+                .unwrap()
+                .ends_with(env!("MERCURY_PRODUCT_NAME"))
+        );
     }
 
     #[test]

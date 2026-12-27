@@ -84,7 +84,7 @@ static int publish_share(const Hint *hint) {
     int parent=open("/pdata",MERCURY_O_DIRECTORY|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC);
     if (parent<0) return 0;
     int dir=secure_directory(parent,0) ?
-        openat(parent,"mercury",MERCURY_O_DIRECTORY|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC) : -1;
+        openat(parent,APP_PACKAGE,MERCURY_O_DIRECTORY|MERCURY_O_NOFOLLOW|MERCURY_O_CLOEXEC) : -1;
     close(parent);
     if (dir<0) return 0;
     int ok=0;

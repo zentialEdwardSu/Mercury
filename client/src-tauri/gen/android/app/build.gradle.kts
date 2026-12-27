@@ -16,7 +16,8 @@ val tauriProperties = Properties().apply {
 }
 
 val mercuryId = (JsonSlurper().parse(file("../../../tauri.conf.json")) as Map<*, *>)["identifier"] as String
-val localArm64 = providers.environmentVariable("MERCURY_LOCAL_ARM64").orNull == "1"
+// Distribution packages stay unsigned until a separate apksigner step.
+val distribution = providers.environmentVariable("MERCURY_DISTRIBUTION").orNull == "1"
 
 android {
     compileSdk = 37
@@ -24,13 +25,17 @@ android {
     namespace = mercuryId
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = mercuryId
+        applicationId = if (distribution) mercuryId else "$mercuryId.dev"
         minSdk = 29
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName")
+        versionCode = if (distribution) tauriProperties.getProperty("tauri.android.versionCode").toInt() else 1
+        versionName = if (distribution) tauriProperties.getProperty("tauri.android.versionName") else "0.0.1-dev"
+        resValue("string", "mercury_display_name", if (distribution) "Mercury" else "Mercury Dev")
     }
     sourceSets.getByName("main").java.srcDir("../../../../android-support/src/main/java")
+    if (distribution) {
+        sourceSets.getByName("release").manifest.srcFile("src/distribution/AndroidManifest.xml")
+    }
     signingConfigs.getByName("debug") {
         storeFile = file(providers.environmentVariable("MERCURY_DEBUG_KEYSTORE")
             .orElse(providers.systemProperty("user.home").map { "$it/.android/debug.keystore" }).get())
@@ -43,7 +48,7 @@ android {
             isMinifyEnabled = false
         }
         getByName("release") {
-            if (localArm64) signingConfig = signingConfigs.getByName("debug")
+            if (!distribution) signingConfig = signingConfigs.getByName("debug")
             optimization {
                enable = true
             }
@@ -61,6 +66,7 @@ android {
     }
     buildFeatures {
         buildConfig = true
+        resValues = true
     }
 }
 

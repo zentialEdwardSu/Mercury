@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+# Serialize stable releases to keep the changelog boundary and KPM latest pointer aligned.
+concurrency:
+  group: mercury-stable
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    if: github.repository == 'zentialEdwardSu/Mercury' && !github.event.deleted
+    runs-on: windows-2025
+    environment: release
+    timeout-minutes: 120
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      PYTHONUTF8: '1'
+      CMAKE_GENERATOR: Visual Studio 17 2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Windows, Android and Kindle toolchains
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install nightly --profile minimal --target aarch64-linux-android,x86_64-linux-android,armv7-unknown-linux-musleabihf
+          python -m pip install ziglang==0.15.2
+          $zig = python -c "import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).with_name('zig.exe'))"
+          "ZIG=$zig" >> $env:GITHUB_ENV
+          if (-not (Get-Command readelf -ErrorAction SilentlyContinue)) {
+            C:\msys64\usr\bin\bash.exe -lc 'pacman --noconfirm -S --needed mingw-w64-x86_64-binutils'
+            "READELF=C:\msys64\mingw64\bin\readelf.exe" >> $env:GITHUB_ENV
+          }
+          if (-not (Test-Path "$env:ANDROID_HOME\ndk\30.0.16248370") -or
+              -not (Test-Path "$env:ANDROID_HOME\platforms\android-37.0")) {
+            sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'platform-tools'
+          }
+      - name: Test packaging and failure recovery
+        run: python -m unittest discover -s tests
+      - name: Build the three applications without signing credentials
+        run: python -m tools.publish build
+      - name: Sign and verify the APK and assemble release files
+        env:
+          MERCURY_ANDROID_KEYSTORE_BASE64: ${{ secrets.MERCURY_ANDROID_KEYSTORE_BASE64 }}
+          MERCURY_ANDROID_STORE_PASSWORD: ${{ secrets.MERCURY_ANDROID_STORE_PASSWORD }}
+          MERCURY_ANDROID_KEY_ALIAS: ${{ secrets.MERCURY_ANDROID_KEY_ALIAS }}
+          MERCURY_ANDROID_KEY_PASSWORD: ${{ secrets.MERCURY_ANDROID_KEY_PASSWORD }}
+          MERCURY_ANDROID_CERT_SHA256: ${{ vars.MERCURY_ANDROID_CERT_SHA256 }}
+        run: python -m tools.publish sign
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-files
+          path: dist/
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install git-cliff==2.10.1
+      - name: Check release notes and Kindle package lifecycle on Linux
+        run: python -m unittest discover -s tests
+      - name: Generate English release notes, verify the draft and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tools.publish publish

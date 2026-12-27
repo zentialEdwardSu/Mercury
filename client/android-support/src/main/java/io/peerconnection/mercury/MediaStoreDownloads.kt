@@ -19,7 +19,7 @@ import app.tauri.plugin.JSObject
 internal class MediaStoreDownloads(private val context: Context) {
     private val resolver = context.contentResolver
     private val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-    private val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/Mercury/"
+    private val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/${context.getString(R.string.app_name)}/"
     private val owner = context.packageName
 
     fun execute(operation: String, data: JSObject): JSObject {
@@ -58,7 +58,7 @@ internal class MediaStoreDownloads(private val context: Context) {
                     // Rust compares the actual shared stream length. The indexed size may lag publication.
                     JSObject().put("mimeType", row.mimeType ?: "application/octet-stream")
                 }
-                else -> error("未知存储操作")
+                else -> error("storage_unknown")
             }
         } catch (failure: Exception) {
             if (generateSequence<Throwable>(failure) { it.cause }.any { it is ErrnoException && it.errno == OsConstants.ENOSPC }) {
@@ -71,7 +71,7 @@ internal class MediaStoreDownloads(private val context: Context) {
     private fun checkedUri(raw: String): Uri {
         val uri = Uri.parse(raw)
         val id = ContentUris.parseId(uri)
-        require(id >= 0 && ContentUris.withAppendedId(collection, id) == uri) { "收件文件不可用" }
+        require(id >= 0 && ContentUris.withAppendedId(collection, id) == uri) { "received_missing" }
         return uri
     }
 
@@ -109,15 +109,15 @@ internal class MediaStoreDownloads(private val context: Context) {
     }
 
     private fun deleteReceived(uri: Uri, name: String, size: Long) {
-        require(checkedReceived(uri, name).size == size) { "文件已变更" }
+        require(checkedReceived(uri, name).size == size) { "file_changed" }
         val match = "_size=? AND is_pending=0 AND _display_name=? AND relative_path=? AND owner_package_name=?"
         val args = arrayOf(size.toString(), name, relativePath, owner)
-        check(resolver.delete(uri, match, args) == 1) { "文件已变更或无法删除" }
+        check(resolver.delete(uri, match, args) == 1) { "file_changed_delete_failed" }
     }
 
     private fun checkedReceived(uri: Uri, name: String): Row {
         val row = ownRow(uri)
-        require(row != null && !row.isPending && row.name == name) { "文件已移动或更名" }
+        require(row != null && !row.isPending && row.name == name) { "file_renamed" }
         return row
     }
 

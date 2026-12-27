@@ -4,6 +4,10 @@ mod app;
 mod documents;
 #[cfg(target_os = "linux")]
 mod ipc;
+#[cfg(any(target_os = "linux", test))]
+mod preferences;
+#[cfg(any(target_os = "linux", test))]
+mod release;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {

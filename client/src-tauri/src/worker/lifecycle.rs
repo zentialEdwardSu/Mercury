@@ -129,7 +129,7 @@ async fn finish_forgets(ui: &Shared, runtime: &PeerRuntime) -> Result<()> {
         if m.request.as_ref().is_some_and(|(target, _)| *target == id) {
             m.request = None;
         }
-        m.error = Some("已解除配对".into());
+        m.error = Some("unpaired".into());
         rows(&mut m, runtime, &BTreeMap::new());
         m.notify_view();
     }
@@ -144,6 +144,10 @@ fn run_round(
 ) -> Event {
     let (foreground, name) = {
         let mut m = ui.lock().unwrap();
+        if m.installing {
+            let wake = m.wake_blocking.clone();
+            m = wake.wait_while(m, |m| m.installing && !m.stopping).unwrap();
+        }
         if m.stopping {
             return Event::Stop;
         }
@@ -193,7 +197,7 @@ pub(super) fn begin_retry(m: &mut Model) {
         },
     );
     m.busy = true;
-    m.stage = "正在重新连接";
+    m.stage = "reconnecting";
     m.error = None;
     m.notify_view();
 }
@@ -228,11 +232,11 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
         if !error.contains("no discovery sources available") {
             m.error = Some(error.clone());
         } else if m.error.is_none() {
-            m.error = Some("正在恢复设备发现".into());
+            m.error = Some("restoring_discovery".into());
         }
     }
     if let Some(a) = m.active.take() {
-        let status = if m.cancel { "已取消" } else { "未完成" };
+        let status = if m.cancel { "cancelled" } else { "incomplete" };
         m.history(
             a["name"].as_str().unwrap_or_default(),
             a["size"].as_u64().unwrap_or_default(),
@@ -243,7 +247,7 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
     }
     if exhausted && !m.cancel && can_retry {
         m.journal.note(Code::Exhausted);
-        m.error = Some("重新连接失败，待发文件已保留".into());
+        m.error = Some("reconnect_failed".into());
     }
     if !exit.cleanup_ok {
         m.journal.note(Code::Cleanup);
@@ -252,10 +256,10 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
     }
     if let Err(error) = &exit.result {
         let code = match error.as_str() {
-            "设备身份已变更" => Some(Code::Identity),
-            "设备已离线" => Some(Code::Offline),
-            "请检查对方的 Mercury 版本" => Some(Code::Version),
-            "没有可用的网络" => Some(Code::NoNetwork),
+            "identity_changed" => Some(Code::Identity),
+            "device_offline" => Some(Code::Offline),
+            "check_version" => Some(Code::Version),
+            "no_network" => Some(Code::NoNetwork),
             _ if !exit.established && was_busy && !m.cancel => Some(Code::ConnectFailed),
             _ => None,
         };
@@ -280,7 +284,7 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
     m.cancel = false;
     m.closing = false;
     m.busy = m.request.is_some();
-    m.stage = "正在查找设备";
+    m.stage = "discovering";
     rows(&mut m, runtime, &BTreeMap::new());
     if cleared_transfer
         || m.busy != was_busy
@@ -346,10 +350,9 @@ mod tests {
             m.act("auto", json!({"id":id,"value":true}), &runtime)
                 .is_err()
         );
-        assert!(
-            m.act("send", json!({"id":id}), &runtime)
-                .unwrap_err()
-                .contains("解除配对")
+        assert_eq!(
+            m.act("send", json!({"id":id}), &runtime).unwrap_err(),
+            "forget_pending"
         );
         let queue = m.forget.clone();
         let ui = Arc::new(Mutex::new(m));
@@ -414,13 +417,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let runtime = PeerRuntime::open(temp.path().join("runtime")).unwrap();
         let mut model = Model::load_named(temp.path(), "test".into()).unwrap();
-        model.stage = "正在连接";
+        model.stage = "connecting";
         model.begin_operation();
         let operation = model.operation_id.clone();
         model.request = Some(("next-peer".into(), true));
         let ui = std::sync::Arc::new(std::sync::Mutex::new(model));
         let exit = RoundExit {
-            result: Err("网络恢复失败".into()),
+            result: Err("Network recovery failed".into()),
             established: true,
             cleanup_ok: false,
         };
@@ -431,8 +434,8 @@ mod tests {
         let model = ui.lock().unwrap();
         assert_eq!(model.request, Some(("next-peer".into(), true)));
         assert_eq!(model.operation_id, operation);
-        assert_eq!(model.stage, "正在查找设备");
-        assert_eq!(model.error.as_deref(), Some("网络恢复失败"));
+        assert_eq!(model.stage, "discovering");
+        assert_eq!(model.error.as_deref(), Some("Network recovery failed"));
         assert!(model.busy);
     }
 }

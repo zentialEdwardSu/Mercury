@@ -1,6 +1,7 @@
+import { useLanguage } from './i18n'
 import { useState, useEffect, useRef } from 'react'
 import type { RunningTransfer, Dispatch, DraftFile, VisiblePeer } from './model'
-import { bundleName, fileSize } from './model'
+import { fileSize } from './model'
 import { FileMark, Icon } from './Icons'
 
 export function PeerLabel({ peer }: { peer: VisiblePeer }) {
@@ -23,12 +24,14 @@ interface DraftProps {
 }
 
 export function Draft({ files, peers, disabled, dispatch, showDevices, expanded, onExpand }: DraftProps) {
+  const { t } = useLanguage()
+  const bundle = files.length === 1 ? files[0].name : t('file_count', files.length)
   const pick = () => void dispatch({ action: 'pick' })
   if (!files.length) {
     return (
       <div className="stage empty">
         <FileMark />
-        <button className="primary" disabled={disabled} onClick={pick}>选择文件</button>
+        <button className="primary" disabled={disabled} onClick={pick}>{t('choose')}</button>
       </div>
     )
   }
@@ -43,7 +46,7 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
         onClick={() => onExpand(!expanded)}>
         {!open && <FileMark />}
         <span className="heading">
-          <bdi className="truncate" title={bundleName(files)}>{bundleName(files)}</bdi>
+          <bdi className="truncate" title={bundle}>{bundle}</bdi>
           {!missing && <Icon name="fold" />}
         </span>
         <span className="measure">{fileSize(total)}</span>
@@ -52,19 +55,19 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
         {open && files.map(file => (
           <li key={file.id}>
             <bdi className="wrap" title={file.name}>{file.name}</bdi>
-            {file.missing ? <span className="alert">无法读取</span> : <span className="measure">{fileSize(file.size)}</span>}
-            <button className="round" aria-label={'移除 ' + file.name} disabled={disabled}
+            {file.missing ? <span className="alert">{t('unreadable')}</span> : <span className="measure">{fileSize(file.size)}</span>}
+            <button className="round" aria-label={t('remove') + ' ' + file.name} disabled={disabled}
               onClick={() => void dispatch({ action: 'remove', id: file.id })}><Icon name="remove" /></button>
           </li>
         ))}
       </ul>
-      <button className="secondary add" disabled={disabled} onClick={pick}><Icon name="add" />添加文件</button>
+      <button className="secondary add" disabled={disabled} onClick={pick}><Icon name="add" />{t('add')}</button>
       {!missing && (
         recipients.length > 0 ? (
           <div className="list recipients">
             {recipients.map(peer => (
               <button key={peer.id} className="row" disabled={disabled}
-                aria-label={'发送至 ' + peer.name + (peer.shortId ? ' ' + peer.shortId : '')}
+                aria-label={t('to') + ' ' + peer.name + (peer.shortId ? ' ' + peer.shortId : '')}
                 onClick={() => void dispatch({ action: 'send', id: peer.id })}>
                 <Icon name="devices" /><PeerLabel peer={peer} /><Icon name="fly" />
               </button>
@@ -72,7 +75,7 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
           </div>
         ) : (
           <button className="subtle link" onClick={showDevices}>
-            {peers.some(peer => peer.paired) ? '暂无在线设备' : '配对设备'}<Icon name="next" />
+            {peers.some(peer => peer.paired) ? t('no_online') : t('pair_device')}<Icon name="next" />
           </button>
         )
       )}
@@ -81,6 +84,7 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
 }
 
 export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; dispatch: Dispatch }) {
+  const { t, message, fileLabel } = useLanguage()
   const { active, stage } = transfer
   const [metrics, setMetrics] = useState('')
   const bytes = useRef(0)
@@ -100,22 +104,22 @@ export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; di
       }
       const idle = Math.floor((now - last) / 1000)
       setMetrics(idle < 3 && speed && previous < active.size ? fileSize(Math.round(speed)) + '/s'
-        : elapsed ? `已用 ${elapsed} 秒` : '')
+        : elapsed ? t('elapsed', elapsed) : '')
     }, 500)
     return () => window.clearInterval(timer)
-  }, [transfer.id, active?.name, active?.index, active?.peer, active?.size, active?.phase])
+  }, [transfer.id, active?.name, active?.index, active?.peer, active?.size, active?.phase, t])
   const status = active?.phase ? ({
-    preparing: '正在准备文件',
-    reconnecting: '正在重新连接',
-    waiting: active.incoming ? '等待接收' : '等待对方接收',
-    asking: '等待接收确认',
-    negotiatingFile: '已同意接收，正在协商文件传输',
-    openingPipe: '正在建立传输通道',
-    sending: '正在发送',
-    receiving: '正在接收',
-    verifying: '正在校验并保存',
-    awaitingReceipt: '等待对方确认保存',
-    cancelling: '正在取消',
+    preparing: t('preparing'),
+    reconnecting: t('reconnecting'),
+    waiting: active.incoming ? t('waiting_receive') : t('waiting_peer'),
+    asking: t('asking'),
+    negotiatingFile: t('negotiating'),
+    openingPipe: t('opening'),
+    sending: t('sending'),
+    receiving: t('receiving'),
+    verifying: t('verifying'),
+    awaitingReceipt: t('awaiting_receipt'),
+    cancelling: t('cancelling'),
   })[active.phase] : undefined
   const waiting = active?.phase === 'preparing' || active?.phase === 'waiting' ||
     active?.phase === 'asking' || active?.phase === 'negotiatingFile' || active?.phase === 'openingPipe'
@@ -124,24 +128,24 @@ export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; di
   return (
     <div className="stage progress">
       <FileMark />
-      <h1 className="wrap">{active?.name ?? stage}</h1>
+      <h1 className="wrap">{active ? fileLabel(active.name) : message(stage)}</h1>
       {status && <span className="subtle" role="status">{status}</span>}
       {active && (
         <div className="route">
-          <span className="sr-only">{active.incoming ? '接收自' : '发送至'}</span>
+          <span className="sr-only">{active.incoming ? t('from') : t('to')}</span>
           <Icon name={active.incoming ? 'in' : 'out'} />
           <bdi className="truncate">{active.peer}</bdi>
           {active.index != null && active.count > 1 && <span className="measure">{active.index}/{active.count}</span>}
           {pct !== undefined && <span className="measure">{pct}%</span>}
         </div>
       )}
-      <progress aria-label="传输进度" max="100" value={pct} />
+      <progress aria-label={t('progress')} max="100" value={pct} />
       <div className="progress-stats">
         {active && active.size > 0 && <span>{fileSize(active.bytes)} / {fileSize(active.size)}</span>}
         <span>{metrics}</span>
       </div>
       <button className="subtle" disabled={!transfer.canCancel}
-        onClick={() => void dispatch({ action: 'cancel', id: transfer.id })}>取消</button>
+        onClick={() => void dispatch({ action: 'cancel', id: transfer.id })}>{t('cancel')}</button>
     </div>
   )
 }
@@ -149,13 +153,14 @@ export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; di
 export function Receipt({ name, peer, incoming, onDone }: {
   name: string; peer: string; incoming: boolean; onDone: () => void
 }) {
+  const { t, fileLabel } = useLanguage()
   return (
     <div className="stage receipt" role="status">
       <Icon name="done" />
-      <h1>{incoming ? '已接收' : '已发送'}</h1>
-      <bdi className="wrap">{name}</bdi>
+      <h1>{incoming ? t('received') : t('sent')}</h1>
+      <bdi className="wrap">{fileLabel(name)}</bdi>
       <bdi className="subtle wrap">{peer}</bdi>
-      <button className="primary" onClick={onDone}>完成</button>
+      <button className="primary" onClick={onDone}>{t('done')}</button>
     </div>
   )
 }
@@ -163,24 +168,25 @@ export function Receipt({ name, peer, incoming, onDone }: {
 export function Devices({ peers, disabled, dispatch, details }: {
   peers: VisiblePeer[]; disabled: boolean; dispatch: Dispatch; details: (id: string) => void
 }) {
+  const { t } = useLanguage()
   return (
     <div className="stage collection">
       <div className="list-title">
-        <h1>附近设备</h1>
-        <button className="round" onClick={() => void dispatch({ action: 'refresh' })} aria-label="刷新" disabled={disabled}>
+        <h1>{t('nearby')}</h1>
+        <button className="round" onClick={() => void dispatch({ action: 'refresh' })} aria-label={t('refresh')} disabled={disabled}>
           <Icon name="refresh" />
         </button>
       </div>
       <div className="list">
-        {!peers.length && <p className="subtle">未发现设备</p>}
+        {!peers.length && <p className="subtle">{t('no_devices')}</p>}
         {peers.map(peer => (
           <button key={peer.id} className="row"
             onClick={() => peer.paired ? details(peer.id) : void dispatch({ action: 'pair', id: peer.id })}
             disabled={disabled || (!peer.online && !peer.paired)}>
             <Icon name="devices" /><PeerLabel peer={peer} />
             {peer.paired ? (
-              <><span className="subtle">{peer.forgetPending ? '待解除配对' : peer.online ? '在线' : '离线'}</span><Icon name="next" /></>
-            ) : <span className="accent">配对</span>}
+              <><span className="subtle">{peer.forgetPending ? t('pending') : peer.online ? t('online') : t('offline')}</span><Icon name="next" /></>
+            ) : <span className="accent">{t('pair')}</span>}
           </button>
         ))}
       </div>

@@ -33,6 +33,7 @@ pub(super) fn question(
         let mut m = ui.lock().unwrap();
         if m.cancel
             || m.stopping
+            || m.installing
             || m.closing
             || (foreground_only && !m.foreground)
             || m.prompt.as_ref().is_some_and(|p| p["kind"] != "code")
@@ -50,6 +51,7 @@ pub(super) fn question(
             || m.prompt_generation != generation
             || m.cancel
             || m.stopping
+            || m.installing
             || (foreground_only && !m.foreground)
         {
             break;
@@ -96,15 +98,15 @@ fn pairing(
         let digits =
             std::str::from_utf8(pin.code().map_err(io::Error::other)?).map_err(io::Error::other)?;
         let mut m = ui.lock().unwrap();
-        if m.cancel || m.stopping || m.closing || !m.foreground {
+        if m.cancel || m.stopping || m.installing || m.closing || !m.foreground {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        m.ask(json!({"kind":"code","code":digits,"message":"在另一台设备输入配对码"}));
+        m.ask(json!({"kind":"code","code":digits,"message":"enter_other"}));
         Ok(pin)
     } else {
         let pin = question(
             ui,
-            json!({"kind":"pin","message":"输入配对码"}),
+            json!({"kind":"pin","message":"enter_code"}),
             until,
             Some(stop),
             true,
@@ -130,7 +132,7 @@ fn rows(
     runtime: &PeerRuntime,
     observed: &BTreeMap<(u64, u64), Device>,
 ) -> Option<Instant> {
-    let recovered = !observed.is_empty() && m.error.as_deref() == Some("正在恢复设备发现");
+    let recovered = !observed.is_empty() && m.error.as_deref() == Some("restoring_discovery");
     if recovered {
         m.error = None;
     }
@@ -142,11 +144,7 @@ fn rows(
         let pending = m.forget.pending(pin);
         let pref = m.preferences.get(&id).cloned().unwrap_or_default();
         let name = if pref.broadcast.is_empty() {
-            if pref.platform.is_empty() {
-                format!("已配对 · {}", &id[..6])
-            } else {
-                pref.platform
-            }
+            pref.platform
         } else {
             pref.broadcast
         };
@@ -176,7 +174,7 @@ fn rows(
         let fallback = peers
             .get(&id)
             .and_then(|v| v["name"].as_str())
-            .unwrap_or("附近设备");
+            .unwrap_or_default();
         let name = d
             .display_name()
             .filter(|n| d.has_lan() || !fallback.starts_with(n))
@@ -209,7 +207,7 @@ async fn cancelled(ui: &Shared, pairing: bool) {
     loop {
         {
             let m = ui.lock().unwrap();
-            if m.cancel || m.stopping || (pairing && !m.foreground) {
+            if m.cancel || m.stopping || m.installing || (pairing && !m.foreground) {
                 return;
             }
         }
@@ -284,7 +282,7 @@ impl Round<'_> {
             (None, Some(d)) if options.ble => {
                 PeerSdk::with_optional_ble(runtime.clone(), ConnectionRoute::WifiDirect(d))
             }
-            _ => return Err("没有可用的网络".into()),
+            _ => return Err("no_network".into()),
         }
         .with_device_name(&self.name)
         .map_err(err)?
@@ -337,7 +335,7 @@ impl Preflight {
 
 fn outgoing_batch(peer: &str, count: usize, size: u64) -> Value {
     // The exchange FSM supplies the phase for both preparation and approval.
-    json!({"name":format!("{count} 个文件"),"bytes":0,"size":size,
+    json!({"name":format!("/batch/{count}"),"bytes":0,"size":size,
         "peer":peer,"index":null,"count":count,"incoming":false})
 }
 
@@ -345,7 +343,7 @@ fn preparing_batch(peer: &str, files: &[Item]) -> Result<Value> {
     let size = files
         .iter()
         .try_fold(0u64, |n, file| n.checked_add(file.size))
-        .ok_or("文件或清单过大")?;
+        .ok_or("too_large")?;
     Ok(outgoing_batch(peer, files.len(), size))
 }
 
@@ -360,16 +358,16 @@ fn start(
         None => {
             let files = prepared.as_ref().map_or(&m.draft.files, |p| &p.files);
             if !files.iter().all(|item| m.draft.files.contains(item)) {
-                return Err("文件清单已失效".into());
+                return Err("list_expired".into());
             }
             (files.clone(), None, files.len())
         }
     };
     if files.is_empty() {
-        return Err("请先选择文件".into());
+        return Err("select_files".into());
     }
     if let Some(item) = files.iter().find(|i| i.missing()) {
-        return Err(format!("请重新选择 {}", item.name));
+        return Err(format!("reselect:{}", item.name));
     }
     if s.remote() == "kindle" {
         for item in &files {
@@ -377,7 +375,7 @@ fn start(
                 || item.size > mercury_core::book::KINDLE_LIMIT
                 || mercury_core::book::kind(&item.name).is_err()
             {
-                return Err(format!("Kindle 无法接收 {}", item.name));
+                return Err(format!("kindle_rejected:{}", item.name));
             }
         }
     }

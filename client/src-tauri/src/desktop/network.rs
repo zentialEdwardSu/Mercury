@@ -92,12 +92,12 @@ impl Station {
         let interfaces = windows_ready_wlan_interfaces()?;
         let state = interfaces
             .get(&adapter.guid)
-            .ok_or_else(|| io::Error::other("无线适配器正在使用"))?;
+            .ok_or_else(|| io::Error::other("adapter_busy"))?;
         let associated = *state == WindowsWlanState::Connected;
         if associated
             && question(
                 ui,
-                json!({"kind":"confirm","message":"此操作将暂时断开当前 Wi-Fi，是否继续？"}),
+                json!({"kind":"confirm","message":"disconnect_wifi"}),
                 deadline,
                 None,
                 false,
@@ -136,9 +136,9 @@ impl Station {
             LegacyStaOutcome::Restored => Ok("restored"),
             LegacyStaOutcome::PreviouslyDisconnected => Ok("previously_disconnected"),
             LegacyStaOutcome::JournalAbsent => Ok("journal_absent"),
-            LegacyStaOutcome::UserOverride => Err(io::Error::other("系统已改用其他网络")),
+            LegacyStaOutcome::UserOverride => Err(io::Error::other("network_changed")),
             LegacyStaOutcome::Unconfirmed => {
-                return Err(io::Error::other("请检查 Wi-Fi 是否已恢复"));
+                return Err(io::Error::other("check_wifi"));
             }
         };
         state.pending_clear(platform, adapter)?;
@@ -198,9 +198,8 @@ pub(in crate::host) enum DirectAdapter {
     Unavailable,
 }
 
-const WIFI_OFF: &str =
-    "电脑的 Wi-Fi 已关闭，无法使用 Wi-Fi Direct。请在 Windows 设置中开启 Wi-Fi 后重试。";
-const WIFI_UNAVAILABLE: &str = "电脑的无线网卡暂不可用，请检查 Wi-Fi 是否已开启后重试。";
+const WIFI_OFF: &str = "pc_wifi_off";
+const WIFI_UNAVAILABLE: &str = "adapter_missing";
 
 impl DirectAdapter {
     pub fn for_handoff(&self) -> Result<&WindowsPhysicalAdapter> {

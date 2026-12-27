@@ -10,6 +10,7 @@ mod radio;
 mod services;
 mod store;
 mod tasks;
+mod updates;
 mod wlan;
 
 use std::{
@@ -40,13 +41,39 @@ use discovery::Scan;
 use file_flow::IncomingOffer;
 use radio::{Handoff, HandoffStage, Prompt, Radio, Resource};
 
+// Set by the distribution build only. A developer binary remains isolated
+// regardless of the environment it inherits from a reader's launcher.
+const DISTRIBUTION: bool =
+    matches!(option_env!("MERCURY_DISTRIBUTION"), Some(s) if matches!(s.as_bytes(), b"1"));
+const PACKAGE: &str = if DISTRIBUTION {
+    "mercury"
+} else {
+    "mercury-dev"
+};
+const VERSION: &str = if DISTRIBUTION {
+    env!("CARGO_PKG_VERSION")
+} else {
+    "0.0.1-dev"
+};
 const DOCUMENTS: &str = "/mnt/us/documents";
-const INBOX: &str = "/mnt/us/documents/Mercury";
+const INBOX: &str = if DISTRIBUTION {
+    "/mnt/us/documents/Mercury"
+} else {
+    "/mnt/us/documents/Mercury Dev"
+};
 #[cfg(test)]
 const HOME: &str = ".";
 #[cfg(not(test))]
-const HOME: &str = "/pdata/mercury";
-const HELPER: &str = "/pdata/.mercury/mercury-ble";
+const HOME: &str = if DISTRIBUTION {
+    "/pdata/mercury"
+} else {
+    "/pdata/mercury-dev"
+};
+const HELPER: &str = if DISTRIBUTION {
+    "/pdata/.mercury/mercury-ble"
+} else {
+    "/pdata/.mercury-dev/mercury-ble"
+};
 // The Kindle SDK has no power snapshot notification, and its LAN lease
 // only discovers interface loss when refreshed against the OS.
 const HARDWARE_CHECK: Duration = Duration::from_millis(250);
@@ -87,11 +114,18 @@ pub fn run() -> io::Result<()> {
         app.tasks.cancel_worker();
         let cleanup = app.cleanup().await;
         if cleanup.is_err() {
-            let _ = app
-                .event("error", json!({"message":"请检查无线网络是否恢复"}))
-                .await;
+            let _ = app.event("error", json!({"message":"check_network"})).await;
         }
         let _ = app.event("closed", json!({})).await;
+        if let Some(release) = app.updates.pending.take() {
+            let result = match cleanup {
+                Ok(()) => updates::install(&release).await,
+                Err(error) => Err(error),
+            };
+            drop(app);
+            updates::relaunch()?;
+            return result;
+        }
         loop_result
             .or_else(|error| {
                 if matches!(
@@ -126,6 +160,9 @@ struct App {
     tasks: tasks::Tasks,
     overlay: overlay::Overlay,
     services: services::Services,
+    language: crate::preferences::Language,
+    locale: &'static str,
+    updates: updates::Updates,
     last_services: Option<services::Status>,
     automatic: std::collections::BTreeSet<String>,
 }
@@ -139,6 +176,8 @@ enum Input {
     RetryScan,
     WlanChanged(io::Result<()>),
     CheckShare,
+    UpgradeSignal,
+    UpgradeCheck(Result<updates::Checked, &'static str>),
     CheckHardware,
     Overlay(bool),
     Signal,
@@ -173,7 +212,11 @@ impl App {
             PeerRuntime::open_compact(Path::new(HOME).join("runtime")).map_err(runtime_error)?;
         let mut tasks = tasks::Tasks::default();
         tasks.selected = crate::documents::Draft::load(store::db())?;
+        let language = store::language()?;
         Ok(Self {
+            language,
+            locale: language.current(),
+            updates: Default::default(),
             ipc,
             executor,
             runtime,
@@ -201,6 +244,7 @@ impl App {
         self.finish_forgets().await?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut upgrade = signal(SignalKind::user_defined2())?;
         let mut hardware = tokio::time::interval(HARDWARE_CHECK);
         hardware.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Subscribe before the first scan, so an address acquired during
@@ -239,11 +283,13 @@ impl App {
             let share_deadline = self.tasks.share_check + SHARE_CHECK;
             let input = tokio::select! {
                 _ = terminate.recv() => Input::Signal,
+                _ = upgrade.recv() => Input::UpgradeSignal,
+                checked = self.updates.next() => Input::UpgradeCheck(checked),
                 _ = interrupt.recv() => Input::Signal,
                 ready = self.overlay.next() => Input::Overlay(ready),
                 request = self.ipc.recv() => Input::Request(request),
                 finished=async {
-                    if let Some(worker)=&mut self.tasks.worker { worker.await.unwrap_or(Err("导出中断")) }
+                    if let Some(worker)=&mut self.tasks.worker { worker.await.unwrap_or(Err("export_interrupted")) }
                     else {pending().await}
                 }=>Input::Export(finished),
                 result = async {
@@ -275,6 +321,17 @@ impl App {
             };
             match input {
                 Input::Signal => return Ok(()),
+                Input::UpgradeSignal => {
+                    if self.update_idle() {
+                        return Ok(());
+                    }
+                }
+                Input::UpgradeCheck(checked) => {
+                    self.finish_update(checked).await?;
+                    if self.updates.pending.is_some() {
+                        return Ok(());
+                    }
+                }
                 Input::Overlay(ready) => self.overlay_transition(ready).await?,
                 Input::Request(result) => match result {
                     Ok(hello)
@@ -290,7 +347,13 @@ impl App {
                         if let Some(connected) = self.radio.connected_mut() {
                             connected.release_when_idle = false;
                         }
+                        let locale = self.language.current();
+                        if self.locale != locale {
+                            self.overlay.stop().await;
+                            self.locale = locale;
+                        }
                         self.snapshot().await?;
+                        self.report_install().await?;
                         if let Err(error) = standby {
                             self.error(&error).await?;
                         }
@@ -312,6 +375,7 @@ impl App {
                             continue;
                         }
                         self.tasks.detach();
+                        self.updates.detach();
                         if let Some(connected) = self.radio.connected_mut() {
                             connected.release_when_idle =
                                 !(self.services.wifi && self.services.bluetooth);
@@ -393,15 +457,15 @@ impl App {
 
     async fn error(&self, cause: &io::Error) -> io::Result<()> {
         let message = match cause.kind() {
-            io::ErrorKind::TimedOut => "操作超时",
-            io::ErrorKind::Interrupted => "操作已取消",
-            io::ErrorKind::PermissionDenied => "请检查设备配对和无线权限",
-            io::ErrorKind::NotConnected | io::ErrorKind::AddrNotAvailable => "网络不可用",
-            io::ErrorKind::NotFound => "请刷新后重新选择",
-            io::ErrorKind::InvalidInput => "请检查输入",
-            io::ErrorKind::AlreadyExists => "请先完成当前操作",
-            io::ErrorKind::Unsupported => "设备暂不支持此操作",
-            _ => "操作失败，请重试",
+            io::ErrorKind::TimedOut => "timeout",
+            io::ErrorKind::Interrupted => "cancelled",
+            io::ErrorKind::PermissionDenied => "permissions",
+            io::ErrorKind::NotConnected | io::ErrorKind::AddrNotAvailable => "network",
+            io::ErrorKind::NotFound => "reselect",
+            io::ErrorKind::InvalidInput => "check_input",
+            io::ErrorKind::AlreadyExists => "finish_task",
+            io::ErrorKind::Unsupported => "unsupported_action",
+            _ => "retry",
         };
         self.event("error", json!({"message":message})).await
     }
@@ -417,6 +481,9 @@ impl App {
                 Op::Shutdown {}
                     | Op::Services { .. }
                     | Op::Overlay { .. }
+                    | Op::Language { .. }
+                    | Op::CheckUpdate {}
+                    | Op::InstallUpdate { .. }
                     | Op::Cancel { .. }
                     | Op::ConfirmExport { .. }
                     | Op::PreviewPages { .. }
@@ -437,6 +504,21 @@ impl App {
 
     async fn perform(&mut self, op: Op) -> io::Result<()> {
         match op {
+            Op::Language { language } => {
+                store::save_language(language)?;
+                let locale = language.current();
+                if self.locale != locale {
+                    self.overlay.stop().await;
+                }
+                self.language = language;
+                self.locale = locale;
+                self.event("language", json!({"language":language,"locale":locale}))
+                    .await?;
+                self.tasks.recent_dirty = true;
+                self.configure_overlay(None).await
+            }
+            Op::CheckUpdate {} => self.start_update(None).await,
+            Op::InstallUpdate { version } => self.start_update(Some(version)).await,
             Op::Discover {} => self.start_scan().await,
             Op::Services { service, enabled } => self.set_service(service, enabled).await,
             Op::Overlay { enabled } => self.configure_overlay(Some(enabled)).await,
@@ -479,18 +561,15 @@ impl App {
                         let result = store::mark_deleted(&name, size, &stamp);
                         self.show_inbox(page).await?;
                         if result.is_err() {
-                            self.event("error", json!({"message":"文件已删除，历史记录未更新"}))
+                            self.event("error", json!({"message":"history_failed"}))
                                 .await?;
                         }
                         Ok(())
                     }
                     Err(_) => {
                         self.show_inbox(page).await?;
-                        self.event(
-                            "error",
-                            json!({"message":"文件已变更或不可删除，请重新选择"}),
-                        )
-                        .await
+                        self.event("error", json!({"message":"delete_failed"}))
+                            .await
                     }
                 }
             }
@@ -539,13 +618,11 @@ impl App {
                 {
                     Ok(selected) => selected,
                     Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
-                        return self
-                            .event("error", json!({"message":"文件超过 1 GiB"}))
-                            .await;
+                        return self.event("error", json!({"message":"too_large"})).await;
                     }
                     Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                         return self
-                            .event("error", json!({"message":"请选择非空文件，每次最多 64 个"}))
+                            .event("error", json!({"message":"invalid_selection"}))
                             .await;
                     }
                     Err(e) => return Err(e),
@@ -853,7 +930,7 @@ impl App {
                     self.publish_unlinked_radio().await?;
                     self.error(&error).await?;
                     if self.tasks.ready.is_some() {
-                        return self.export_error("PDF 已生成，无线连接未能释放").await;
+                        return self.export_error("pdf_radio").await;
                     }
                     return Ok(());
                 }
@@ -922,7 +999,7 @@ impl App {
                             self.publish_unlinked_radio().await?;
                             self.finish_forgets().await?;
                             if self.tasks.ready.is_some() {
-                                return self.export_error("已解除配对，未发送 PDF").await;
+                                return self.export_error("pdf_unpaired").await;
                             }
                             return Ok(());
                         }
@@ -932,23 +1009,20 @@ impl App {
                     self.radio.released(clean);
                     self.publish_unlinked_radio().await?;
                     if self.tasks.ready.is_some() {
-                        return self.export_error("PDF 已生成，连接失败，请重新分享").await;
+                        return self.export_error("pdf_connect_failed").await;
                     }
                     if !cancelled || !clean {
                         if clean && let Some(id) = resume {
                             if self.forget_queue.pending(id) {
                                 return self
-                                    .event(
-                                        "error",
-                                        json!({"message":"解除配对尚未确认，请检查双方版本和连接"}),
-                                    )
+                                    .event("error", json!({"message":"unpair_failed"}))
                                     .await;
                             }
                             if matches!(
                                 error.root_cause(),
                                 Error::Timeout | Error::UntrustedPeer | Error::Security(_)
                             ) {
-                                return self.event("error", json!({"message":"未能验证已配对设备，请检查网络和双方的配对记录"})).await;
+                                return self.event("error", json!({"message":"pair_failed"})).await;
                             }
                         }
                         self.error(&runtime_error(error)).await?;
@@ -962,7 +1036,7 @@ impl App {
                 self.radio.released(closed.is_ok());
                 self.publish_unlinked_radio().await?;
                 if self.tasks.ready.is_some() {
-                    return self.export_error("PDF 已生成，连接中断，请重新分享").await;
+                    return self.export_error("pdf_lost").await;
                 }
                 let error = closed
                     .err()
@@ -1010,7 +1084,7 @@ impl App {
             .display_name()
             .map(str::to_owned)
             .or_else(|| id.map(|peer| self.aliases.name(peer)))
-            .unwrap_or_else(|| format!("附近设备 {mark}"));
+            .unwrap_or_default();
         self.event(
             "candidate",
             json!({"row":row.id().1,"name":name,"mark":mark,
@@ -1138,11 +1212,17 @@ impl App {
             .is_some_and(|connected| connected.file.busy())
     }
 
+    fn batch_count(&self) -> usize {
+        self.radio
+            .connected()
+            .map_or(0, |c| c.file.batch_count(self.tasks.outgoing.len()))
+    }
+
     async fn publish_file_preparing(&self) -> io::Result<()> {
         let transfer = self.tasks.active.as_ref();
         self.event(
             "file_preparing",
-            json!({"name":transfer.map(|t| &t.name), "received":transfer.is_some_and(|t| t.received),"operation":self.tasks.file_operation}),
+            json!({"name":transfer.map(|t| &t.name),"batch":self.batch_count(), "received":transfer.is_some_and(|t| t.received),"operation":self.tasks.file_operation}),
         )
         .await
     }
@@ -1178,7 +1258,7 @@ impl App {
         }
         self.event(
             "file_offer",
-            json!({"transfer":offer.id,"name":offer.name,"size":offer.size,"operation":self.tasks.file_operation}),
+            json!({"transfer":offer.id,"name":offer.name,"batch":batch_count,"size":offer.size,"operation":self.tasks.file_operation}),
         )
         .await
     }
@@ -1234,7 +1314,7 @@ impl App {
                 }
                 let first = self.tasks.active.take().ok_or(io::ErrorKind::InvalidData)?;
                 self.tasks.active = Some(store::Transfer {
-                    name: format!("{count} 个文件"),
+                    name: format!("{count} files"),
                     peer: first.peer.clone(),
                     size,
                     received: false,
@@ -1354,7 +1434,7 @@ impl App {
                     if self.record_draft_sent().is_err() {
                         // Never pop the wrong item if the first commit failed.
                         self.tasks.sending_draft = false;
-                        self.event("error", json!({"message":"待发列表未能更新"}))
+                        self.event("error", json!({"message":"outbox_failed"}))
                             .await?;
                     }
                     self.event("draft",json!({"count":self.tasks.selected.items.len(),"revision":self.tasks.selected.revision})).await?;
@@ -1439,13 +1519,13 @@ impl App {
             {
                 self.radio.cancel_handoff();
                 self.publish_handoff().await?;
-                self.export_error("已取消发送").await
+                self.export_error("send_cancelled").await
             }
             Some(CancelTarget::Handoff) => {
                 self.radio.cancel_handoff();
                 self.publish_handoff().await
             }
-            Some(CancelTarget::Export) => self.export_error("已取消发送").await,
+            Some(CancelTarget::Export) => self.export_error("send_cancelled").await,
             _ => Ok(()),
         }
     }

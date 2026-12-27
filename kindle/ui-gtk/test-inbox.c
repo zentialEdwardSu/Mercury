@@ -23,6 +23,13 @@ int main(void) {
   assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
   channel = pair[0];
   peer_fd = pair[1];
+  deliver("{\"event\":\"hello\",\"version\":\"0.0.1-dev\",\"locale\":\"zh-CN\"}");
+  assert(!OFFICIAL_BUILD && chinese && !strcmp(u.version, "Mercury Dev 0.0.1-dev"));
+  CLICK(TAB_ROW + PREFERENCES);
+  CLICK(CHECK_UPDATE);
+  assert(u.update_message == TXT_dev_updates);
+  CLICK(INSTALL_UPDATE);
+  expect_empty();
   u.page = HISTORY;
   u.inbox = true;
   u.history_n = 2;
@@ -120,7 +127,7 @@ int main(void) {
   deliver("{\"event\":\"candidate\",\"gen\":4,\"row\":5,\"name\":\"pc\","
           "\"peer\":\"fixture\",\"paired\":true,\"enabled\":false,\"direct\":false}");
   assert(u.scanning && u.ble_only && u.visible_n == 1 && !online_row("fixture"));
-  assert(strstr(u.nearby[0].label, "仅局域网"));
+  assert(u.nearby[0].lan_only);
   deliver("{\"event\":\"candidate\",\"gen\":4,\"row\":5,\"name\":\"pc\","
           "\"peer\":\"fixture\",\"paired\":true,\"enabled\":true,\"direct\":true}");
   assert(u.visible_n == 1 && !strcmp(presence("fixture"), "可直连"));
