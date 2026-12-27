@@ -6,7 +6,7 @@ import os
 import subprocess
 
 from . import release
-from .common import ROOT, android_sdk, zig_tool
+from .common import ROOT, android_sdk, app_config, zig_tool
 
 
 def tag_version(tag):
@@ -104,25 +104,38 @@ def publish(tag, stage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "sign", "publish"))
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("build").add_argument("platform", choices=release.PLATFORMS)
+    commands.add_parser("sign")
+    commands.add_parser("publish")
     args = parser.parse_args()
-    tag = os.environ["GITHUB_REF_NAME"]
-    version = tag_version(tag)
-    if (os.environ.get("GITHUB_REF_TYPE") != "tag" or
-            os.environ.get("GITHUB_REPOSITORY", "").lower() != release.REPOSITORY.lower()):
-        parser.error("Only Mercury version tags can produce release artifacts")
+    if os.environ.get("GITHUB_REPOSITORY", "").lower() != release.REPOSITORY.lower():
+        parser.error("Expected the Mercury repository")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event == "push" and os.environ.get("GITHUB_REF_TYPE") == "tag":
+        tag = os.environ["GITHUB_REF_NAME"]
+        version = tag_version(tag)
+    elif (event == "workflow_dispatch" and os.environ.get("GITHUB_REF") == "refs/heads/main"
+          and args.action == "build"):
+        version = release.version_arg(app_config()["version"])
+    else:
+        parser.error("Only Mercury version tag pushes can sign or publish")
     stage = ROOT / "dist" / version
     if args.action == "publish":
         publish(tag, stage)
         return
-    sdk = android_sdk(argparse.Namespace(android_sdk=None))
     if args.action == "sign":
+        expected = {f"Mercury-Windows-x64-{version}.zip", "unsigned.apk", f"mercury_{version}_kindlehf.kpkg"}
+        if {p.name for p in stage.iterdir()} != expected or not all((stage / name).stat().st_size for name in expected):
+            raise ValueError("Missing or unexpected platform artifacts")
+        sdk = android_sdk(argparse.Namespace(android_sdk=None))
         release.finish(stage, version, sdk, release.AndroidKey.take())
     else:
         stage.mkdir(parents=True)
-        zig = zig_tool(argparse.Namespace(zig=None))
+        sdk = android_sdk(argparse.Namespace(android_sdk=None)) if args.platform == "android" else None
+        zig = zig_tool(argparse.Namespace(zig=None)) if args.platform == "kindle" else None
         with release.versioned_sources(release.version_edits(ROOT, version), keep=False):
-            release.prepare(stage, sdk, zig, offline=False)
+            release.prepare(stage, sdk, zig, offline=False, platforms=(args.platform,))
 
 
 if __name__ == "__main__":

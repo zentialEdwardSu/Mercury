@@ -49,17 +49,24 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            manifest: Cargo.toml
+            workspace: .
           - runner: ubuntu-24.04
-            manifest: kindle/export/Cargo.toml
+            workspace: kindle/export
           - runner: windows-2025
-            manifest: client/src-tauri/Cargo.toml
+            workspace: client/src-tauri
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rustfmt,clippy
-      - run: cargo +nightly fmt --manifest-path ${{ matrix.manifest }} --all --check
-      - run: cargo +nightly clippy --manifest-path ${{ matrix.manifest }} --workspace --locked --all-targets -- -D clippy::correctness
+      - run: cargo fmt --manifest-path ${{ matrix.workspace }}/Cargo.toml --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint-${{ matrix.workspace }}
+          workspaces: ${{ matrix.workspace }}
+          cache-bin: false
+      - run: cargo clippy --manifest-path ${{ matrix.workspace }}/Cargo.toml --workspace --locked --all-targets -- -D clippy::correctness

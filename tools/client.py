@@ -119,8 +119,9 @@ def android(sdk, arm64=False, offline=False):
 
     # Share the Rust callback registry with Tauri. Only the JVM bindings come from the AAR.
     project = sdk_root(TAURI / "Cargo.toml", "aarch64-linux-android", offline) / "bindings/android"
-    wrapper = project / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    run(wrapper, "--console", "plain", "-Ppeer.android.skipNative=true", "assembleRelease",
+    # Cargo's SDK checkout stores gradlew as a regular, non-executable file.
+    wrapper = [project / "gradlew.bat"] if os.name == "nt" else ["sh", project / "gradlew"]
+    run(*wrapper, "--console", "plain", "-Ppeer.android.skipNative=true", "assembleRelease",
         *(["--offline"] if offline else []), cwd=project, env=env)
     aar = project / "build/outputs/aar/peer-android-release.aar"
     env["MERCURY_PEER_AAR"] = str(aar.resolve(strict=True))

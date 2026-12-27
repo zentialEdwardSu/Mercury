@@ -20,6 +20,7 @@ from . import client, kindle
 from .common import ROOT, android_sdk, app_config, zig_tool
 
 REPOSITORY = "zentialEdwardSu/Mercury"
+PLATFORMS = ("windows", "android", "kindle")
 
 
 def version_arg(value):
@@ -203,16 +204,20 @@ def bundle(stage, version):
     write_checksums(stage)
 
 
-def prepare(stage, sdk, zig, offline):
+def prepare(stage, sdk, zig, offline, *, platforms=PLATFORMS):
     previous = os.environ.get("MERCURY_DISTRIBUTION")
     os.environ["MERCURY_DISTRIBUTION"] = "1"
     try:
-        windows = client.windows(offline=offline)
-        shutil.copyfile(windows, stage / windows.name)
-        unsigned = client.android(sdk, arm64=True, offline=offline)
-        shutil.copyfile(unsigned, stage / "unsigned.apk")
-        package = kindle.build(zig, offline=offline)
-        shutil.copyfile(package, stage / package.name)
+        for platform in platforms:
+            if platform == "windows":
+                package = client.windows(offline=offline)
+            elif platform == "android":
+                package = client.android(sdk, arm64=True, offline=offline)
+            elif platform == "kindle":
+                package = kindle.build(zig, offline=offline)
+            else:
+                raise ValueError(f"Unknown release platform: {platform}")
+            shutil.copyfile(package, stage / ("unsigned.apk" if platform == "android" else package.name))
     finally:
         if previous is None:
             os.environ.pop("MERCURY_DISTRIBUTION", None)

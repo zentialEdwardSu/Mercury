@@ -71,6 +71,57 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(observed, ["1", "1", "1"])
             self.assertEqual(os.environ["MERCURY_DISTRIBUTION"], "0")
 
+    def test_ci_builds_only_the_requested_platform(self):
+        env = dict(GITHUB_REPOSITORY=release.REPOSITORY, GITHUB_REF="refs/heads/main",
+                   GITHUB_EVENT_NAME="workflow_dispatch")
+        for platform in release.PLATFORMS:
+            root = self.root / platform
+            artifact = self.root / f"{platform}.package"
+            artifact.write_bytes(platform.encode())
+            with self.subTest(platform=platform), patch.dict(os.environ, env, clear=True), \
+                 patch.object(sys, "argv", ["publish", "build", platform]), patch.object(publish, "ROOT", root), \
+                 patch.object(release, "version_edits", return_value={}), patch.object(publish, "android_sdk") as sdk, \
+                 patch.object(publish, "zig_tool") as zig, patch.object(client, "windows", return_value=artifact) as win, \
+                 patch.object(client, "android", return_value=artifact) as android, \
+                 patch.object(release.kindle, "build", return_value=artifact) as kindle:
+                publish.main()
+                self.assertEqual([win.called, android.called, kindle.called],
+                                 [platform == name for name in release.PLATFORMS])
+                self.assertEqual((sdk.called, zig.called), (platform == "android", platform == "kindle"))
+                stage = root / "dist" / release.app_config()["version"]
+                name = "unsigned.apk" if platform == "android" else artifact.name
+                self.assertEqual(list(stage.iterdir()), [stage / name])
+                self.assertNotIn("MERCURY_DISTRIBUTION", os.environ)
+
+    def test_manual_run_cannot_sign_or_publish_even_on_a_tag(self):
+        for action in ("sign", "publish"):
+            with self.subTest(action=action), patch.object(sys, "argv", ["publish", action]), \
+                 patch.dict(os.environ, GITHUB_REPOSITORY=release.REPOSITORY, GITHUB_REF_TYPE="tag",
+                            GITHUB_REF_NAME="v2.34.56", GITHUB_EVENT_NAME="workflow_dispatch"), \
+                 patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                publish.main()
+
+    def test_sign_requires_three_nonempty_artifacts_from_the_same_version(self):
+        stage = self.root / "dist/2.34.56"
+        stage.mkdir(parents=True)
+        with patch.object(sys, "argv", ["publish", "sign"]), patch.object(publish, "ROOT", self.root), \
+             patch.dict(os.environ, GITHUB_REPOSITORY=release.REPOSITORY, GITHUB_REF_TYPE="tag",
+                        GITHUB_REF_NAME="v2.34.56", GITHUB_EVENT_NAME="push"), \
+             patch.object(publish, "android_sdk"), patch.object(release.AndroidKey, "take") as key, \
+             patch.object(release, "finish") as sign:
+            (stage / "unsigned.apk").write_bytes(b"apk")
+            (stage / "Mercury-Windows-x64-2.34.56.zip").write_bytes(b"zip")
+            with self.assertRaisesRegex(ValueError, "artifacts"):
+                publish.main()
+            package = stage / "mercury_2.34.56_kindlehf.kpkg"
+            package.touch()
+            with self.assertRaisesRegex(ValueError, "artifacts"):
+                publish.main()
+            key.assert_not_called()
+            package.write_bytes(b"kpkg")
+            publish.main()
+            sign.assert_called_once()
+
     def test_android_dev_has_a_separate_id_but_uses_the_shared_jvm_namespace(self):
         namespace = release.app_config()["identifier"]
         info = (f"package: name='{namespace}.dev' versionName='0.0.1-dev' versionCode='1'\n"
