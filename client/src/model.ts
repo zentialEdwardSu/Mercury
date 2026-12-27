@@ -3,6 +3,8 @@ export interface Peer {
   name: string
   online: boolean
   paired: boolean
+  temporary?: boolean
+  kindle?: boolean
   forgetPending?: boolean
   auto: boolean
 }
@@ -25,6 +27,7 @@ export interface HistoryEntry {
   shareable?: boolean
   deletable?: boolean
   folder?: boolean
+  copyable?: boolean
 }
 
 export interface ActiveTransfer {
@@ -35,7 +38,8 @@ export interface ActiveTransfer {
   incoming: boolean
   index: number | null
   count: number
-  phase: 'preparing' | 'waiting' | 'asking' | 'negotiatingFile' | 'openingPipe' | 'sending' | 'receiving' | 'verifying' | 'awaitingReceipt' | 'cancelling' | 'reconnecting'
+  phase: 'preparing' | 'waiting' | 'asking' | 'negotiatingFile' | 'openingPipe' | 'sending' |
+    'receiving' | 'verifying' | 'awaitingReceipt' | 'cancelling' | 'reconnecting' | 'queued' | 'paused' | 'failed'
 }
 
 export interface Completion {
@@ -43,25 +47,25 @@ export interface Completion {
   name: string
   peer: string
   incoming: boolean
+  total: number
+  files: Pick<HistoryEntry, 'id' | 'name' | 'size' | 'copyable' | 'folder'>[]
 }
 
 export interface RunningTransfer {
-  kind: 'running'
   id: string
   stage: string
   active: ActiveTransfer | null
   canCancel: boolean
+  canPause?: boolean
+  canResume?: boolean
+  canRetry?: boolean
+  error?: string | null
 }
-
-export type TransferView =
-  | { kind: 'idle' }
-  | RunningTransfer
-  | { kind: 'completed'; completion: Completion }
 
 export interface RequestPrompt {
   id: string
-  kind: 'pin' | 'code' | 'confirm' | 'receive'
-  message: string
+  kind: 'pin' | 'code' | 'confirm' | 'receive' | 'invite'
+  message?: string
   code?: string
   count?: number
   size?: number
@@ -69,7 +73,8 @@ export interface RequestPrompt {
 }
 
 export interface Snapshot {
-  transfer: TransferView
+  tasks: RunningTransfer[]
+  completions: Completion[]
   name: string
   android: boolean
   peers: Peer[]
@@ -82,8 +87,11 @@ export interface Snapshot {
 export type Page = 'send' | 'devices' | 'history'
 
 export type Action =
-  | { action: 'snapshot' | 'pick' | 'clear' | 'dismiss' | 'refresh' }
-  | { action: 'cancel' | 'dismissCompletion'; id: string }
+  | { action: 'snapshot' | 'pick' | 'pickFolder' | 'clear' | 'dismiss' | 'refresh' }
+  | { action: 'cancel' | 'pause' | 'resume' | 'retry' | 'dismissCompletion'; id: string }
+  | { action: 'invite' | 'endSession' | 'copyReceived' | 'openReceived'; id: string }
+  | { action: 'addContent'; text: string }
+  | { action: 'addContent'; image: string }
   | { action: 'foreground'; value: boolean }
   | { action: 'add'; paths: string[] }
   | { action: 'rename'; name: string }
@@ -112,7 +120,10 @@ export function visiblePeers(peers: Peer[]) {
     const known = byId.get(peer.id)
     if (known) {
       const preferred = known.paired && !peer.paired ? known : peer
-      byId.set(peer.id, { ...preferred, online: known.online || peer.online })
+      byId.set(peer.id, {
+        ...preferred, online: known.online || peer.online,
+        temporary: known.temporary || peer.temporary, kindle: known.kindle || peer.kindle,
+      })
     } else {
       byId.set(peer.id, peer)
     }

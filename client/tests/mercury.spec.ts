@@ -130,7 +130,7 @@ test('narrow notices clear the editable name', async ({page}) => {
 test('add, remove and navigate without recipients', async ({ page }, info) => {
   await launch(page, { peers: [] })
   await page.screenshot({ path: info.outputPath('empty.png') })
-  await page.getByRole('button', { name: '选择文件' }).click()
+  await page.getByRole('button', { name: '选择文件', exact: true }).click()
   await page.getByRole('button', { name: '添加文件' }).click()
   await page.getByText('2 个文件').click()
   await page.getByRole('button', { name: '移除 阅读笔记.pdf' }).click()
@@ -145,19 +145,20 @@ test('only a saved receipt ends a transfer', async ({ page }, info) => {
   await page.getByText('3 个文件').click()
   await page.screenshot({ path: info.outputPath('expanded.png') })
   await page.getByRole('button', { name: '发送至 书房电脑' }).click()
-  await expect(page.getByText('50%')).toBeVisible()
-  await expect(page.getByText('1/3')).toBeVisible()
+  await expect(page.locator('.task-line progress')).toHaveAttribute('value', '50')
+  await page.locator('.task-line').click()
+  await expect(page.locator('.task-detail')).toContainText('1 / 3')
   await page.evaluate(() => {
     window.driver.running().active!.bytes = 4800000
     window.driver.notify()
   })
-  await expect(page.getByText('100%')).toBeVisible()
-  await expect(page.getByText('正在发送', { exact: true })).toBeVisible()
+  await expect(page.locator('.task-line progress')).toHaveAttribute('value', '100')
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在发送/)
   await page.evaluate(() => {
     window.driver.running().active!.phase = 'awaitingReceipt'
     window.driver.notify()
   })
-  await expect(page.getByText('等待对方确认保存')).toBeVisible()
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/等待对方确认保存/)
   await expect(page.getByText('已发送')).toHaveCount(0)
   await page.evaluate(() => {
     const s = window.driver.snapshot
@@ -165,11 +166,13 @@ test('only a saved receipt ends a transfer', async ({ page }, info) => {
       ...file, peer: '书房电脑', incoming: false, time: Date.now(), status: 'sent',
     }))
     s.files = []
-    s.transfer = { kind: 'completed', completion: { id: 'batch-out', name: '3 个文件', peer: '书房电脑', incoming: false } }
+    s.tasks = []
+    s.completions = [{ id: 'batch-out', name: '3 个文件', peer: '书房电脑', incoming: false,
+      total: 3, files: s.history }]
     window.driver.notify()
   })
-  await expect(page.getByText('已发送')).toBeVisible()
-  await expect(page.getByText('3 个文件')).toBeVisible()
+  await expect(page.getByText('已发送至')).toBeVisible()
+  await expect(page.locator('.gallery-files button')).toHaveCount(3)
   await page.getByText('完成').click()
   await expect(page.getByText('选择文件')).toBeVisible()
 })
@@ -178,13 +181,13 @@ test('Android batch waits and completes even when its history arrives before idl
   await launch(page, { android: true, files: [files[0]] })
   await page.evaluate(() => {
     const s = window.driver.snapshot
-    s.transfer = { kind: 'running', id: 'receive', stage: 'awaiting_transfer', canCancel: true, active: {
+    s.tasks = [{ id: 'receive', stage: 'awaiting_transfer', canCancel: true, active: {
       name: '2 个文件', peer: '书房电脑', incoming: true,
-      phase: 'waiting', size: 240, bytes: 0, index: null, count: 2 } }
+      phase: 'waiting', size: 240, bytes: 0, index: null, count: 2 } }]
     window.driver.notify()
   })
-  await expect(page.getByText('等待接收', { exact: true })).toBeVisible()
-  await expect(page.locator('.route .measure')).toHaveCount(0)
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/等待接收/)
+  await expect(page.locator('.task-detail')).toHaveCount(0)
   await expect(page.getByText('0%', { exact: true })).toHaveCount(0)
   await page.evaluate(() => {
     const s = window.driver.snapshot
@@ -194,19 +197,22 @@ test('Android batch waits and completes even when its history arrives before idl
     window.driver.notify()
   })
   await expect(page.getByText('第二份.txt')).toBeVisible()
-  await expect(page.getByText('2/2')).toBeVisible()
+  await page.locator('.task-line').click()
+  await expect(page.locator('.task-detail')).toContainText('2 / 2')
   await page.evaluate(() => {
     window.driver.running().active!.phase = 'verifying'
     window.driver.notify()
   })
-  await expect(page.getByText('正在校验并保存')).toBeVisible()
-  await expect(page.getByRole('heading', { name: '已接收' })).toHaveCount(0)
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在校验并保存/)
+  await expect(page.locator('.gallery')).toHaveCount(0)
   await page.evaluate(() => {
-    window.driver.snapshot.transfer = { kind: 'completed', completion: { id: 'batch-in', name: '2 个文件', peer: '书房电脑', incoming: true } }
+    window.driver.snapshot.tasks = []
+    window.driver.snapshot.completions = [{ id: 'batch-in', name: '2 个文件', peer: '书房电脑', incoming: true,
+      total: 2, files: [{id:'a', name:'第一份.txt', size:120},{id:'b',name:'第二份.txt',size:120}] }]
     window.driver.notify()
   })
-  await expect(page.getByRole('heading', { name: '已接收' })).toBeVisible()
-  await expect(page.getByText('2 个文件', { exact: true })).toBeVisible()
+  await expect(page.getByText('接收自')).toBeVisible()
+  await expect(page.locator('.gallery-files button')).toHaveCount(2)
   await page.getByRole('button', { name: '完成' }).click()
   await expect(page.getByText('阅读笔记.pdf')).toBeVisible()
 
@@ -215,52 +221,50 @@ test('Android batch waits and completes even when its history arrives before idl
     Object.assign(window.driver.running().active!, { phase: 'waiting', bytes: 0 })
     window.driver.notify()
   })
-  await expect(page.getByText('等待对方接收')).toBeVisible()
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/等待对方接收/)
   await page.evaluate(() => {
     const s = window.driver.snapshot
-    s.transfer = { kind: 'idle' }
+    s.tasks = []
     s.error = 'declined_kept'
     window.driver.notify()
   })
-  await expect(page.getByRole('status')).toContainText('对方已拒绝接收')
+  await expect(page.getByRole('status')).toHaveText('对方已拒绝接收')
   await expect(page.getByText('阅读笔记.pdf')).toBeVisible()
 })
 
 test('batch preparation and approval display the total until a file becomes active', async ({ page }) => {
-  await launch(page, { android: true, transfer: { kind: 'running', id: 'batch', canCancel: true, stage: 'preparing',
+  await launch(page, { android: true, tasks: [{ id: 'batch', canCancel: true, stage: 'preparing',
     active: { name: '2 个文件', peer: '书房电脑', incoming: false,
-      phase: 'preparing', size: 240, bytes: 0, index: null, count: 2 } } })
-  await expect(page.getByText('正在准备文件')).toBeVisible()
-  await expect(page.getByRole('heading', { name: '2 个文件' })).toBeVisible()
-  await expect(page.getByText('0 B / 240 B')).toBeVisible()
-  await expect(page.locator('.route .measure')).toHaveCount(0)
+      phase: 'preparing', size: 240, bytes: 0, index: null, count: 2 } }] })
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在准备文件/)
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/2 个文件.*0%/)
+  await expect(page.locator('.task-detail')).toHaveCount(0)
   await page.evaluate(() => {
     window.driver.running().active!.phase = 'waiting'
     window.driver.notify()
   })
-  await expect(page.getByText('等待对方接收')).toBeVisible()
-  await expect(page.getByRole('heading', { name: '2 个文件' })).toBeVisible()
-  await expect(page.getByText('0 B / 240 B')).toBeVisible()
-  await expect(page.locator('.route .measure')).toHaveCount(0)
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/等待对方接收/)
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/2 个文件.*0%/)
+  await expect(page.locator('.task-detail')).toHaveCount(0)
   await page.evaluate(() => {
     Object.assign(window.driver.running().active!, { phase: 'negotiatingFile', name: '第一份.txt', index: 1, size: 120 })
     window.driver.notify()
   })
-  await expect(page.getByText('已同意接收，正在协商文件传输')).toBeVisible()
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/已同意接收，正在协商文件传输/)
   await expect(page.getByText('等待对方接收')).toHaveCount(0)
   await page.evaluate(() => {
     window.driver.running().active!.phase = 'openingPipe'
     window.driver.notify()
   })
   await expect(page.getByText('第一份.txt')).toBeVisible()
-  await expect(page.getByText('1/2')).toBeVisible()
-  await expect(page.getByText('0 B / 120 B')).toBeVisible()
+  await page.locator('.task-line').click()
+  await expect(page.locator('.task-detail')).toContainText('1 / 2')
 })
 
 test('a cancelled batch cannot turn an earlier saved item into batch success', async ({ page }) => {
-  await launch(page, { transfer: { kind: 'running', id: 'receive', canCancel: true, stage: 'receiving',
+  await launch(page, { tasks: [{ id: 'receive', canCancel: true, stage: 'receiving',
     active: { name: '第二份.txt', peer: '书房电脑', incoming: true,
-      phase: 'receiving', size: 120, bytes: 66, index: 2, count: 2 } } })
+      phase: 'receiving', size: 120, bytes: 66, index: 2, count: 2 } }] })
   await page.evaluate(() => {
     const state = window.driver.snapshot
     window.driver.running().active!.phase = 'cancelling'
@@ -269,14 +273,15 @@ test('a cancelled batch cannot turn an earlier saved item into batch success', a
       size: 120, time: Date.now(), status: 'received' }]
     window.driver.notify()
   })
-  await expect(page.getByText('正在取消')).toBeVisible()
-  await expect(page.getByRole('button', { name: '取消', exact: true })).toBeDisabled()
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在取消/)
+  await page.locator('.task-line').click()
+  await expect(page.getByRole('button', {name: '取消接收'})).toBeDisabled()
   await page.evaluate(() => {
-    window.driver.snapshot.transfer = { kind: 'idle' }
+    window.driver.snapshot.tasks = []
     window.driver.notify()
   })
   await expect(page.getByText('选择文件')).toBeVisible()
-  await expect(page.getByRole('heading', { name: '已接收' })).toHaveCount(0)
+  await expect(page.locator('.gallery')).toHaveCount(0)
 })
 
 test('rename and manage trusted peers', async ({ page }, info) => {
@@ -353,28 +358,29 @@ for (const android of [true, false]) {
 }
 
 test('connection stage changes and bytes update before receipt', async ({ page }) => {
-  await launch(page, { transfer: { kind: 'running', id: 'connect', stage: 'verifying_device', active: null, canCancel: true } })
+  await launch(page, { tasks: [{ id: 'connect', stage: 'verifying_device', active: null, canCancel: true }] })
   await expect(page.getByText('正在验证设备')).toBeVisible()
   await page.evaluate(() => {
     window.driver.running().active = {name:'demo.txt',peer:'Scribe',bytes:250000,size:1000000,index:1,count:2,incoming:false,phase:'sending'}
     window.driver.notify()
   })
-  await expect(page.getByText('25%')).toBeVisible()
+  await expect(page.locator('.task-line progress')).toHaveAttribute('value', '25')
   await page.evaluate(() => {
     window.driver.running().active!.bytes = 740000
     window.driver.notify()
   })
-  await expect(page.getByText('74%')).toBeVisible()
-  await expect(page.locator('.progress-stats')).toContainText('/s')
+  await expect(page.locator('.task-line progress')).toHaveAttribute('value', '74')
+  await expect(page.locator('.task-line')).toHaveText('demo.txt')
   await page.evaluate(() => {
     window.driver.running().active!.phase = 'reconnecting'
     window.driver.notify()
   })
-  await expect(page.getByText('正在重新连接')).toBeVisible()
-  await expect(page.getByText('74%')).toBeVisible()
-  await expect(page.locator('.progress-stats')).not.toContainText('/s')
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在重新连接/)
+  await expect(page.locator('.task-line progress')).toHaveAttribute('value', '74')
+  await expect(page.locator('[data-signal=waiting]')).toHaveCount(1)
   await expect(page.getByText('已发送')).toHaveCount(0)
-  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await page.locator('.task-line').click()
+  await page.getByRole('button', {name: '取消发送'}).click()
   expect(await page.evaluate(() => window.driver.requests)).toContainEqual({ action: 'cancel', id: 'connect' })
 })
 
@@ -387,7 +393,7 @@ test('state changes refresh on notification and coalesce while a read is pending
   await page.evaluate(() => {
     const driver = window.driver
     driver.holdNextSnapshot = true
-    driver.snapshot.transfer = { kind: 'running', id: 'check', stage: 'verifying_device', active: null, canCancel: true }
+    driver.snapshot.tasks = [{ id: 'check', stage: 'verifying_device', active: null, canCancel: true }]
     driver.notify()
   })
   await expect.poll(() => page.evaluate(() => !!window.driver.releaseSnapshot)).toBe(true)
@@ -403,10 +409,10 @@ test('state changes refresh on notification and coalesce while a read is pending
 })
 
 test('a delayed snapshot cannot reopen a cancelled pipe', async ({ page }) => {
-  await launch(page, { transfer: { kind: 'running', id: 'pipe', stage: 'opening', canCancel: true,
+  await launch(page, { tasks: [{ id: 'pipe', stage: 'opening', canCancel: true,
     active: { name: 'empty.txt', peer: '书房电脑', incoming: false,
-      phase: 'openingPipe', size: 0, bytes: 0, index: 1, count: 1 } } })
-  await expect(page.getByText('正在建立传输通道')).toBeVisible()
+      phase: 'openingPipe', size: 0, bytes: 0, index: 1, count: 1 } }] })
+  await expect(page.locator('.task-line')).toHaveAccessibleName(/正在建立传输通道/)
   await page.evaluate(() => {
     const driver = window.driver
     driver.holdNextSnapshot = true
@@ -414,23 +420,26 @@ test('a delayed snapshot cannot reopen a cancelled pipe', async ({ page }) => {
     driver.notify()
   })
   await expect.poll(() => page.evaluate(() => !!window.driver.releaseSnapshot)).toBe(true)
-  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await page.locator('.task-line').click()
+  await page.getByRole('button', {name: '取消发送'}).click()
   await expect(page.getByText('选择文件')).toBeVisible()
   await page.evaluate(async () => {
     window.driver.releaseSnapshot!()
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
   })
   await expect(page.getByText('选择文件')).toBeVisible()
-  await expect(page.getByText('正在发送', { exact: true })).toHaveCount(0)
+  await expect(page.locator('.task-line')).toHaveCount(0)
 })
 
 test('a coalesced empty transfer needs no progress sample or history inference', async ({ page }) => {
   await launch(page)
   await page.evaluate(() => {
-    window.driver.snapshot.transfer = { kind: 'completed', completion: { id: 'empty', name: 'empty.txt', peer: '书房电脑', incoming: true } }
+    window.driver.snapshot.tasks = []
+    window.driver.snapshot.completions = [{ id: 'empty', name: 'empty.txt', peer: '书房电脑', incoming: true,
+      total: 1, files: [{id:'h',name:'empty.txt',size:0}] }]
     window.driver.notify()
   })
-  await expect(page.getByRole('heading', { name: '已接收' })).toBeVisible()
+  await expect(page.getByText('接收自')).toBeVisible()
   await expect(page.getByText('empty.txt')).toBeVisible()
   await page.getByRole('button', { name: '完成' }).click()
   await page.evaluate(() => window.driver.notify())
@@ -442,18 +451,22 @@ test('a receipt survives unrelated draft files and a history warning until ackno
   await page.getByRole('button', { name: '记录', exact: true }).click()
   await page.evaluate(() => {
     const s = window.driver.snapshot
-    s.transfer = { kind: 'completed', completion: { id: 'saved', name: '图册.pdf', peer: '书房电脑', incoming: false } }
+    s.tasks = []
+    s.completions = [{ id: 'saved', name: '图册.pdf', peer: '书房电脑', incoming: false,
+      total: 1, files: [{id:'h',name:'图册.pdf',size:0}] }]
     s.error = 'history_failed'
     window.driver.notify()
   })
-  await expect(page.getByRole('heading', { name: '已发送' })).toBeVisible()
+  await expect(page.getByRole('main', {name: '记录'})).toBeVisible()
+  await page.getByRole('button', {name: '传输', exact:true}).click()
+  await expect(page.getByText('已发送至')).toBeVisible()
   await expect(page.getByRole('alert')).toContainText('无法保存记录')
   await page.getByRole('button', { name: '关闭提示' }).click()
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(page.getByText('书单.txt')).toBeVisible()
   expect(await page.evaluate(() => window.driver.requests)).toContainEqual({ action: 'dismissCompletion', id: 'saved' })
-  expect(await page.evaluate(() => window.driver.snapshot.transfer.kind)).toBe('idle')
+  expect(await page.evaluate(() => window.driver.snapshot.completions)).toHaveLength(0)
 })
 
 test('registration and the last notification recover after transient IPC failure without polling', async ({ page }) => {
@@ -461,7 +474,9 @@ test('registration and the last notification recover after transient IPC failure
   await launch(page, {}, true)
   await page.evaluate(() => {
     window.driver.failedReads = 1
-    window.driver.snapshot.transfer = { kind: 'completed', completion: { id: 'final', name: 'end.txt', peer: 'pc', incoming: true } }
+    window.driver.snapshot.tasks = []
+    window.driver.snapshot.completions = [{ id: 'final', name: 'end.txt', peer: 'pc', incoming: true,
+      total: 1, files: [{id:'h',name:'end.txt',size:0}] }]
     window.driver.notify()
   })
   await expect(page.getByText('end.txt')).toBeVisible()
@@ -476,12 +491,14 @@ test('a stalled snapshot cannot hold the final receipt or overwrite it after ret
   await page.evaluate(() => {
     const d = window.driver
     d.holdNextSnapshot = true
-    d.snapshot.transfer = { kind: 'running', id: 'first', stage: 'verifying_device', active: null, canCancel: true }
+    d.snapshot.tasks = [{ id: 'first', stage: 'verifying_device', active: null, canCancel: true }]
     d.notify()
   })
   await expect.poll(() => page.evaluate(() => !!window.driver.releaseSnapshot)).toBe(true)
   await page.evaluate(() => {
-    window.driver.snapshot.transfer = { kind: 'completed', completion: { id: 'receipt', name: 'done.pdf', peer: 'pc', incoming: true } }
+    window.driver.snapshot.tasks = []
+    window.driver.snapshot.completions = [{ id: 'receipt', name: 'done.pdf', peer: 'pc', incoming: true,
+      total: 1, files: [{id:'h',name:'done.pdf',size:0}] }]
     window.driver.notify()
   })
   await page.clock.fastForward(5_001)
@@ -496,16 +513,16 @@ test('a stalled snapshot cannot hold the final receipt or overwrite it after ret
 
 test('a late cancel response cannot block cancellation of the next operation', async ({ page }) => {
   await launch(page, { android: false,
-    transfer: { kind: 'running', id: 'first', stage: 'preparing_direct', active: null, canCancel: true } })
+    tasks: [{ id: 'first', stage: 'preparing_direct', active: null, canCancel: true }] })
   await page.evaluate(() => { window.driver.holdAction = 'cancel' })
   const cancel = page.getByRole('button', { name: '取消', exact: true })
   await cancel.click()
   await expect.poll(() => page.evaluate(() => !!window.driver.releaseAction)).toBe(true)
   await page.evaluate(() => {
-    window.driver.snapshot.transfer = { kind: 'running', id: 'second', stage: 'connecting', active: null, canCancel: false }
+    window.driver.snapshot.tasks = [{ id: 'second', stage: 'connecting', active: null, canCancel: false }]
     window.driver.notify()
   })
-  await expect(page.getByRole('heading', { name: '正在连接' })).toBeVisible()
+  await expect(page.getByRole('status')).toHaveText('正在连接')
   await expect(cancel).toBeDisabled()
   await page.evaluate(() => {
     window.driver.running().canCancel = true
@@ -584,7 +601,9 @@ test('Windows drag and drop, cancel, identity de-duplication', async ({ page }) 
   await page.evaluate(() => window.driver.drag('drop', ['example.pdf']))
   await expect(page.getByRole('button', { name: /发送至/ })).toHaveCount(2)
   await page.getByText('B00456').click()
-  await page.getByText('取消').click()
+  await page.locator('.task-line').click()
+  await page.getByRole('button', {name: '取消发送'}).click()
+  await expect(page.locator('.task-line')).toHaveCount(0)
   await expect(page.getByRole('button', { name: /发送至/ })).toHaveCount(2)
 })
 
@@ -728,7 +747,7 @@ test('Windows panel exposes system actions and keeps navigation on short edge',a
   await expect(open).not.toBeChecked()
   await expect(page.getByText('无线设备权限')).toBeVisible()
   await expect(page.getByText('防火墙与网络保护')).toBeVisible()
-  await expect(page.getByRole('combobox', { name: '语言' })).toHaveValue('system')
+  await expect(page.getByRole('button', { name: '语言 · 跟随系统' })).toBeVisible()
   const location = page.getByRole('button',{name:/保存位置/})
   const reset = page.getByRole('button',{name:'恢复默认'})
   const standard = 'C:\\Users\\Alex\\Downloads\\Mercury'

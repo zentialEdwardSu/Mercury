@@ -4,6 +4,8 @@ A branch push runs the [lint workflow](../.github/workflows/lint.yml). It runs R
 
 A stable version tag such as `v1.2.0` starts the [release workflow](../.github/workflows/release.yml) in [zentialEdwardSu/Mercury](https://github.com/zentialEdwardSu/Mercury). The tag supplies one version for all three apps. Minor and patch numbers must be below 1000. The Android version code is `major × 1,000,000 + minor × 1,000 + patch` and must be between 1 and 2,100,000,000.
 
+Before tagging, push the SDK commit and pin its full Git SHA in `core/Cargo.toml`, `client/src-tauri/Cargo.toml` and `kindle/agent/Cargo.toml`. Refresh both Cargo lockfiles. Native builds use the SDK checkout that Cargo resolves for the target.
+
 ## Keep development builds separate
 
 The ordinary local build commands always produce **Mercury Dev**. The app displays `0.0.1-dev`, including when optimizations are enabled. Development builds use their own installation and state and can coexist with Mercury.

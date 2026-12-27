@@ -2,6 +2,7 @@ import { useLanguage } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Icon } from './Icons'
+import { Dropdown } from './Dropdown'
 import { UpdatePanel } from './UpdatePanel'
 import type { LanguagePreference } from './i18n'
 import { Diagnostics } from './DiagnosticsPanel'
@@ -54,20 +55,23 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
         <button className="round" onClick={close} aria-label={t('close_settings')}><Icon name="remove" /></button>
       </div>
       <div className="pref-row"><span>{t('version')}</span><span className="measure">{info?.version ?? '—'}</span></div>
-      <label className="pref-row language-choice">
+      <div className="pref-row">
         {t('language')}
-        <select value={preference} disabled={savingLanguage} onChange={async event => {
-          setSavingLanguage(true)
-          setProblem('')
-          try { await change(event.target.value as LanguagePreference) }
-          catch { setProblem('language_failed') }
-          finally { setSavingLanguage(false) }
-        }}>
-          <option value="system">{t('system')}</option>
-          <option value="en" lang="en">English</option>
-          <option value="zh-CN" lang="zh-CN">简体中文</option>
-        </select>
-      </label>
+        <Dropdown<LanguagePreference> className="language-choice" label={t('language')} value={preference}
+          disabled={savingLanguage}
+          options={[
+            { value: 'system', label: t('system') },
+            { value: 'en', label: 'English', lang: 'en' },
+            { value: 'zh-CN', label: '简体中文', lang: 'zh-CN' },
+          ]}
+          onChoose={async next => {
+            setSavingLanguage(true)
+            setProblem('')
+            try { await change(next) }
+            catch { setProblem('language_failed') }
+            finally { setSavingLanguage(false) }
+          }} />
+      </div>
       <UpdatePanel android={android} />
       {android ? <>
         <button className="pref-row" onClick={() => void open('settings')}>{t('permissions')}

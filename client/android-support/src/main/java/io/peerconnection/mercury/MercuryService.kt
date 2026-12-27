@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 class MercuryService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wakeLock: PowerManager.WakeLock
+    private var notice = 0L
 
     private val languageListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         refreshNotification()
@@ -40,13 +41,20 @@ class MercuryService : Service() {
                 val working = working()
                 if (working && !wakeLock.isHeld) wakeLock.acquire()
                 if (!working && wakeLock.isHeld) wakeLock.release()
+                val pending = backgroundNotice()
+                if (pending >= 0 && pending != notice) {
+                    val refresh = (pending == 1L) != (notice == 1L)
+                    notice = pending
+                    if (refresh) refreshNotification()
+                    runCatching { showPending(pending) }
+                }
                 delay(1_000)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        refreshNotification()
+        refreshNotification(starting = true)
         return START_NOT_STICKY
     }
 
@@ -55,7 +63,7 @@ class MercuryService : Service() {
         refreshNotification()
     }
 
-    private fun refreshNotification() {
+    private fun refreshNotification(starting: Boolean = false) {
         try {
             val manager = getSystemService(NotificationManager::class.java)
             val appName = getString(R.string.app_name)
@@ -64,21 +72,44 @@ class MercuryService : Service() {
             val tap = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = Notification.Builder(this, "mercury-transfer")
                 .setContentTitle(appName)
-                .setContentText(uiText("Keeping paired devices connected", "与已配对设备保持连接"))
+                .setContentText(if (notice == 1L)
+                    uiText("Temporary session active. Tap to return.", "临时会话进行中，点按返回应用。")
+                    else uiText("Keeping devices connected", "保持设备连接"))
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentIntent(tap)
                 .setOngoing(true)
                 .build()
             startForeground(10, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-            running(true)
+            if (starting) running(true)
         } catch (_: RuntimeException) { stopSelf() }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun showPending(id: Long) {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (id <= 1L) {
+            manager.cancel(11)
+            return
+        }
+        val label = uiText("Transfer requests", "传输请求")
+        val channel = "mercury-requests"
+        manager.createNotificationChannel(NotificationChannel(channel, label, NotificationManager.IMPORTANCE_DEFAULT))
+        val tap = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        manager.notify(11, Notification.Builder(this, channel)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(uiText("Open the app to review a request.", "有待确认的请求，点按打开应用。"))
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentIntent(tap)
+            .setAutoCancel(true)
+            .build())
+    }
+
     override fun onDestroy() {
         languageSettings.unregisterOnSharedPreferenceChangeListener(languageListener)
         running(false)
+        getSystemService(NotificationManager::class.java).cancel(11)
         scope.cancel()
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
@@ -86,4 +117,5 @@ class MercuryService : Service() {
 
     private external fun running(enabled: Boolean)
     private external fun working(): Boolean
+    private external fun backgroundNotice(): Long
 }

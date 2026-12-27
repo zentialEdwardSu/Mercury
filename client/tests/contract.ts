@@ -2,14 +2,15 @@ import type { Page } from '@playwright/test'
 import type { Action, RunningTransfer, Snapshot } from '../src/model'
 
 const base: Snapshot = {
-  transfer: { kind: 'idle' },
+  tasks: [],
+  completions: [],
   name: '我的手机',
   android: true,
   files: [],
   history: [],
   peers: [
     { id: 'abc025-01', name: '书房电脑', online: true, paired: true, auto: false },
-    { id: 'def926-02', name: 'Kindle Scribe', online: true, paired: true, auto: false },
+    { id: 'def926-02', name: 'Kindle Scribe', kindle: true, online: true, paired: true, auto: false },
     { id: 'b23576-03', name: '客厅平板', online: true, paired: false, auto: false },
   ],
 }
@@ -29,6 +30,7 @@ interface Driver {
   running(): RunningTransfer
   failedReads: number
   holdAction?: Action['action']
+  rejectAction?: Action['action']
   releaseAction?: () => void
   permissions?: boolean
   pickedFolder?: string
@@ -73,8 +75,8 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
       maximized: false,
       snapshot: initial,
       running() {
-        if (this.snapshot.transfer.kind !== 'running') throw new Error('Expected a running operation')
-        return this.snapshot.transfer
+        if (!this.snapshot.tasks.length) throw new Error('Expected a running operation')
+        return this.snapshot.tasks[0]
       },
       failedReads: 0,
       snapshotReads: 0,
@@ -170,11 +172,21 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
           const request = { action: args.action, ...args.data } as Action
           const state = window.driver.snapshot
           if (request.action !== 'snapshot') window.driver.requests.push(request)
+          if (request.action === window.driver.rejectAction) {
+            delete window.driver.rejectAction
+            throw new Error('action_failed')
+          }
           switch (request.action) {
             case 'pick':
             case 'add':
               state.files = files.slice(0, request.action === 'add' ? request.paths.length : state.files.length + 1)
-              if (state.transfer.kind === 'completed') state.transfer = { kind: 'idle' }
+              break
+            case 'pickFolder':
+              state.files.push({ id: 'folder', name: '旅行/照片/01.jpg', size: 400 })
+              break
+            case 'addContent':
+              state.files.push({ id: 'content-' + revision, name: 'image' in request ? 'paste.png' : 'paste.txt',
+                size: 48 })
               break
             case 'remove': state.files = state.files.filter(f => f.id !== request.id); break
             case 'rename': state.name = request.name; break
@@ -192,13 +204,27 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
             }
             case 'clear': state.history = []; break
             case 'dismiss': state.error = null; break
+            case 'pause':
+            case 'resume':
+            case 'retry': {
+              const task = state.tasks.find(t => t.id === request.id)!
+              task.canResume = request.action === 'pause'
+              task.canPause = !task.canResume
+              task.canRetry = false
+              task.active!.phase = task.canResume ? 'paused' : task.active!.incoming ? 'receiving' : 'sending'
+              break
+            }
             case 'cancel':
-              if (state.transfer.kind === 'running' && state.transfer.id === request.id && state.transfer.canCancel)
-                state.transfer = { kind: 'idle' }
+              state.tasks = state.tasks.filter(t => t.id !== request.id || !t.canCancel)
               break
             case 'dismissCompletion':
-              if (state.transfer.kind === 'completed' && state.transfer.completion.id === request.id)
-                state.transfer = { kind: 'idle' }
+              state.completions = state.completions.filter(item => item.id !== request.id)
+              break
+            case 'invite':
+              state.tasks.push({ id: request.id, stage: 'inviting', active: null, canCancel: true })
+              break
+            case 'endSession':
+              state.peers.find(peer => peer.id === request.id)!.temporary = false
               break
             case 'pair':
               if (log.enabled) {
@@ -213,11 +239,11 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
               state.prompt = null
               break
             case 'send':
-              state.transfer = { kind: 'running', id: 'send-' + revision, stage: 'sending', canCancel: true, active: {
+              state.tasks.push({ id: 'send-' + revision, stage: 'sending', canCancel: true, canPause: true, active: {
                 name: state.files[0].name, bytes: 2400000, size: 4800000,
                 peer: state.peers.find(p => p.id === request.id)!.name,
                 incoming: false, index: 1, count: state.files.length, phase: 'sending',
-              } }
+              } })
               break
           }
           const result = { ...structuredClone(state), revision: ++revision }

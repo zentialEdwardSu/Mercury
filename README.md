@@ -25,6 +25,12 @@ Download a matching build from [Mercury Releases](https://github.com/zentialEdwa
 
 Each device follows its system language by default. Chinese locales select Simplified Chinese. Other locales select English. Choose **English**, **简体中文** or the system setting in the app. Diagnostic messages and release notes stay in English.
 
+## Sharing between Windows and Android
+
+Select a nearby device and invite it for a temporary session or use the persistent pairing flow below. Each batch in a temporary session requires a decision. Ending the session or losing the link removes the temporary authorization. A first encounter uses the device name for recognition without comparing a numeric code.
+
+Choose files or folders, paste text, links or images for review, or share from Android. The task list shows aggregate progress by direction. Select a task to pause, resume or cancel it. Select completed batches independently in the gallery. Interrupted paired Wi-Fi Direct transfers can be retried manually for five minutes while both apps remain running.
+
 ## Your first transfer
 
 Use [Mercury file protocol v3](protocol/README.md) on both devices. Update Windows, Android and Kindle together. The handshake rejects earlier versions.
@@ -37,7 +43,7 @@ Mercury chooses a local connection automatically and asks before temporarily swi
 
 ## Build from source
 
-Install Python 3.11.4 or newer and Rust nightly, then follow the [client](client/README.md#build-from-source) or [Kindle](kindle/README.md#building-for-kindle) prerequisites. Run [build.py](build.py) from the repository root. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/5b866618807c617c98dfb56dc5c9725080f942e3) used by CMake, Gradle and Zig.
+Install Python 3.11.4 or newer and Rust nightly, then follow the [client](client/README.md#build-from-source) or [Kindle](kindle/README.md#building-for-kindle) prerequisites. Run [build.py](build.py) from the repository root. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/8ff3aeec5f96934b8ba4d191a9e4bb93e43f060c) used by CMake, Gradle and Zig.
 
 ```powershell
 python build.py windows
@@ -61,8 +67,8 @@ Use `python build.py --help` for the full list of targets. Add `--offline` once 
 Install both sets of prerequisites. Follow the [release guide](docs/release.md) to configure a permanent Android signing key and certificate fingerprint. The dry run only checks version edits.
 
 ```powershell
-python build.py release 1.1.14 --dry-run
-python build.py release 1.1.14
+python build.py release 1.2.0 --dry-run
+python build.py release 1.2.0
 ```
 
 The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Zig from `ZIG` or `PATH`. You can also pass `--android-sdk` and `--zig`, or save machine-specific defaults in the ignored file `release.local.json` at the repository root.
@@ -74,11 +80,11 @@ The script reads the Android SDK from `ANDROID_HOME` or `ANDROID_SDK_ROOT` and Z
 }
 ```
 
-After all builds pass, `dist/1.1.14/` contains the Windows x64 ZIP, signed Android ARM64 APK, Kindle HF KPM package, combined ZIP, KPM repository index and `SHA256SUMS.txt`. The local command verifies the executable version, APK version and signing certificate, and Kindle manifest. It leaves publication to the tag workflow.
+After all builds pass, `dist/1.2.0/` contains the Windows x64 ZIP, signed Android ARM64 APK, Kindle HF KPM package, combined ZIP, KPM repository index and `SHA256SUMS.txt`. The local command verifies the executable version, APK version and signing certificate, and Kindle manifest. It leaves publication to the tag workflow.
 
 GitHub Actions runs linters on branch pushes. A stable tag such as `v1.2.0` builds all three packages, generates English release notes with git-cliff and publishes a single verified GitHub Release. See [release setup and troubleshooting](docs/release.md).
 
-By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.1.14-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
+By default the script restores source versions after building. Add `--keep-version` to retain the application manifest and lockfile updates on success. To repeat a build without replacing previous packages, pass a new directory such as `--out dist/1.2.0-rebuild`. Run `python -m unittest discover -s tests` to test the release workflow without building the apps.
 
 ## Contributing
 

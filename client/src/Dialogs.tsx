@@ -25,26 +25,26 @@ export function Alert({ error, dismiss }: Pick<LayerProps, 'error' | 'dismiss'>)
   )
 }
 
-function Modal({ title, close, children, error, dismiss, windowControls }: {
-  title: string; close: () => void; children: ReactNode
+export function Modal({ title, hideTitle, close, children, error, dismiss, windowControls }: {
+  title: string; hideTitle?: boolean; close: () => void; children: ReactNode
 } & Pick<LayerProps, 'error' | 'dismiss' | 'windowControls'>) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
-    const input = dialog.querySelector('input')
+    const input = dialog.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null
     if (input) input.select()
     else dialog.querySelector('h1')?.focus()
     return () => dialog.close()
   }, [])
   return (
-    <dialog ref={ref} aria-labelledby={titleId} onCancel={event => {
+    <dialog ref={ref} aria-labelledby={hideTitle ? undefined : titleId} aria-label={hideTitle ? title : undefined} onCancel={event => {
       event.preventDefault()
       close()
     }}>
       <div className="modal">
-        <h1 className="wrap" id={titleId} tabIndex={-1}>{title}</h1>
+        {!hideTitle && <h1 className="wrap" id={titleId} tabIndex={-1}>{title}</h1>}
         {children}
         <Alert error={error} dismiss={dismiss} />
       </div>
@@ -77,8 +77,11 @@ export function PromptDialog({ prompt, dispatch, ...layer }: { prompt: RequestPr
   const pinRef = useRef<HTMLInputElement>(null)
   const isReceive = prompt.kind === 'receive'
   const isPin = prompt.kind === 'pin'
-  const promptText = isReceive ? prompt.message : message(prompt.message)
+  const invite = prompt.kind === 'invite'
+  const supplied = prompt.message ?? ''
+  const promptText = invite ? '' : isReceive ? supplied : message(supplied)
   const titles = {
+    invite: t('invitation'),
     receive: t('receive_files'),
     code: t('pairing_code'),
     pin: t('enter_code'),
@@ -101,7 +104,9 @@ export function PromptDialog({ prompt, dispatch, ...layer }: { prompt: RequestPr
   }
   return (
     <Modal title={titles[prompt.kind]} close={reject} {...layer}>
-      {prompt.peer && (isReceive || !prompt.message.includes(prompt.peer)) && <bdi className="wrap">{prompt.peer}</bdi>}
+      {prompt.peer && (isReceive || invite || !supplied.includes(prompt.peer)) && (
+        <bdi className={invite ? 'wrap invitation-peer' : 'wrap'}>{prompt.peer}</bdi>
+      )}
       {promptText && (!isPin || prompt.message !== 'enter_code') && (
         <p className="wrap message">{promptText}</p>
       )}
@@ -125,7 +130,7 @@ export function PromptDialog({ prompt, dispatch, ...layer }: { prompt: RequestPr
               onChange={e => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} />
           )}
           <Actions cancel={reject} disabled={sending}
-            cancelLabel={isReceive || prompt.kind === 'confirm' ? t('decline') : t('cancel')}
+            cancelLabel={isReceive || invite || prompt.kind === 'confirm' ? t('decline') : t('cancel')}
             accept={isPin ? t('pair') : isReceive ? (prompt.count ?? 1) > 1 ? t('accept_all') : t('accept') : t('allow')} />
         </form>
       )}
@@ -188,7 +193,17 @@ export function PeerDialog({ peer, dispatch, close, ...layer }: EditProps & { pe
     <Modal title={confirm ? t('forget_confirm') : peer.name} close={cancel} {...layer}>
       {confirm && <bdi className="wrap">{peer.name}</bdi>}
       {peer.shortId && <span className="measure">{peer.shortId}</span>}
-      {peer.forgetPending ? (
+      {peer.temporary ? (
+        <>
+          <p>{t('session_info')}</p>
+          <div className="actions">
+            <button className="accent" onClick={async () => {
+              if (await dispatch({ action: 'endSession', id: peer.id })) close()
+            }}>{t('end_session')}</button>
+            <button className="primary" onClick={close}>{t('done')}</button>
+          </div>
+        </>
+      ) : peer.forgetPending ? (
         <>
           <p>{t('forget_retry')}</p>
           <div className="actions">

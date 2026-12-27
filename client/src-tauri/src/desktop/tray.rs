@@ -34,7 +34,7 @@ pub(in crate::host) fn pending(app: &AppHandle, id: String) {
             let model = host.shared.lock().unwrap();
             if model.stopping
                 || !model.in_tray
-                || !model.prompt.as_ref().is_some_and(|p| p["id"] == id)
+                || !model.pending_prompt().is_some_and(|p| p["id"] == id)
             {
                 return;
             }

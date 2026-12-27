@@ -26,7 +26,7 @@ struct Download {
 }
 
 pub(super) fn idle(model: &Model) -> Result<()> {
-    if model.busy
+    if model.working()
         || model.installing
         || model.exporting_log
         || model.stopping

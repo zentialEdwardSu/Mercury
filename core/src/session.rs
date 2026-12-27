@@ -26,6 +26,8 @@ use tokio::{
 mod batch;
 mod batch_flow;
 mod driver;
+mod duplex;
+pub use duplex::ClientMode;
 mod exchange;
 mod file_flow;
 mod link;
@@ -39,10 +41,9 @@ const PIPE: &str = "mercury.file.v3/";
 const SECOND: Duration = Duration::from_secs(1);
 
 // Even an empty file needs Receiving, OpeningPipe, Streaming, Verifying
-// and Saved. A valid manifest spends at least 32 + 64 bytes per ID/digest.
-// Keep room for one complete grant, a resumed item and control updates
+// and Saved. Keep room for one complete segmented grant, a resumed item and control updates
 // without ever waiting for the host inside the session actor.
-const EXCHANGE_UPDATES: usize = 5 * (wire::MAX_CONTROL / (32 + 64) + 1) + 4;
+const EXCHANGE_UPDATES: usize = 5 * batch::MAX_ITEMS + 4;
 const EXTRA_UPDATES: usize = 32;
 
 #[derive(Clone)]
@@ -58,6 +59,7 @@ pub struct Config {
 }
 pub enum Command {
     Batch(Vec<PathBuf>),
+    TreeEntry(PathBuf, String, String),
     Resume(Vec<PathBuf>, Retry),
     Preparing(PreparingBatch, Option<Retry>),
     BatchHandles(Vec<(String, File)>),
@@ -67,6 +69,7 @@ pub enum Command {
     Accept(String),
     Reject(String),
     Cancel,
+    Pause(bool),
 }
 #[derive(Debug)]
 pub enum Update {
@@ -84,6 +87,7 @@ pub enum Update {
     BatchOffer {
         summary: Offer,
         names: Vec<String>,
+        ids: Vec<String>,
     },
     /// A file already authorized by the accepted, ordered manifest.
     Receiving(Offer),
@@ -143,6 +147,8 @@ fn exchange_id() -> u64 {
 }
 
 pub struct Session {
+    reverse: Option<Box<Session>>,
+    temporary: bool,
     silence_expired: Arc<AtomicBool>,
     remote: String,
     commands: mpsc::Sender<(u64, Command)>,
@@ -194,7 +200,7 @@ impl Session {
         destination: Option<Arc<dyn ReceiveDestination>>,
         recovery: Option<Recovery>,
     ) -> io::Result<Self> {
-        Self::open(peer, config, destination, recovery, None)
+        Self::open(peer, config, destination, recovery, None, None)
             .await?
             .ok_or_else(|| io::Error::other("unexpected forget"))
     }
@@ -211,7 +217,32 @@ impl Session {
         if config.network != "auto" {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::open(peer, config, destination, recovery, Some(queue)).await
+        Self::open(peer, config, destination, recovery, Some(queue), None).await
+    }
+
+    /// Open independent sending and receiving actors over one authenticated connection.
+    pub async fn start_client(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Recovery,
+        queue: &ForgetQueue,
+        mode: ClientMode,
+    ) -> io::Result<Option<Self>> {
+        if config.network != "auto" || config.kindle_route() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let queue = (!mode.ephemeral).then_some(queue);
+        Self::open(peer, config, destination, Some(recovery), queue, Some(mode)).await
+    }
+    pub fn closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+    pub fn temporary(&self) -> bool {
+        self.temporary
+    }
+    pub fn take_receiver(&mut self) -> Option<Session> {
+        self.reverse.take().map(|s| *s)
     }
 
     async fn open(
@@ -220,23 +251,77 @@ impl Session {
         destination: Option<Arc<dyn ReceiveDestination>>,
         recovery: Option<Recovery>,
         queue: Option<&ForgetQueue>,
+        mode: Option<ClientMode>,
     ) -> io::Result<Option<Self>> {
         let mut link = link::new();
-        let Some(remote) = driver::authenticate(&mut link, &peer, &config, queue).await? else {
+        let duplex = mode.is_some();
+        let Some((remote, temporary)) =
+            driver::authenticate(&mut link, &peer, &config, queue, mode).await?
+        else {
             return Ok(None);
         };
+        let mut config = config;
+        config.remote = Some(remote.clone());
+        let recovery =
+            recovery.filter(|_| !temporary && !config.kindle_route() && config.network == "auto");
+        if duplex && !config.kindle_route() {
+            let (tx, rx) = duplex::route(peer.clone());
+            let mut incoming = link::new();
+            incoming.handle(&link::Event::Authenticated);
+            let mut session = Self::actor(
+                peer.clone(),
+                config.clone(),
+                None,
+                recovery.clone(),
+                link,
+                Some(tx),
+                temporary,
+            );
+            session.reverse = Some(Box::new(Self::actor(
+                peer,
+                config,
+                destination,
+                recovery,
+                incoming,
+                Some(rx),
+                temporary,
+            )));
+            Ok(Some(session))
+        } else {
+            Ok(Some(Self::actor(
+                peer,
+                config,
+                destination,
+                recovery,
+                link,
+                None,
+                false,
+            )))
+        }
+    }
+
+    fn actor(
+        peer: ConnectedPeer,
+        config: Config,
+        destination: Option<Arc<dyn ReceiveDestination>>,
+        recovery: Option<Recovery>,
+        link: link::Machine,
+        events: Option<duplex::Events>,
+        temporary: bool,
+    ) -> Self {
+        let remote = config.remote.clone().unwrap();
         let (commands, rx) = mpsc::channel(32);
         let (tx, updates) = mpsc::channel(EXCHANGE_UPDATES + EXTRA_UPDATES);
         let (stop, stopping) = watch::channel(false);
-        let mut config = config;
-        config.remote = Some(remote.clone());
-        let recovery = recovery.filter(|_| !config.kindle_route() && config.network == "auto");
+
         let retry = Arc::default();
         let (progress_tx, progress_rx) = watch::channel(None);
         let silence_expired = Arc::default();
         let app = Arc::new(App {
             silence_expired: Arc::clone(&silence_expired),
             peer,
+            paused: watch::channel([false; 2]).0,
+            trees: recovery.as_ref().map(|r| r.1.session()).unwrap_or_default(),
             c: config,
             destination,
             tx,
@@ -245,8 +330,11 @@ impl Session {
             recovery,
             retry: Arc::clone(&retry),
         });
-        let task = tokio::spawn(driver::Driver::new(app, link).run(rx, stopping, progress_rx));
-        Ok(Some(Self {
+        let task =
+            tokio::spawn(driver::Driver::new(app, link).run(rx, stopping, progress_rx, events));
+        Self {
+            reverse: None,
+            temporary,
             silence_expired,
             remote,
             commands,
@@ -255,7 +343,7 @@ impl Session {
             stop,
             task: Some(task),
             retry,
-        }))
+        }
     }
     /// True only when the inbound activity deadline ended this session.
     pub fn silence_expired(&self) -> bool {
@@ -268,7 +356,7 @@ impl Session {
         let mut observed = self.observed.lock().unwrap();
         let starts = !matches!(
             command,
-            Command::Accept(_) | Command::Reject(_) | Command::Cancel
+            Command::Accept(_) | Command::Reject(_) | Command::Cancel | Command::Pause(_)
         );
         let id = if starts { exchange_id() } else { *observed };
         self.commands
@@ -354,7 +442,8 @@ async fn nearby_hello(
     peer: &ConnectedPeer,
     c: &Config,
     queue: Option<&ForgetQueue>,
-) -> Result<Option<String>> {
+    mode: Option<ClientMode>,
+) -> Result<Option<(String, bool)>> {
     let claims = |v: &Value| -> Result<String> {
         let platform = wire::field(v, "platform")?;
         if v["network"] != "auto"
@@ -372,6 +461,10 @@ async fn nearby_hello(
     let pin = peer.peer_id();
     let local = queue.filter(|q| q.pending(pin)).map(|_| wire::hex_id());
     let mut request = json!({"v":3,"op":"mercury.hello","platform":c.platform,"network":"auto"});
+    let invite = mode.as_ref().is_some_and(|m| m.invite);
+    if invite {
+        request["op"] = "mercury.invite".into();
+    }
     if let Some(id) = &local {
         request["op"] = "mercury.forget".into();
         request["id"] = id.as_str().into();
@@ -384,7 +477,7 @@ async fn nearby_hello(
             wire::request(&v)?;
             let platform = claims(&v)?;
             let removal = match wire::field(&v, "op")? {
-                "mercury.hello" => None,
+                "mercury.hello" | "mercury.invite" => None,
                 "mercury.forget" => {
                     let id = wire::field(&v, "id")?.to_owned();
                     queue.ok_or("version")?.prepare(pin).map_err(|_| "io")?;
@@ -392,13 +485,29 @@ async fn nearby_hello(
                 }
                 _ => return Err("mismatch"),
             };
-            Ok((platform, removal))
+            Ok((platform, removal, v["op"] == "mercury.invite"))
         });
+        let advertised = match (advertised, mode) {
+            (Ok((platform, _, true)), Some(m)) if local.is_none() && platform != "kindle" => {
+                if m.ephemeral
+                    || m.invite
+                    || tokio::task::spawn_blocking(m.confirm)
+                        .await
+                        .unwrap_or_default()
+                {
+                    Ok((platform, None, true))
+                } else {
+                    Err("rejected")
+                }
+            }
+            (Ok((_, _, true)), _) => Err("rejected"),
+            (answer, _) => answer,
+        };
         let reply_data = match &advertised {
-            Ok((_, Some(id))) => {
+            Ok((_, Some(id), _)) => {
                 json!({"v":3,"ok":true,"platform":c.platform,"network":"auto","id":id})
             }
-            Ok((_, None)) => json!({"v":3,"ok":true,"platform":c.platform,"network":"auto"}),
+            Ok((_, None, _)) => json!({"v":3,"ok":true,"platform":c.platform,"network":"auto"}),
             Err(reason) => wire::fail("", reason),
         };
         call.reply(wire::bytes(&reply_data)?)
@@ -406,7 +515,8 @@ async fn nearby_hello(
             .map_err(|_| "io")?;
         advertised
     };
-    let (answer, (remote, received)) = tokio::try_join!(rpc(peer, request, 5), incoming)?;
+    let (answer, (remote, received, invited)) =
+        tokio::try_join!(rpc(peer, request, if invite { 70 } else { 5 }), incoming)?;
     if claims(&answer)? != remote {
         return Err("mismatch");
     }
@@ -445,7 +555,7 @@ async fn nearby_hello(
         .await;
         return Ok(None);
     }
-    Ok(Some(remote))
+    Ok(Some((remote, invite || invited)))
 }
 
 async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
@@ -534,6 +644,8 @@ impl History {
 }
 
 struct App {
+    paused: watch::Sender<[bool; 2]>,
+    trees: storage::Trees,
     silence_expired: Arc<AtomicBool>,
     peer: ConnectedPeer,
     c: Config,

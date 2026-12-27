@@ -473,7 +473,7 @@ async fn run_scenario(quic: bool, client: &str, server: &str, network: &str, lar
             .map(|k| root.join(format!("世界.{k}")))
             .collect();
         left.command(Command::Batch(paths.clone())).unwrap();
-        let Update::BatchOffer { summary, names } = next(&mut right).await else {
+        let Update::BatchOffer { summary, names, .. } = next(&mut right).await else {
             panic!("missing manifest")
         };
         assert_eq!(summary.kind, "batch");

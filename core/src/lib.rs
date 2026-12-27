@@ -6,6 +6,6 @@ mod storage;
 mod wire;
 
 pub use forget::ForgetQueue;
-pub use session::{Command, Config, PreparingBatch, Recovery, Retry, Session, Update};
+pub use session::{ClientMode, Command, Config, PreparingBatch, Recovery, Retry, Session, Update};
 pub use storage::{PendingPublication, Publication, ReceiveDestination};
-pub use wire::Offer;
+pub use wire::{Offer, hex_id as random_id};

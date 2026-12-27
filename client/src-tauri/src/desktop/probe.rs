@@ -56,21 +56,77 @@ fn local_radio() {
             }
             "large" => m.add(large.unwrap()),
             "cut" => {
-                let active = m.active.as_ref().unwrap();
+                let active = m.operations().find_map(|o| o.active.as_ref()).unwrap();
                 assert!(matches!(
                     active["phase"].as_str(),
                     Some("sending" | "receiving")
                 ));
                 assert!(active["bytes"].as_u64().unwrap() > 1024 * 1024);
                 assert_eq!(active["name"], format!("MC115-{arg}-data.bin"));
-                m.probe_lan.take().unwrap().close();
-                Ok(())
+                if let Some(peer) = m.probe_lan.take() {
+                    peer.request_close();
+                    Ok(())
+                } else {
+                    Err("no_test_lan_link".into())
+                }
             }
-            "pair" | "send" | "forget" => {
+            "tree" => {
+                assert!(arg.chars().all(|c| c.is_ascii_alphanumeric()));
+                let folder = root.join(format!("MC115-{arg}"));
+                fs::create_dir_all(folder.join("photos")).unwrap();
+                fs::create_dir_all(folder.join("empty")).unwrap();
+                fs::write(folder.join("photos/test.txt"), b"folder test").unwrap();
+                fs::write(folder.join("travel.txt"), b"Mercury").unwrap();
+                m.add(vec![folder])
+            }
+            "text" => m.act(
+                "addContent",
+                json!({"text":format!("Mercury-{arg}
+line 2")}),
+                &runtime,
+            ),
+            "url" => m.act(
+                "addContent",
+                json!({"text":format!("https://example.org/{arg}?a=2&b=3")}),
+                &runtime,
+            ),
+            "image" => {
+                assert!(arg.chars().all(|c| c.is_ascii_alphanumeric()));
+                let file = root.join(format!("MC115-{arg}.png"));
+                image::RgbaImage::from_pixel(32, 32, image::Rgba([172, 73, 53, 255]))
+                    .save(&file)
+                    .unwrap();
+                m.add(vec![file])
+            }
+            "dropdraft" => {
+                let ids = m
+                    .draft
+                    .files
+                    .iter()
+                    .map(|f| f.id.clone())
+                    .collect::<Vec<_>>();
+                ids.into_iter()
+                    .try_for_each(|id| m.act("remove", json!({"id":id}), &runtime))
+            }
+            "pause" | "resume" | "retry" => {
+                let id = m
+                    .operations()
+                    .find(|o| o.active.as_ref().is_some_and(|a| a["incoming"] == false))
+                    .map(|op| op.operation_id.clone());
+                m.act(action, json!({"id":id}), &runtime)
+            }
+            "pair" | "send" | "forget" | "invite" | "endSession" => {
                 let names: Vec<_> = m
                     .peers
                     .iter()
-                    .filter(|p| p["name"].as_str().unwrap_or_default().contains(arg))
+                    .filter(|p| {
+                        if arg == "@temporary" {
+                            p["temporary"] == true
+                        } else {
+                            p["name"].as_str().unwrap_or_default().contains(arg)
+                                && p["temporary"] != true
+                        }
+                    })
                     .collect();
                 if names.len() != 1 {
                     Err("Specify exactly one test device".into())
@@ -80,17 +136,22 @@ fn local_radio() {
                 }
             }
             "answer" => {
-                let id = m.prompt.clone().unwrap_or_default()["id"].clone();
+                let id = m.pending_prompt().cloned().unwrap_or_default()["id"].clone();
                 m.act("respond", json!({"id":id,"value":arg}), &runtime)
             }
             "rename" => m.act("rename", json!({"name":arg}), &runtime),
             "cancel" => {
-                let id = m.operation_id.clone();
+                let id = m
+                    .operations()
+                    .find(|op| op.busy)
+                    .unwrap()
+                    .operation_id
+                    .clone();
                 m.act(action, json!({"id":id}), &runtime)
             }
             "refresh" | "dismiss" => m.act(action, json!({}), &runtime),
             "done" => {
-                let id = m.completion.as_ref().map(|v| v["id"].clone());
+                let id = m.completions.last().map(|v| v["id"].clone());
                 m.act("dismissCompletion", json!({"id":id}), &runtime)
             }
             "quit" => {
@@ -101,6 +162,8 @@ fn local_radio() {
         };
         let mut s = m.snapshot();
         s["pins"] = runtime.paired_peers().len().into();
+        s["lan"] = m.lan_peers.len().into();
+        s["live"] = m.live.len().into();
         s["result"] = json!(outcome);
         // The integration log must not contain stable peer IDs or local file paths.
         for p in s["peers"].as_array_mut().unwrap() {

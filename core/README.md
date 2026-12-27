@@ -21,9 +21,11 @@ On the sending side, `WaitingForBatch { count, size }` identifies the entire man
 
 To overlap hashing with dialing, call `PreparingBatch::start(paths, kindle)` from the Tokio runtime. This only reads local files. Keep the queue snapshot with the job. After authentication, check that the selected peer, queue and route policy still match. Submit `Command::Preparing(job, retry)` or drop the job to cancel it. The core rechecks the route, and on resume checks the peer and the complete manifest. Each free reader takes the next file immediately. The limit is two readers on general routes and one on Kindle routes.
 
+Windows and Android use `Session::start_client` and `take_receiver` for separate send and receive actors on one connection. Read both update streams. `Command::Pause(bool)` affects only the observed transfer. `PreparingBatch::named` accepts checked relative tree entries and opens their payloads on demand. Temporary mode disables recovery and requires per-batch user decisions in the host.
+
 Android supplies a `ReceiveDestination` to `Session::start_with_destination` or `Session::start_recoverable`. The core verifies the staged file before calling `prepare`. The adapter copies and verifies the private MediaStore row. Only a successful `PendingPublication::commit` produces `Update::Published` and a saved receipt. Dropping an uncommitted row discards it.
 
-For automatic Windows and Android LAN sessions, pass a clone of the host's `Recovery` to `Session::start_recoverable` on each connection. On an outgoing `Command::Batch` interruption, take the token with `Session::take_retry`. After reconnecting to the original peer, submit `Command::Resume` with the unconfirmed paths in order and that token. The client owns reconnect scheduling and cancellation. A failed or unavailable resume leaves the queue intact for review.
+For Windows and Android clients, pass the host’s `Recovery` to `Session::start_client` on each connection. On an outgoing `Command::Batch` interruption, take the token with `Session::take_retry`. After reconnecting to the original peer, submit `Command::Resume` with the unconfirmed paths in order and that token. The client owns reconnect scheduling and cancellation. A failed or unavailable resume leaves the queue intact for review.
 
 ## State and I/O
 

@@ -138,7 +138,10 @@ pub(super) async fn serve(
     inbox: impl FnOnce() -> Result<Inbox>,
 ) -> Result<()> {
     let mut machine = SessionFlow.state_machine();
-    let mut observed = Observed::default();
+    let mut observed = Observed {
+        started: Some(Instant::now()),
+        ..Default::default()
+    };
     let mut changed = round.ui.lock().unwrap().changed.subscribe();
     let mut picker = None;
     let mut selected = None;
@@ -226,6 +229,26 @@ pub(super) async fn serve(
                         .filter(|link| link.info().path == PathKind::Lan)
                         .map(|link| link.peer().clone());
                 }
+                if let Some(incoming) = session.as_mut().unwrap().take_receiver() {
+                    // A completed permanent pairing has no file operation. Do
+                    // not offer its closing socket to a newly selected batch.
+                    if matches!(&intent, Intent::Idle) && !session.as_ref().unwrap().temporary() {
+                        incoming.shutdown().await;
+                        machine.handle(&Event::Finished(Ok(())));
+                        continue;
+                    }
+                    round.handoff = Some(super::parallel::Handoff {
+                        id,
+                        name: peer,
+                        link: link.take().unwrap(),
+                        outgoing: session.take().unwrap(),
+                        incoming,
+                        intent,
+                        monitors: std::mem::take(&mut monitors),
+                    });
+                    machine.handle(&Event::Finished(Ok(())));
+                    continue;
+                }
                 let result = exchange(
                     round.ui,
                     &id,
@@ -245,8 +268,12 @@ pub(super) async fn serve(
             State::Closing { result } => {
                 monitors.shutdown().await;
                 #[cfg(all(test, windows))]
-                round.ui.lock().unwrap().probe_lan.take();
-                round.ui.lock().unwrap().close_operation();
+                if round.established && round.handoff.is_none() {
+                    round.ui.lock().unwrap().probe_lan.take();
+                }
+                if round.handoff.is_none() {
+                    round.ui.lock().unwrap().close_operation();
+                }
                 drop(picker.take());
                 drop(preflight.take());
                 if let Some(session) = session.take() {
@@ -287,6 +314,8 @@ pub(super) async fn serve(
 
 #[derive(Default)]
 struct Observed {
+    started: Option<Instant>,
+    seen: std::collections::BTreeSet<((u64, u64), bool)>,
     devices: BTreeMap<(u64, u64), Device>,
     aliases: BTreeMap<String, (u64, u64)>,
     request_until: Option<Instant>,
@@ -303,6 +332,20 @@ impl Observed {
         let offline_at = {
             let mut m = round.ui.lock().unwrap();
             let offline_at = rows(&mut m, round.runtime, &self.devices);
+            m.retire_expired();
+            m.schedule();
+            let queued = m
+                .queue
+                .iter()
+                .flat_map(|op| [op.expires, op.ready])
+                .flatten()
+                .filter(|at| *at > Instant::now())
+                .min();
+            let offline_at = offline_at
+                .into_iter()
+                .chain(queued)
+                .chain(m.current.expires)
+                .min();
             // Closing to the tray can restart discovery while a send is queued.
             if m.cancel
                 || m.stopping
@@ -319,11 +362,17 @@ impl Observed {
                     .or_else(|| self.aliases.get(id).and_then(|row| self.devices.get(row)))
                     .copied()
                 {
-                    let original_route = m
-                        .reconnect
-                        .as_ref()
-                        .is_none_or(|retry| *sending && retry.id == *id && device.has_lan());
-                    if *sending != matches!(device.authentication(), D1Authentication::Resume(_))
+                    if !device.has_lan() && m.conflicts() {
+                        m.defer_direct();
+                        self.request_until = None;
+                        return Event::DiscoveryChanged;
+                    }
+                    let original_route = m.reconnect.as_ref().is_none_or(|retry| {
+                        *sending && retry.id == *id && (device.has_lan() || retry.manual)
+                    });
+                    if (!m.invite
+                        && *sending
+                            != matches!(device.authentication(), D1Authentication::Resume(_)))
                         || (*sending && key(&device) != *id)
                         || !original_route
                     {
@@ -333,6 +382,7 @@ impl Observed {
                         device,
                         sending: *sending,
                     });
+                    m.initiated = true;
                     m.request.take();
                     m.set_stage("connecting");
                     return Event::Selected {
@@ -340,7 +390,7 @@ impl Observed {
                     };
                 }
                 let now = Instant::now();
-                if !sending
+                if (!sending && !m.invite)
                     || now
                         >= *self
                             .request_until
@@ -354,6 +404,8 @@ impl Observed {
                     .values()
                     .find(|device| {
                         device.incoming()
+                            && !m.live.contains_key(&key(device))
+                            && (device.has_lan() || !m.conflicts())
                             && matches!(
                                 device.authentication(),
                                 D1Authentication::Resume(_) | D1Authentication::Pair
@@ -361,7 +413,8 @@ impl Observed {
                     })
                     .copied()
             {
-                let confirm_pairing = matches!(device.authentication(), D1Authentication::Pair);
+                let confirm_pairing = !device.temporary_invitation()
+                    && matches!(device.authentication(), D1Authentication::Pair);
                 if confirm_pairing && (!round.foreground || !m.foreground) {
                     return Event::Finished(Ok(()));
                 }
@@ -370,6 +423,9 @@ impl Observed {
                     sending: false,
                 });
                 m.begin_operation();
+                m.target = key(&device);
+                m.invite = device.temporary_invitation();
+                m.initiated = false;
                 m.journal.note(Code::Incoming);
                 m.stage = if confirm_pairing {
                     "pair_wait"
@@ -417,6 +473,18 @@ impl Observed {
         };
         match event {
             DiscoveryEvent::Upsert(device) => {
+                for (enabled, ble, code) in [
+                    (device.has_lan(), false, Code::LanCandidate),
+                    (device.has_ble(), true, Code::BleCandidate),
+                ] {
+                    if enabled && self.seen.insert((device.id(), ble)) {
+                        let elapsed = self.started.map_or(0, |start| start.elapsed().as_millis());
+                        let paired = matches!(device.authentication(), D1Authentication::Resume(_));
+                        round.ui.lock().unwrap().journal.detail(code,format!(
+                            "platform={} firstMs={elapsed} incoming={} paired={paired} foreground={}",
+                            std::env::consts::OS,device.incoming(),round.foreground));
+                    }
+                }
                 self.devices.insert(device.id(), device);
             }
             DiscoveryEvent::Removed(row) => {
@@ -506,6 +574,14 @@ async fn connect(
         {
             m.wifi_issue = None;
         }
+        m.invite_name = device
+            .display_name()
+            .filter(|name| crate::host::valid(name))
+            .unwrap_or_default()
+            .into();
+        if m.invite {
+            m.set_stage("inviting");
+        }
         let foreground = m.foreground;
         m.journal.detail(
             Code::Dial,
@@ -518,12 +594,6 @@ async fn connect(
                 foreground
             ),
         );
-        if device.has_lan() {
-            m.journal.note(Code::LanCandidate);
-        }
-        if device.has_ble() {
-            m.journal.note(Code::BleCandidate);
-        }
         *preflight = sending.then(|| Preflight::start(&m, &key(&device)));
     }
     #[cfg(test)]
@@ -532,7 +602,10 @@ async fn connect(
     tokio::select! {
         biased;
         _ = cancelled(round.ui, pairing) => Ok(None),
-        link = picker.connect(device) => link.map(Some).map_err(|error| {
+        link = async {
+            let ephemeral=pairing && round.ui.lock().unwrap().invite;
+            if ephemeral {picker.connect_temporary(device).await}else{picker.connect(device).await}
+        } => link.map(Some).map_err(|error| {
             #[cfg(windows)]
             let issue = round.paths.direct_adapter.get().and_then(|a| a.connection_issue(&error));
             let mut m = round.ui.lock().unwrap();
@@ -562,16 +635,18 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
     }
     m.set_stage("verifying_device");
     let pin = link.info().peer_id;
+    let ephemeral = m.invite && matches!(device.authentication(), D1Authentication::Pair);
     if matches!(device.authentication(), D1Authentication::Resume(expected) if expected != pin)
-        || !round.runtime.is_pinned(pin)
-        || m.reconnect
-            .as_ref()
-            .is_some_and(|retry| retry.id != hex::encode(pin) || link.info().path != PathKind::Lan)
+        || (!ephemeral && !round.runtime.is_pinned(pin))
+        || m.live.contains_key(&hex::encode(pin))
+        || m.reconnect.as_ref().is_some_and(|retry| {
+            retry.id != hex::encode(pin) || (!retry.manual && link.info().path != PathKind::Lan)
+        })
     {
         return Event::Finished(Err("identity_changed".into()));
     }
     // Pairing commits the SDK pin before the application session can open.
-    if !m.forget.pending(pin) {
+    if !ephemeral && !m.forget.pending(pin) {
         remember_name(
             &mut m,
             &hex::encode(pin),
@@ -586,7 +661,7 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
         return Event::Finished(Ok(()));
     }
     m.journal.note(
-        if matches!(device.authentication(), D1Authentication::Pair) {
+        if !ephemeral && matches!(device.authentication(), D1Authentication::Pair) {
             Code::Paired
         } else {
             Code::Verified
@@ -615,12 +690,26 @@ async fn open_session(
     let peer = link.peer().clone();
     let (queue, recovery) = {
         let m = round.ui.lock().unwrap();
-        (
-            m.forget.clone(),
-            (link.info().path == PathKind::Lan).then(|| m.recovery.clone()),
-        )
+        (m.forget.clone(), m.recovery.clone())
     };
-    let opening = Session::start_managed(peer, config, inbox.destination, recovery, &queue);
+    let invite = round.ui.lock().unwrap().invite;
+    let ui = round.ui.clone();
+    let name = device.display_name().unwrap_or_default().to_string();
+    let mode = mercury_core::ClientMode {
+        invite,
+        ephemeral: invite && matches!(device.authentication(), D1Authentication::Pair),
+        confirm: Box::new(move || {
+            question(
+                &ui,
+                json!({"kind":"invite","peer":name}),
+                Instant::now() + Duration::from_secs(60),
+                None,
+                true,
+            )
+            .is_ok_and(|v| v == "yes")
+        }),
+    };
+    let opening = Session::start_client(peer, config, inbox.destination, recovery, &queue, mode);
     let pairing = matches!(device.authentication(), D1Authentication::Pair);
     tokio::select! {
         biased;
@@ -646,6 +735,18 @@ fn ready_session(
     let id = hex::encode(link.info().peer_id);
     let mut m = round.ui.lock().unwrap();
     m.journal.note(Code::Ready);
+    if session.temporary() {
+        link.end_on_disconnect();
+        m.journal.note(Code::SessionReady);
+        if session.remote() == "kindle" || preflight.is_some() {
+            return Err("request_invalid".into());
+        }
+        return Ok(Ready {
+            id,
+            peer: device.display_name().unwrap_or(session.remote()).to_owned(),
+            intent: Intent::Idle,
+        });
+    }
     m.update_pref(&id, |pref| pref.platform = session.remote().into())
         .map_err(err)?;
     let pref = &m.preferences[&id];

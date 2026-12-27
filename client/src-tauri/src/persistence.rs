@@ -84,6 +84,13 @@ pub(super) fn history(db: &SqliteStore) -> io::Result<Vec<Value>> {
                     value[key] = b.into();
                 }
             }
+            if value["folder"] == true
+                && value["deletable"] == false
+                && value["shareable"] == false
+                && value["status"] == "received"
+            {
+                value["directory"] = true.into();
+            }
             Ok(value)
         })?
         .collect()

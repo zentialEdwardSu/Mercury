@@ -100,6 +100,31 @@ pub(super) fn run(ui: &Shared, runtime: &PeerRuntime, transport: &Transport) {
         .build()
         .expect("runtime");
     rows(&mut ui.lock().unwrap(), runtime, &BTreeMap::new());
+    let timer_ui = ui.clone();
+    executor.spawn(async move {
+        let mut changed = timer_ui.lock().unwrap().changed.subscribe();
+        loop {
+            let deadline = {
+                let mut m = timer_ui.lock().unwrap();
+                if m.stopping {
+                    break;
+                }
+                m.retire_expired();
+                m.schedule();
+                m.queue
+                    .iter()
+                    .flat_map(|op| [op.expires, op.ready])
+                    .flatten()
+                    .chain(m.expires)
+                    .filter(|at| *at > std::time::Instant::now())
+                    .min()
+            };
+            tokio::select! {
+                _=changed.changed()=>{},
+                _=super::wait_until(deadline)=>{},
+            }
+        }
+    });
     let mut machine = Lifecycle.state_machine();
     loop {
         let event = match machine.state() {
@@ -107,7 +132,16 @@ pub(super) fn run(ui: &Shared, runtime: &PeerRuntime, transport: &Transport) {
             State::Backoff { delay, .. } => backoff(ui, *delay),
             State::Finalizing { exit, can_retry } => finalize(ui, runtime, exit, *can_retry),
             State::DiscoveryDelay {} => discovery_delay(ui),
-            State::Stopped {} => return,
+            State::Stopped {} => {
+                // Keep the executor alive through station restoration and
+                // publication, even when the last window has already closed.
+                let mut m = ui.lock().unwrap();
+                while !m.live.is_empty() {
+                    let wake = m.wake_blocking.clone();
+                    m = wake.wait(m).unwrap();
+                }
+                return;
+            }
         };
         machine.handle(&event);
     }
@@ -120,6 +154,7 @@ async fn finish_forgets(ui: &Shared, runtime: &PeerRuntime) -> Result<()> {
         runtime.revoke(pin).await.map_err(super::err)?;
         let mut m = ui.lock().unwrap();
         m.recovery.forget(pin);
+        m.queue.retain(|op| op.target != id);
         queue.finish(pin).map_err(super::err)?;
         m.preferences.remove(&id);
         m.last_seen.remove(&id);
@@ -164,6 +199,7 @@ fn run_round(
         name,
         established: false,
         cleanup_ok: true,
+        handoff: None,
     };
     let result = executor.block_on(async {
         finish_forgets(ui, runtime).await?;
@@ -171,14 +207,41 @@ fn run_round(
         finish_forgets(ui, runtime).await?;
         result
     });
-    let m = ui.lock().unwrap();
+    let mut m = ui.lock().unwrap();
+    let result = if m.waiting_direct
+        && !m.cancel
+        && !m.stopping
+        && round.cleanup_ok
+        && !round.established
+        && !m.current.expired()
+    {
+        m.defer_direct();
+        Ok(())
+    } else {
+        result
+    };
+    if m.reconnect.is_some()
+        && !m.cancel
+        && !m.stopping
+        && round.cleanup_ok
+        && !m.current.expired()
+        && !round.established
+    {
+        let retry = std::mem::replace(&mut m.current, crate::host::Operation::idle());
+        let manual = retry.reconnect.as_ref().is_some_and(|r| r.manual);
+        m.retry_job(retry, manual);
+    }
     Event::RoundEnded {
         exit: RoundExit {
             result,
             established: round.established,
             cleanup_ok: round.cleanup_ok,
         },
-        attempts: m.reconnect.as_ref().map(|retry| retry.attempts),
+        attempts: m
+            .reconnect
+            .as_ref()
+            .filter(|retry| !retry.manual)
+            .map(|retry| retry.attempts),
         cancelled: m.cancel || m.stopping,
     }
 }
@@ -235,7 +298,12 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
             m.error = Some("restoring_discovery".into());
         }
     }
-    if let Some(a) = m.active.take() {
+    if m.request.is_none()
+        && let Some(a) = m.active.take()
+    {
+        if let Err(reason) = &exit.result {
+            m.retain_failure(&a, reason);
+        }
         let status = if m.cancel { "cancelled" } else { "incomplete" };
         m.history(
             a["name"].as_str().unwrap_or_default(),
@@ -285,7 +353,12 @@ fn finalize(ui: &Shared, runtime: &PeerRuntime, exit: &RoundExit, can_retry: boo
     m.closing = false;
     m.busy = m.request.is_some();
     m.stage = "discovering";
+    if m.request.is_none() {
+        let retired = std::mem::replace(&mut m.current, crate::host::Operation::idle());
+        m.partial(retired);
+    }
     rows(&mut m, runtime, &BTreeMap::new());
+    m.schedule();
     if cleared_transfer
         || m.busy != was_busy
         || m.stage != previous_stage

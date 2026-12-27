@@ -12,7 +12,14 @@ fn receipts_follow_the_original_folder_and_refuse_modified_files() {
     assert!(!m.snapshot().to_string().contains("storedPath"));
     let mut m = Model::load(root).unwrap();
     fs::write(&old, b"replacement").unwrap();
-    assert!(m.received_action(&id, true).is_err());
+    for action in [
+        "deleteReceived",
+        "openFolder",
+        "openReceived",
+        "copyReceived",
+    ] {
+        assert!(m.received_action(&id, action).is_err());
+    }
     assert_eq!(fs::read(&old).unwrap(), b"replacement");
     let folder = root.join("next");
     fs::create_dir(&folder).unwrap();
@@ -20,12 +27,29 @@ fn receipts_follow_the_original_folder_and_refuse_modified_files() {
     fs::write(&new, b"other").unwrap();
     m.saved(&new, "Phone", false);
     let new_id = m.history[0]["id"].as_str().unwrap().to_string();
-    m.received_action(&new_id, true).unwrap();
-    assert!(m.received_action(&new_id, true).is_err());
+    m.received_action(&new_id, "deleteReceived").unwrap();
+    assert!(m.received_action(&new_id, "deleteReceived").is_err());
     assert!(old.exists() && !new.exists());
     let restored = Model::load(root).unwrap();
     assert_eq!(restored.history[0]["status"], "deleted");
     assert_eq!(restored.history[1]["status"], "received");
+}
+
+#[test]
+fn receipt_for_a_directory_never_grants_deletion_or_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Model::load(dir.path()).unwrap();
+    let folder = dir.path().join("folder.txt");
+    fs::create_dir(&folder).unwrap();
+    m.saved(&folder, "Phone", false);
+    let row = &m.history[0];
+    let id = row["id"].as_str().unwrap().to_owned();
+    assert_eq!(row["directory"], true);
+    assert_eq!(row["deletable"], false);
+    fs::write(folder.join("local.txt"), "user file").unwrap();
+    assert!(m.received_action(&id, "deleteReceived").is_err());
+    assert!(m.received_action(&id, "copyReceived").is_err());
+    assert!(folder.join("local.txt").exists());
 }
 
 #[test]
@@ -64,7 +88,7 @@ fn tray_hides_discovery_but_preserves_transfer_and_consent() {
     model.restart = false;
     model.set_tray(false);
     assert!(model.foreground && !model.in_tray && model.restart);
-    assert_eq!(model.prompt.unwrap()["kind"], "receive");
+    assert_eq!(model.prompt.as_ref().unwrap()["kind"], "receive");
 }
 
 #[test]

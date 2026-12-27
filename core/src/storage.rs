@@ -216,18 +216,125 @@ pub(crate) fn check_remaining(
     Ok(())
 }
 
+type TreeIndex = std::collections::BTreeMap<(peer_runtime::PeerId, PathBuf, String), Tree>;
+
+/// A remote tree nonce is only a lookup key. Never use it as a directory
+/// path or as authority for a different peer or destination.
+#[derive(Default, Clone)]
+pub(crate) struct Trees(Arc<Mutex<TreeIndex>>, Arc<()>);
+struct Tree {
+    original: String,
+    local_id: String,
+    root: PathBuf,
+    touched: std::time::Instant,
+    owner: std::sync::Weak<()>,
+}
+
+impl Trees {
+    /// Pin the root across arbitrarily slow file transfers. A different
+    /// connection must never evict an active tree while sweeping old entries.
+    pub fn session(&self) -> Self {
+        Self(self.0.clone(), Arc::new(()))
+    }
+    pub fn forget(&self, peer: peer_runtime::PeerId) {
+        self.0.lock().unwrap().retain(|(p, _, _), _| *p != peer);
+    }
+    fn resolve(
+        &self,
+        peer: peer_runtime::PeerId,
+        base: &Path,
+        offer: &Offer,
+        external: bool,
+    ) -> Result<(PathBuf, String)> {
+        let mut trees = self.0.lock().unwrap();
+        let (root, tail) = offer.name.split_once('/').ok_or("unsafe_name")?;
+        let key = (peer, base.to_owned(), offer.kind.clone());
+        trees.retain(|k, v| {
+            k == &key
+                || v.owner.strong_count() != 0
+                || v.touched.elapsed() < std::time::Duration::from_secs(300)
+        });
+        if !trees.contains_key(&key) {
+            if trees.len() >= 1024 {
+                return Err("busy");
+            }
+            let mut target = base.join(root);
+            if !external {
+                plain(base)?;
+                for number in 0..10000 {
+                    if number > 0 {
+                        let candidate = format!("{root} ({number})");
+                        book::safe_name(&candidate, false)?;
+                        target = base.join(candidate);
+                    }
+                    match fs::create_dir(&target) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && number < 9999 => {
+                            continue;
+                        }
+                        Err(_) => return Err("io"),
+                    }
+                }
+            }
+            trees.insert(
+                key.clone(),
+                Tree {
+                    original: root.to_owned(),
+                    root: target,
+                    local_id: crate::wire::hex_id(),
+                    touched: std::time::Instant::now(),
+                    owner: Arc::downgrade(&self.1),
+                },
+            );
+        }
+        let tree = trees.get_mut(&key).unwrap();
+        if tree.original != root {
+            return Err("mismatch");
+        }
+        tree.touched = std::time::Instant::now();
+        tree.owner = Arc::downgrade(&self.1);
+        let mut dir = tree.root.clone();
+        if !external {
+            plain(&dir)?;
+            if !dir.is_dir() {
+                return Err("io");
+            }
+            for component in tail.split('/').take(tail.matches('/').count()) {
+                dir.push(component);
+                plain(&dir)?;
+                match fs::create_dir(&dir) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+                    Err(_) => return Err("io"),
+                }
+                plain(&dir)?;
+            }
+        }
+        Ok((dir, tree.local_id.clone()))
+    }
+}
+
 pub(crate) fn publish(
     mut tmp: NamedTempFile,
     c: &Config,
     offer: &Offer,
     commit: &Commit,
     destination: Option<&dyn ReceiveDestination>,
+    trees: &Trees,
+    peer: peer_runtime::PeerId,
 ) -> Result<SavedDestination> {
     commit.check()?;
-    let verified =
-        book::validate_cancellable(&offer.name, tmp.as_file_mut(), c.kindle_route(), || {
-            commit.check().is_err()
-        })?;
+    let is_tree = offer.kind.starts_with("tree:");
+    book::check_offer(&offer.name, &offer.kind, offer.size, c.kindle_route())?;
+    let leaf = offer
+        .name
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .ok_or("unsafe_name")?;
+    let verified = book::validate_cancellable(leaf, tmp.as_file_mut(), c.kindle_route(), || {
+        commit.check().is_err()
+    })?;
     if verified.size != offer.size {
         return Err("length");
     }
@@ -235,20 +342,38 @@ pub(crate) fn publish(
         return Err("hash");
     }
     tmp.as_file().sync_all().map_err(|_| "io")?;
-    let name = book::canonical(&offer.name, c.kindle_route())?;
+    let name = book::canonical(leaf, c.kindle_route())?;
+    if is_tree && destination.is_none() {
+        commit.begin_publication()?;
+    }
+    let (inbox, local) = if is_tree {
+        trees.resolve(peer, &c.inbox, offer, destination.is_some())?
+    } else {
+        (c.inbox.clone(), String::new())
+    };
     if let Some(destination) = destination {
         commit.check()?;
-        let offer = Offer {
-            name,
-            ..offer.clone()
+        let offer = if is_tree {
+            Offer {
+                kind: format!("tree:{local}"),
+                ..offer.clone()
+            }
+        } else {
+            Offer {
+                name,
+                ..offer.clone()
+            }
         };
         let mut pending = destination.prepare(tmp.path(), &offer, &|| commit.check().is_err())?;
         commit.begin_publication()?;
         return pending.commit().map(SavedDestination::Published);
     }
     let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
-    plain(&c.inbox)?;
-    if !c.kindle {
+    plain(&inbox)?;
+    if is_tree && offer.name.ends_with('/') {
+        return Ok(SavedDestination::File(inbox));
+    }
+    if !c.kindle && !is_tree {
         commit.begin_publication()?;
     }
     for i in 0..10000 {
@@ -259,7 +384,7 @@ pub(crate) fn publish(
             format!("{stem} ({i}){ext}")
         };
         book::safe_name(&candidate, c.kindle_route())?;
-        let dest = c.inbox.join(candidate);
+        let dest = inbox.join(candidate);
         if c.kindle {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -403,6 +528,36 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_tree_keeps_its_directory_during_parallel_transfers() {
+        let root = tempfile::tempdir().unwrap();
+        let trees = Trees::default();
+        let session = trees.session();
+        let mut offer = Offer {
+            name: "folder/a.txt".into(),
+            kind: format!("tree:{}", "ab".repeat(16)),
+            id: "00".repeat(16),
+            size: 0,
+            sha256: "00".repeat(32),
+        };
+        let first = session
+            .resolve([1; 32], root.path(), &offer, false)
+            .unwrap();
+        trees.0.lock().unwrap().values_mut().next().unwrap().touched -=
+            std::time::Duration::from_secs(301);
+        let other = trees
+            .session()
+            .resolve([2; 32], root.path(), &offer, false)
+            .unwrap();
+        assert_ne!(first.0, other.0);
+        offer.name = "folder/b.txt".into();
+        assert_eq!(
+            first,
+            session
+                .resolve([1; 32], root.path(), &offer, false)
+                .unwrap()
+        );
+    }
+    #[test]
     fn platform_publication_is_verified_committed_and_cleaned_up() {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
@@ -442,7 +597,15 @@ mod tests {
             };
             let mut tmp = stage(&config, &offer, Some(&destination)).unwrap();
             tmp.write_all(b"data").unwrap();
-            let result = publish(tmp, &config, &offer, &commit, Some(&destination));
+            let result = publish(
+                tmp,
+                &config,
+                &offer,
+                &commit,
+                Some(&destination),
+                &Trees::default(),
+                [0; 32],
+            );
             match (bad_hash, cancelled, fail_commit) {
                 (true, _, _) => assert_eq!(result.unwrap_err(), "hash"),
                 (_, true, _) => assert_eq!(result.unwrap_err(), "cancelled"),

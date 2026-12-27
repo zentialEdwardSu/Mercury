@@ -26,23 +26,43 @@ struct Entry {
     partial: Option<Partial>,
 }
 
-/// Keep at most one partial file or receipt. Normal offers never consume it.
+/// Keyed by authenticated identity and the random file ID of each batch.
+/// Bound retained resources independently from the host's history.
 #[derive(Clone, Default)]
-pub struct Recovery(Arc<Mutex<Option<Entry>>>);
+pub struct Recovery(Arc<Mutex<VecDeque<Entry>>>, pub(super) storage::Trees);
 
 impl Recovery {
     /// A new pairing with the same identity cannot resume an old transfer.
+    pub fn discard(&self, peer: peer_runtime::PeerId, id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.peer != peer || entry.offer.id != id);
+    }
     pub fn forget(&self, peer: peer_runtime::PeerId) {
         let mut cache = self.0.lock().unwrap();
-        if cache.as_ref().is_some_and(|entry| entry.peer == peer) {
-            cache.take();
+        cache.retain(|entry| entry.peer != peer);
+        self.1.forget(peer);
+    }
+
+    fn store(&self, entry: Entry) {
+        Self::insert(&mut self.0.lock().unwrap(), entry)
+    }
+    fn insert(cache: &mut VecDeque<Entry>, entry: Entry) {
+        cache.retain(|v| {
+            v.until > Instant::now() && (v.peer != entry.peer || v.offer.id != entry.offer.id)
+        });
+        if cache.len() >= 256 {
+            let remove = cache.iter().position(|v| v.partial.is_none()).unwrap_or(0);
+            cache.remove(remove);
         }
+        cache.push_back(entry);
     }
 
     pub(super) fn remember(&self, app: &App, offer: &Offer, partial: Option<Partial>) {
         let until = Instant::now() + TTL;
         let holds_file = partial.is_some();
-        *self.0.lock().unwrap() = Some(Entry {
+        self.store(Entry {
             peer: app.peer.peer_id(),
             inbox: app.c.inbox.clone(),
             external: app.destination.is_some(),
@@ -60,18 +80,16 @@ impl Recovery {
             tokio::time::sleep_until(until).await;
             if let Some(cache) = weak.upgrade() {
                 let mut entry = cache.lock().unwrap();
-                if entry.as_ref().is_some_and(|v| v.until <= Instant::now()) {
-                    entry.take();
-                }
+                entry.retain(|v| v.until > Instant::now());
             }
         });
     }
 
     pub(super) fn claim(&self, app: &App, offer: &Offer) -> Result<Option<Partial>> {
         let mut cache = self.0.lock().unwrap();
-        let entry = cache
-            .as_ref()
-            .filter(|e| {
+        let index = cache
+            .iter()
+            .position(|e| {
                 e.until > Instant::now()
                     && e.peer == app.peer.peer_id()
                     && e.inbox == app.c.inbox
@@ -79,13 +97,14 @@ impl Recovery {
                     && e.offer.id == offer.id
             })
             .ok_or("unknown_id")?;
+        let entry = &cache[index];
         if &entry.offer != offer {
             return Err("mismatch");
         }
         if entry.partial.is_none() {
             return Ok(None);
         }
-        Ok(cache.take().unwrap().partial)
+        Ok(cache.remove(index).unwrap().partial)
     }
 
     pub(super) fn remember_late_saved(
@@ -97,20 +116,24 @@ impl Recovery {
         publication_started: Instant,
     ) {
         let mut cache = self.0.lock().unwrap();
-        if cache
-            .as_ref()
-            .is_some_and(|entry| entry.until >= publication_started + TTL)
-        {
+        if cache.iter().any(|entry| {
+            entry.peer == peer
+                && entry.offer.id == offer.id
+                && entry.until >= publication_started + TTL
+        }) {
             return;
         }
-        *cache = Some(Entry {
-            peer,
-            inbox,
-            external,
-            offer,
-            until: Instant::now() + TTL,
-            partial: None,
-        });
+        Self::insert(
+            &mut cache,
+            Entry {
+                peer,
+                inbox,
+                external,
+                offer,
+                until: Instant::now() + TTL,
+                partial: None,
+            },
+        );
     }
 }
 
@@ -127,7 +150,7 @@ fn late_publication_does_not_replace_a_newer_recovery_record() {
         sha256: "00".repeat(32),
     };
     cache.remember_late_saved([1; 32], inbox.clone(), true, offer.clone(), earlier);
-    assert_eq!(cache.0.lock().unwrap().as_ref().unwrap().offer, offer);
+    assert_eq!(cache.0.lock().unwrap().front().unwrap().offer, offer);
     cache.remember_late_saved(
         [2; 32],
         inbox,
@@ -139,7 +162,8 @@ fn late_publication_does_not_replace_a_newer_recovery_record() {
         earlier,
     );
     let cache = cache.0.lock().unwrap();
-    let retained = cache.as_ref().unwrap();
+    assert_eq!(cache.len(), 2);
+    let retained = cache.front().unwrap();
     assert_eq!(retained.peer, [1; 32]);
     assert_eq!(retained.offer, offer);
     assert!(retained.external && retained.partial.is_none());

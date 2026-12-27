@@ -41,18 +41,20 @@ pub(super) async fn authenticate(
     peer: &ConnectedPeer,
     c: &Config,
     queue: Option<&ForgetQueue>,
-) -> io::Result<Option<String>> {
+    mode: Option<ClientMode>,
+) -> io::Result<Option<(String, bool)>> {
     let Link::Authenticating {} = link.state() else {
         return Err(io::Error::other("busy"));
     };
+    let budget = if mode.is_some() { 72 } else { 5 };
     let handshake = async {
         if c.network == "auto" {
-            nearby_hello(peer, c, queue).await
+            nearby_hello(peer, c, queue, mode).await
         } else {
-            hello(peer, c).await.map(Some)
+            hello(peer, c).await.map(|r| Some((r, false)))
         }
     };
-    let result = timeout(5 * SECOND, handshake)
+    let result = timeout(budget * SECOND, handshake)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
         .and_then(|value| value.map_err(io::Error::other));
@@ -74,6 +76,7 @@ pub(super) struct Driver {
     pub history: History,
     link: link::Machine,
     active: Option<Exchange>,
+    parts: Option<(String, String, Instant)>,
 }
 
 impl Driver {
@@ -83,6 +86,7 @@ impl Driver {
             link,
             jobs: JoinSet::new(),
             active: None,
+            parts: None,
             history: History::default(),
         }
     }
@@ -106,6 +110,7 @@ impl Driver {
     fn begin(&mut self, id: u64, exchange: Exchange) {
         debug_assert!(self.ready() && self.active.is_none());
         self.link.handle(&L::Begin);
+        self.app.paused.send_replace([false; 2]);
         self.app.exchange.store(id, Ordering::Relaxed);
         self.active = Some(exchange);
     }
@@ -145,11 +150,15 @@ impl Driver {
         mut rx: mpsc::Receiver<(u64, Command)>,
         mut stop: watch::Receiver<bool>,
         samples: watch::Receiver<Option<(String, u64)>>,
+        mut events: Option<duplex::Events>,
     ) {
         let app = self.app.clone();
         let mut idle_deadline = None;
-        let idle_limit = (!app.c.kindle_route() || app.c.disrupted).then_some(app.c.idle_budget());
-        let keepalive = app.c.central || app.c.network == "auto";
+        let idle_limit = (events.is_none() && (!app.c.kindle_route() || app.c.disrupted))
+            .then_some(app.c.idle_budget());
+        let keepalive = events
+            .as_ref()
+            .map_or(app.c.central || app.c.network == "auto", |e| e.sending);
         let mut keep = tokio::time::interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
         let mut silence = PeerSilence::default();
         let mut inbound = samples.clone();
@@ -211,7 +220,7 @@ impl Driver {
                         FileState::Sending {} | FileState::Finishing {} | FileState::Receiving {}
                     )
                 });
-            silence.monitor(monitor);
+            silence.monitor(monitor || events.is_some());
             tokio::select! {
                 _ = stop.changed() => self.link.handle(&L::Stop),
                 _ = inbound.changed(), if monitor => silence.received(),
@@ -249,7 +258,7 @@ impl Driver {
                         app.error(e);
                     }
                 }
-                event = app.peer.next_event() => {
+                event = duplex::next(&mut events,&app.peer) => {
                     silence.received();
                     if self.jobs.len() > 32 { self.link.handle(&L::Stop); continue; }
                     match event {
@@ -314,6 +323,28 @@ impl Driver {
                     self.advance(|s, x| s.decide(x, matches!(cmd, Command::Accept(_))));
                 }
             }
+            Command::Pause(paused) => {
+                if let Some(s) = &self.active
+                    && observed == self.app.exchange.load(Ordering::Relaxed)
+                    && matches!(
+                        s.file.state(),
+                        FileState::Sending {} | FileState::Receiving {}
+                    )
+                {
+                    self.app.paused.send_modify(|bits| bits[0] = paused);
+                    let peer = self.app.peer.clone();
+                    let message = json!({"v":3,"op":"file.pause","id":s.id(),"sender":s.sender(),"paused":paused});
+                    self.jobs.spawn(async move {
+                        if !matches!(
+                            timeout(5 * SECOND, peer.notify(message.to_string().into_bytes()))
+                                .await,
+                            Ok(Ok(_))
+                        ) {
+                            peer.close();
+                        }
+                    });
+                }
+            }
             Command::Cancel => {
                 // A terminal update may already be queued for the caller.
                 // A late local cancel must not overwrite it with unknown_id.
@@ -332,7 +363,8 @@ impl Driver {
                     if s.cancel(x) && notify {
                         let peer = x.app.peer.clone();
                         x.jobs.spawn(async move {
-                            let _ = rpc(&peer, json!({"v":3,"op":"file.cancel","id":id}), 5).await;
+                            let _ =
+                                rpc(&peer, json!({"v":3,"op":"file.withdraw","id":id}), 5).await;
                         });
                     }
                 });
@@ -375,12 +407,33 @@ impl Driver {
         });
         let response = match request {
             Ok(v) => match v["op"].as_str().unwrap() {
-                "file.cancel" if self.active.as_ref().is_some_and(|s| s.can_cancel(&id)) => {
+                "file.cancel" | "file.withdraw"
+                    if self.active.as_ref().is_some_and(|s| s.can_cancel(&id)) =>
+                {
                     self.advance(|s, x| s.cancel_remote(x, call, &id));
                     return;
                 }
-                "file.cancel" => self.terminal_status(&id),
+                "file.cancel" | "file.withdraw" => self.terminal_status(&id),
                 "file.status" => self.status(&id),
+                "batch.part" => {
+                    let offset = v["offset"].as_u64().unwrap();
+                    let part = v["part"].as_str().unwrap();
+                    if offset == 0 && self.ready() && !self.app.c.kindle_route() {
+                        self.parts = Some((id.clone(), String::new(), Instant::now()));
+                    }
+                    if self.ready()
+                        && let Some((token, buf, start)) = &mut self.parts
+                        && *token == id
+                        && offset == buf.len() as u64
+                        && buf.len() + part.len() <= batch::MAX_MANIFEST
+                        && start.elapsed() < 120 * SECOND
+                    {
+                        buf.push_str(part);
+                        wire::ok(&id)
+                    } else {
+                        wire::fail(&id, "conflict")
+                    }
+                }
                 "batch.offer" => match self.manifest(&v, &id) {
                     Ok(summary) => {
                         self.advance(|s, x| s.manifest(x, call, summary));
@@ -417,11 +470,20 @@ impl Driver {
         if !self.ready() {
             return Err("busy");
         }
-        let (files, total) = batch::manifest(
-            request["manifest"].as_str().unwrap(),
-            id,
-            self.app.c.kindle_route(),
-        )?;
+        let mut text = String::new();
+        if let Some((prior, chunks, started)) = self.parts.take()
+            && prior == id
+        {
+            if started.elapsed() >= 120 * SECOND {
+                return Err("expired");
+            }
+            text = chunks;
+        }
+        text.push_str(request["manifest"].as_str().unwrap());
+        if text.len() > batch::MAX_MANIFEST {
+            return Err("too_large");
+        }
+        let (files, total) = batch::manifest(&text, id, self.app.c.kindle_route())?;
         if self.history.find(id).is_some()
             || files.iter().any(|o| self.history.find(&o.id).is_some())
         {
@@ -514,6 +576,17 @@ impl Driver {
         wire::request(&v)?;
         match wire::field(&v, "op")? {
             "idle" if !self.app.c.central || self.app.c.network == "auto" => Ok(()),
+            "file.pause" => {
+                if let Some(s) = &self.active
+                    && v["id"] == s.id()
+                    && v["sender"] != s.sender()
+                {
+                    self.app
+                        .paused
+                        .send_modify(|bits| bits[1] = v["paused"] == true);
+                }
+                Ok(())
+            }
             "file.progress" => {
                 if let Some(s) = &mut self.active
                     && matches!(s.file.state(), FileState::Sending {})

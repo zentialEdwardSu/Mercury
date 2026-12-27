@@ -4,6 +4,7 @@ use peer_platform_windows::WindowsKeyProtection;
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 mod network;
+mod received;
 pub(super) use network::{DirectAdapter, direct_lost};
 mod state;
 pub(super) mod transport;
@@ -22,8 +23,15 @@ impl Model {
         Ok(())
     }
     fn stamp(path: &Path) -> Result<String> {
+        use std::os::windows::fs::MetadataExt;
         let meta = path.symlink_metadata().map_err(|_| "file_moved")?;
-        if !path.is_absolute() || !meta.is_file() {
+        if !path.is_absolute() || meta.file_attributes() & 0x400 != 0 {
+            return Err("file_changed".into());
+        }
+        if meta.is_dir() {
+            return Ok(format!("directory-{:?}", meta.created().map_err(err)?));
+        }
+        if !meta.is_file() {
             return Err("file_changed".into());
         }
         Ok(format!(
@@ -35,9 +43,11 @@ impl Model {
     }
     pub(super) fn saved(&mut self, path: &Path, peer: &str, open: bool) {
         let stamp = Self::stamp(path).ok();
+        let directory = path.is_dir();
         self.append(json!({"id":id(),"time":millis(),"name":path.file_name().unwrap_or_default().to_string_lossy(),
           "size":path.metadata().map_or(0,|m|m.len()),"peer":peer,"incoming":true,"status":"received",
-          "storedPath":path,"stamp":stamp,"deletable":stamp.is_some(),"folder":true}));
+          "storedPath":path,"stamp":stamp,"deletable":!directory && stamp.is_some(),"folder":true,
+          "directory":directory,"shareable":false}));
         if open
             && self.open_after
             && let Err(e) = Self::open_parent(path)
@@ -45,21 +55,38 @@ impl Model {
             self.error = Some(e);
         }
     }
-    pub(super) fn received_action(&mut self, target: &str, delete: bool) -> Result<()> {
+    pub(super) fn received_action(&mut self, target: &str, action: &str) -> Result<()> {
         let item = self
             .history
             .iter_mut()
             .find(|v| v["id"] == target && v["incoming"] == true)
             .ok_or("receipt_missing")?;
         let path = PathBuf::from(item["storedPath"].as_str().ok_or("location_missing")?);
-        if !delete {
-            return Self::open_parent(&path);
-        }
-        if item["deletable"] != true
-            || item["status"] != "received"
+        if item["status"] != "received"
             || item["stamp"] != Self::stamp(&path)?
+            || item["size"].as_u64() != path.metadata().ok().map(|m| m.len())
         {
-            return Err("file_changed_kept".into());
+            return Err(if action == "deleteReceived" {
+                "file_changed_kept"
+            } else {
+                "file_changed"
+            }
+            .into());
+        }
+        match action {
+            "openFolder" => return Self::open_parent(&path),
+            "openReceived" if item["directory"] == true => {
+                std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                    .map_err(err)?;
+                return Ok(());
+            }
+            _ if item["directory"] == true => return Err("request_invalid".into()),
+            "openReceived" => return received::open(&path),
+            "copyReceived" => return received::copy(&path),
+            "deleteReceived" if item["deletable"] == true => {}
+            _ => return Err("request_invalid".into()),
         }
         persistence::prepare_delete(&self.db, target).map_err(err)?;
         if item["stamp"] != Self::stamp(&path)? {
@@ -173,7 +200,7 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
         }
         if selected.is_some() || action == "resetInbox" {
             let mut m = host.shared.lock().unwrap();
-            if m.busy || m.active.is_some() || m.prompt.is_some() || m.request.is_some() {
+            if m.working() {
                 return Err("location_busy".into());
             }
             if let Some(path) = selected {
@@ -215,19 +242,18 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
 pub async fn mercury(app: tauri::AppHandle, action: String, data: Value) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<Host>();
-        if action == "pick" {
-            let paths = app
-                .dialog()
-                .file()
-                .blocking_pick_files()
-                .unwrap_or_default()
+        if matches!(action.as_str(), "pick" | "pickFolder") {
+            let dialog = app.dialog().file();
+            let files = if action == "pickFolder" {
+                dialog.blocking_pick_folder().into_iter().collect()
+            } else {
+                dialog.blocking_pick_files().unwrap_or_default()
+            };
+            let paths = files
                 .into_iter()
                 .map(|p| p.into_path().map_err(err))
                 .collect::<Result<Vec<_>>>()?;
             let mut m = host.shared.lock().unwrap();
-            if m.busy {
-                return Err("busy".into());
-            }
             if !paths.is_empty() {
                 m.add(paths)?
             }

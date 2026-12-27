@@ -1,6 +1,7 @@
+import { Dropdown } from './Dropdown'
+import { useFeatheredList } from './useFeatheredList'
 import { useLanguage } from './i18n'
-import { useState, useEffect, useRef } from 'react'
-import type { RunningTransfer, Dispatch, DraftFile, VisiblePeer } from './model'
+import type { Dispatch, DraftFile, VisiblePeer } from './model'
 import { fileSize } from './model'
 import { FileMark, Icon } from './Icons'
 
@@ -19,27 +20,43 @@ interface DraftProps {
   disabled: boolean
   dispatch: Dispatch
   showDevices: () => void
+  compose: () => void
   expanded: boolean
   onExpand: (value: boolean) => void
 }
 
-export function Draft({ files, peers, disabled, dispatch, showDevices, expanded, onExpand }: DraftProps) {
+function Sources({ adding, disabled, dispatch, compose }: Pick<DraftProps, 'disabled' | 'dispatch' | 'compose'> & {
+  adding: boolean
+}) {
+  const { t } = useLanguage()
+  return (
+    <div className="draft-sources">
+      <Dropdown className="source-split" label={t('more_sources')} disabled={disabled}
+        options={[{ value: 'pickFolder', label: t('send_folder'), icon: <Icon name="folder" />, shortcut: 'Control+Shift+O' }]}
+        onChoose={() => void dispatch({ action: 'pickFolder' })}>
+        <button className="primary" disabled={disabled} aria-keyshortcuts="Control+O"
+          onClick={() => void dispatch({ action: 'pick' })}>
+          {t(adding ? 'add' : 'choose')}
+        </button>
+      </Dropdown>
+      <button className="round paste-source" aria-label={t('clipboard')} title={t('clipboard')}
+        disabled={disabled} onClick={compose}><Icon name="clipboard" /></button>
+    </div>
+  )
+}
+
+export function Draft({ files, peers, disabled, dispatch, showDevices, compose, expanded, onExpand }: DraftProps) {
   const { t } = useLanguage()
   const bundle = files.length === 1 ? files[0].name : t('file_count', files.length)
-  const pick = () => void dispatch({ action: 'pick' })
-  if (!files.length) {
-    return (
-      <div className="stage empty">
-        <FileMark />
-        <button className="primary" disabled={disabled} onClick={pick}>{t('choose')}</button>
-      </div>
-    )
-  }
-
+  const sources = <Sources adding={!!files.length} disabled={disabled} dispatch={dispatch} compose={compose} />
   const missing = files.some(file => file.missing)
   const open = expanded || missing
+  const list = useFeatheredList(open ? files.length : 0)
+  if (!files.length) {
+    return <div className="stage empty"><FileMark />{sources}</div>
+  }
   const total = files.reduce((bytes, file) => bytes + file.size, 0)
-  const recipients = peers.filter(peer => peer.paired && peer.online && !peer.forgetPending)
+  const recipients = peers.filter(peer => (peer.paired || peer.temporary) && peer.online && !peer.forgetPending)
   return (
     <div className="stage draft">
       <button className="bundle" aria-expanded={open} aria-controls="files" disabled={missing}
@@ -51,17 +68,17 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
         </span>
         <span className="measure">{fileSize(total)}</span>
       </button>
-      <ul id="files" className="files" hidden={!open}>
+      <ul ref={list} id="files" className="files feathered-list" hidden={!open}>
         {open && files.map(file => (
           <li key={file.id}>
-            <bdi className="wrap" title={file.name}>{file.name}</bdi>
+            <bdi className="truncate" title={file.name}>{file.name}</bdi>
             {file.missing ? <span className="alert">{t('unreadable')}</span> : <span className="measure">{fileSize(file.size)}</span>}
             <button className="round" aria-label={t('remove') + ' ' + file.name} disabled={disabled}
               onClick={() => void dispatch({ action: 'remove', id: file.id })}><Icon name="remove" /></button>
           </li>
         ))}
       </ul>
-      <button className="secondary add" disabled={disabled} onClick={pick}><Icon name="add" />{t('add')}</button>
+      {sources}
       {!missing && (
         recipients.length > 0 ? (
           <div className="list recipients">
@@ -69,7 +86,8 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
               <button key={peer.id} className="row" disabled={disabled}
                 aria-label={t('to') + ' ' + peer.name + (peer.shortId ? ' ' + peer.shortId : '')}
                 onClick={() => void dispatch({ action: 'send', id: peer.id })}>
-                <Icon name="devices" /><PeerLabel peer={peer} /><Icon name="fly" />
+                <Icon name={peer.temporary ? 'session' : 'devices'} /><PeerLabel peer={peer} />
+                {peer.temporary && <span className="subtle">{t('temporary')}</span>}<Icon name="fly" />
               </button>
             ))}
           </div>
@@ -79,88 +97,6 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, expanded,
           </button>
         )
       )}
-    </div>
-  )
-}
-
-export function Progress({ transfer, dispatch }: { transfer: RunningTransfer; dispatch: Dispatch }) {
-  const { t, message, fileLabel } = useLanguage()
-  const { active, stage } = transfer
-  const [metrics, setMetrics] = useState('')
-  const bytes = useRef(0)
-  useEffect(() => { bytes.current = active?.bytes ?? 0 }, [active?.bytes])
-  useEffect(() => {
-    const start = performance.now()
-    let last = start, previous = bytes.current, speed = 0
-    setMetrics('')
-    if (active?.phase !== 'sending' && active?.phase !== 'receiving') return
-    const timer = window.setInterval(() => {
-      const now = performance.now()
-      const elapsed = Math.floor((now - start) / 1000)
-      if (bytes.current > previous) {
-        speed = 1000 * (bytes.current - previous) / (now - last)
-        previous = bytes.current
-        last = now
-      }
-      const idle = Math.floor((now - last) / 1000)
-      setMetrics(idle < 3 && speed && previous < active.size ? fileSize(Math.round(speed)) + '/s'
-        : elapsed ? t('elapsed', elapsed) : '')
-    }, 500)
-    return () => window.clearInterval(timer)
-  }, [transfer.id, active?.name, active?.index, active?.peer, active?.size, active?.phase, t])
-  const status = active?.phase ? ({
-    preparing: t('preparing'),
-    reconnecting: t('reconnecting'),
-    waiting: active.incoming ? t('waiting_receive') : t('waiting_peer'),
-    asking: t('asking'),
-    negotiatingFile: t('negotiating'),
-    openingPipe: t('opening'),
-    sending: t('sending'),
-    receiving: t('receiving'),
-    verifying: t('verifying'),
-    awaitingReceipt: t('awaiting_receipt'),
-    cancelling: t('cancelling'),
-  })[active.phase] : undefined
-  const waiting = active?.phase === 'preparing' || active?.phase === 'waiting' ||
-    active?.phase === 'asking' || active?.phase === 'negotiatingFile' || active?.phase === 'openingPipe'
-  const pct = active && active.size > 0 && !waiting
-    ? Math.min(100, Math.max(0, Math.floor(active.bytes * 100 / active.size))) : undefined
-  return (
-    <div className="stage progress">
-      <FileMark />
-      <h1 className="wrap">{active ? fileLabel(active.name) : message(stage)}</h1>
-      {status && <span className="subtle" role="status">{status}</span>}
-      {active && (
-        <div className="route">
-          <span className="sr-only">{active.incoming ? t('from') : t('to')}</span>
-          <Icon name={active.incoming ? 'in' : 'out'} />
-          <bdi className="truncate">{active.peer}</bdi>
-          {active.index != null && active.count > 1 && <span className="measure">{active.index}/{active.count}</span>}
-          {pct !== undefined && <span className="measure">{pct}%</span>}
-        </div>
-      )}
-      <progress aria-label={t('progress')} max="100" value={pct} />
-      <div className="progress-stats">
-        {active && active.size > 0 && <span>{fileSize(active.bytes)} / {fileSize(active.size)}</span>}
-        <span>{metrics}</span>
-      </div>
-      <button className="subtle" disabled={!transfer.canCancel}
-        onClick={() => void dispatch({ action: 'cancel', id: transfer.id })}>{t('cancel')}</button>
-    </div>
-  )
-}
-
-export function Receipt({ name, peer, incoming, onDone }: {
-  name: string; peer: string; incoming: boolean; onDone: () => void
-}) {
-  const { t, fileLabel } = useLanguage()
-  return (
-    <div className="stage receipt" role="status">
-      <Icon name="done" />
-      <h1>{incoming ? t('received') : t('sent')}</h1>
-      <bdi className="wrap">{fileLabel(name)}</bdi>
-      <bdi className="subtle wrap">{peer}</bdi>
-      <button className="primary" onClick={onDone}>{t('done')}</button>
     </div>
   )
 }
@@ -180,14 +116,22 @@ export function Devices({ peers, disabled, dispatch, details }: {
       <div className="list">
         {!peers.length && <p className="subtle">{t('no_devices')}</p>}
         {peers.map(peer => (
-          <button key={peer.id} className="row"
-            onClick={() => peer.paired ? details(peer.id) : void dispatch({ action: 'pair', id: peer.id })}
-            disabled={disabled || (!peer.online && !peer.paired)}>
-            <Icon name="devices" /><PeerLabel peer={peer} />
-            {peer.paired ? (
-              <><span className="subtle">{peer.forgetPending ? t('pending') : peer.online ? t('online') : t('offline')}</span><Icon name="next" /></>
-            ) : <span className="accent">{t('pair')}</span>}
-          </button>
+          <div key={peer.id} className="device-row">
+            <button className="row"
+              onClick={() => peer.paired || peer.temporary ? details(peer.id) : void dispatch({ action: 'pair', id: peer.id })}
+              disabled={disabled || (!peer.online && !peer.paired && !peer.temporary)}>
+              <Icon name={peer.temporary ? 'session' : 'devices'} /><PeerLabel peer={peer} />
+              {peer.temporary || peer.paired ? (
+                <><span className="subtle">{peer.temporary ? t('temporary') : peer.forgetPending
+                  ? t('pending') : peer.online ? t('online') : t('offline')}</span><Icon name="next" /></>
+              ) : <span className="accent">{t('pair')}</span>}
+            </button>
+            {peer.online && !peer.kindle && !peer.temporary && !peer.forgetPending &&
+              <button className="round subtle" title={t('invite')} aria-label={t('invite') + ' ' + peer.name}
+                disabled={disabled} onClick={() => void dispatch({ action: 'invite', id: peer.id })}>
+                <Icon name="session" />
+              </button>}
+          </div>
         ))}
       </div>
     </div>

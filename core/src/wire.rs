@@ -85,7 +85,7 @@ fn platform(v: &Value) -> Result<()> {
 }
 pub(crate) fn request(v: &Value) -> Result<()> {
     let op = field(v, "op")?;
-    if !matches!(op, "idle" | "mercury.hello") && !is_hex(field(v, "id")?, 32) {
+    if !matches!(op, "idle" | "mercury.hello" | "mercury.invite") && !is_hex(field(v, "id")?, 32) {
         return Err(BAD);
     }
     match op {
@@ -97,7 +97,7 @@ pub(crate) fn request(v: &Value) -> Result<()> {
             }
         }
         "mercury.forget.commit" => shape(v, &["v", "op", "id"])?,
-        "mercury.hello" => {
+        "mercury.hello" | "mercury.invite" => {
             platform(v)?;
             if v["network"] == "auto" {
                 shape(v, &["v", "op", "platform", "network"])?;
@@ -109,6 +109,12 @@ pub(crate) fn request(v: &Value) -> Result<()> {
             }
         }
         "idle" => shape(v, &["v", "op"])?,
+        "batch.part" => {
+            shape(v, &["v", "op", "id", "part", "offset"])?;
+            if field(v, "part")?.is_empty() || !v["offset"].is_u64() {
+                return Err(BAD);
+            }
+        }
         "batch.offer" => {
             shape(v, &["v", "op", "id", "manifest"])?;
             field(v, "manifest")?;
@@ -120,8 +126,19 @@ pub(crate) fn request(v: &Value) -> Result<()> {
                 return Err("too_large");
             }
             let kind = field(v, "kind")?;
-            book::check_offer(field(v, "name")?, kind, size, kind != "file")?;
+            book::check_offer(
+                field(v, "name")?,
+                kind,
+                size,
+                kind != "file" && !kind.starts_with("tree:"),
+            )?;
             if !is_hex(field(v, "sha256")?, 64) {
+                return Err(BAD);
+            }
+        }
+        "file.pause" => {
+            shape(v, &["v", "op", "id", "sender", "paused"])?;
+            if !v["sender"].is_boolean() || !v["paused"].is_boolean() {
                 return Err(BAD);
             }
         }
@@ -131,7 +148,7 @@ pub(crate) fn request(v: &Value) -> Result<()> {
                 return Err(BAD);
             }
         }
-        "file.status" | "file.cancel" => shape(v, &["v", "op", "id"])?,
+        "file.status" | "file.cancel" | "file.withdraw" => shape(v, &["v", "op", "id"])?,
         _ => return Err(BAD),
     }
     Ok(())
@@ -214,11 +231,11 @@ pub(crate) fn response(raw: &[u8], req: &Value) -> Result<Value> {
             platform(&v)?;
         }
         "mercury.forget.commit" => shape(&v, &["v", "ok", "id"])?,
-        "mercury.hello" => {
+        "mercury.hello" | "mercury.invite" => {
             shape(&v, &["v", "ok", "network", "platform"])?;
             platform(&v)?;
         }
-        "file.offer" | "batch.offer" => shape(&v, &["v", "ok", "id"])?,
+        "file.offer" | "batch.offer" | "batch.part" => shape(&v, &["v", "ok", "id"])?,
         "file.resume" if v["state"] == "ready" => {
             shape(&v, &["v", "ok", "id", "state", "offset", "prefix"])?;
             if !is_hex(field(&v, "prefix")?, 64)
@@ -228,7 +245,7 @@ pub(crate) fn response(raw: &[u8], req: &Value) -> Result<Value> {
             }
         }
         "file.resume" if v["state"] != "saved" => return Err(BAD),
-        "file.resume" | "file.status" | "file.cancel" => check_state(&v)?,
+        "file.resume" | "file.status" | "file.cancel" | "file.withdraw" => check_state(&v)?,
         _ => return Err(BAD),
     }
     Ok(v)

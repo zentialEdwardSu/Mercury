@@ -2,7 +2,23 @@
 use super::*;
 use std::collections::HashSet;
 
-pub(super) type Prepared = VecDeque<(File, Offer)>;
+pub(super) const MAX_ITEMS: usize = 10000;
+pub(super) const MAX_MANIFEST: usize = 8 * 1024 * 1024;
+pub(super) enum Source {
+    Open(File),
+    Path(PathBuf),
+    Empty,
+}
+impl Source {
+    pub fn open(self) -> Result<File> {
+        match self {
+            Self::Open(file) => Ok(file),
+            Self::Path(path) => storage::source(&path).map(|(_, f)| f),
+            Self::Empty => tempfile::tempfile().map_err(|_| "io"),
+        }
+    }
+}
+pub(super) type Prepared = VecDeque<(Source, Offer)>;
 
 /// Local work only. A caller may start this on the Tokio runtime while dialing.
 /// An authenticated session must still check the route and any retry manifest.
@@ -19,6 +35,26 @@ impl PreparingBatch {
         Self::new(paths.into_iter().map(Command::File).collect(), kindle)
     }
 
+    /// Tree entries carry checked, slash-separated relative paths. A trailing
+    /// slash denotes an empty directory, represented by a zero-byte payload.
+    pub fn named(items: Vec<(PathBuf, String)>, kindle: bool) -> Self {
+        let mut trees = std::collections::BTreeMap::<String, String>::new();
+        Self::new(
+            items
+                .into_iter()
+                .map(|(path, name)| {
+                    if let Some((root, _)) = name.split_once('/') {
+                        let tree = trees.entry(root.to_owned()).or_insert_with(wire::hex_id);
+                        Command::TreeEntry(path, name, format!("tree:{tree}"))
+                    } else {
+                        Command::File(path)
+                    }
+                })
+                .collect(),
+            kindle,
+        )
+    }
+
     fn new(sources: Vec<Command>, kindle: bool) -> Self {
         let (lifetime, stop) = watch::channel(());
         let count = sources.len();
@@ -31,14 +67,48 @@ impl PreparingBatch {
                     return Err("cancelled");
                 }
                 let (name, mut file) = match source {
+                    Command::TreeEntry(path, name, kind) if !kindle => {
+                        book::check_offer(&name, &kind, 0, false)?;
+                        let leaf = name
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .ok_or("unsafe_name")?;
+                        let mut offer = if name.ends_with('/') {
+                            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                                return Err("unsafe_name");
+                            }
+                            Offer {
+                                id: wire::hex_id(),
+                                name: String::new(),
+                                kind: String::new(),
+                                size: 0,
+                                sha256: hex::encode(Sha256::digest([])),
+                            }
+                        } else {
+                            let (_, mut file) = storage::source(&path)?;
+                            book::validate_cancellable(leaf, &mut file, false, cancelled)?
+                        };
+                        let source = if name.ends_with('/') {
+                            Source::Empty
+                        } else {
+                            Source::Path(path)
+                        };
+                        offer.kind = kind;
+                        offer.name = name;
+                        return Ok((source, offer));
+                    }
+                    Command::TreeEntry(..) => return Err("unsupported_file_type"),
                     Command::File(path) => storage::source(&path)?,
                     Command::Handle(name, file) => (name, file),
-                    Command::PreparedKindle(pdf) if kindle => return pdf.into_parts(),
+                    Command::PreparedKindle(pdf) if kindle => {
+                        return pdf.into_parts().map(|(f, o)| (Source::Open(f), o));
+                    }
                     Command::PreparedKindle(_) => return Err("unsupported_file_type"),
                     _ => unreachable!(),
                 };
                 let offer = book::validate_cancellable(&name, &mut file, kindle, cancelled)?;
-                Ok((file, offer))
+                Ok((Source::Open(file), offer))
             },
         ));
         Self {
@@ -85,7 +155,7 @@ where
 
 pub(super) fn manifest(text: &str, id: &str, kindle: bool) -> Result<(VecDeque<Offer>, u64)> {
     let files: VecDeque<Offer> = serde_json::from_str(text).map_err(|_| wire::BAD)?;
-    if files.is_empty() {
+    if files.is_empty() || files.len() > MAX_ITEMS {
         return Err(wire::BAD);
     }
     let mut seen = HashSet::new();
@@ -129,7 +199,7 @@ impl App {
             }
             _ => return Err(wire::BAD),
         };
-        if preparation.count == 0 {
+        if preparation.count == 0 || preparation.count > MAX_ITEMS {
             return Err(wire::BAD);
         }
         if preparation.kindle != kindle
@@ -148,6 +218,9 @@ impl App {
         if let Some(retry) = &retry {
             for ((_, offer), prior) in prepared.iter_mut().zip(&retry.offers) {
                 offer.id.clone_from(&prior.id);
+                if offer.kind.starts_with("tree:") && prior.kind.starts_with("tree:") {
+                    offer.kind.clone_from(&prior.kind);
+                }
                 if offer != prior {
                     return Err("mismatch");
                 }

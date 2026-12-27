@@ -1,0 +1,144 @@
+/* Occupy only the space needed underneath the existing app header. */
+.surface.with-tasks { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+@media (orientation: landscape) {
+  .surface.with-tasks { grid-template-rows: auto auto minmax(0, 1fr); }
+}
+.surface.with-tasks > .notice { grid-row: 3; }
+.task-area {
+  display: flex;
+  align-items: flex-end;
+  flex-direction: column;
+  margin: 0 var(--dock-gap);
+  min-width: 0;
+}
+.connection-list { overflow: auto; max-width: 100%; max-height: min(92px, 12dvh); }
+.connection { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.task-panel {
+  --name-width: 130px;
+  --column-gap: 12px;
+  --row: 40px;
+  width: min(100%, 376px);
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  align-items: center;
+}
+.task-fold { color: var(--soft); }
+.task-fold svg { width: 16px; height: 16px; }
+.feathered-list {
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior-y: contain;
+}
+.task-rows { max-height: 46dvh; }
+.task-rows[data-scroll=true] {
+  /* One half-row hints at the next task without adding a scrollbar. */
+  max-height: min(46dvh, calc(4.5 * var(--row)));
+}
+.feathered-list::-webkit-scrollbar { display: none; }
+
+/* Let the two scroll surfaces meet in the existing paper color. The short
+   ramp leaves a readable hint of the fifth row without drawing a divider. */
+.feathered-list[data-above] { --fade-top: 14px; }
+.feathered-list[data-below] { --fade-bottom: 14px; }
+.feathered-list[data-above], .feathered-list[data-below] {
+  --top: var(--fade-top, 0px);
+  --bottom: var(--fade-bottom, 0px);
+  mask-image: linear-gradient(to bottom,
+    transparent, rgb(0 0 0 / 60%) calc(var(--top) * .36), black var(--top),
+    black calc(100% - var(--bottom)), rgb(0 0 0 / 60%) calc(100% - var(--bottom) * .36), transparent);
+}
+.surface.with-tasks > main {
+  --fade-in: 18px;
+  mask-image: linear-gradient(to bottom, transparent, black var(--fade-in));
+  scroll-padding-top: var(--fade-in);
+}
+@media (max-height: 500px) {
+  .surface.with-tasks > main { --fade-in: 8px; }
+}
+@media (forced-colors: active) {
+  .feathered-list[data-above], .feathered-list[data-below], .surface.with-tasks > main { mask-image: none; }
+}
+.task-line {
+  display: grid;
+  grid-template-columns: var(--name-width) 18px 10px minmax(26px, 1fr);
+  gap: var(--column-gap);
+  width: 100%;
+  min-height: var(--row);
+  padding: 0 5px 0 9px;
+  text-align: left;
+}
+.task-line[aria-expanded=true] .task-name { color: var(--accent); }
+.task-name { font-size: 14px; font-weight: 450; }
+.task-line svg { width: 18px; height: 18px; color: var(--ink); }
+.task-light { width: 10px; height: 10px; background: var(--signal); border-radius: 50%; }
+.task-line progress { width: 100%; margin: 0; }
+.task-rows [data-signal=error] { --signal: var(--accent); }
+.task-rows [data-signal=active] { --signal: var(--ok-ink); }
+.task-rows [data-signal=waiting] { --signal: #bd8c26; }
+.task-rows [data-signal=confirm] { --signal: #46688a; }
+.task-detail, .task-detail .measure { display: flex; align-items: center; gap: 8px; }
+.task-detail { padding: 0 5px 6px 9px; }
+.task-detail .measure { margin-right: auto; }
+.task-detail svg { width: 18px; height: 18px; }
+.task-detail .round { padding: 0; }
+.task-detail .task-stop { color: var(--accent); background: var(--tint); }
+.task-detail .round:disabled, .connection .round:disabled { opacity: .48; }
+.task-panel[data-mini=true] {
+  --row: 38px;
+  width: max-content;
+  max-width: 100%;
+  grid-template-columns: 35px auto;
+}
+.task-panel[data-mini=true] .task-line {
+  grid-template-columns: 80px 19px 34px;
+  gap: 10px;
+  padding: 0 5px 0 4px;
+}
+.task-panel[data-mini=true] .task-name { font-size: 13px; }
+.task-percent { text-align: left; font: 13px/1.5 var(--mono); font-variant-numeric: tabular-nums; }
+.task-panel[data-mini=true] .task-line > svg {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  padding: 2px;
+  stroke-width: 2.45;
+  background: var(--signal);
+  color: var(--paper);
+}
+.task-panel[data-mini=true] [data-signal=waiting] .task-line > svg { color: #191a1b; }
+@media (prefers-color-scheme: dark) {
+  .task-rows [data-signal=waiting] { --signal: #e9c678; }
+  .task-rows [data-signal=confirm] { --signal: #a9c7e3; }
+}
+@media (orientation: landscape) {
+  .task-area { margin-left: calc(var(--rail) + var(--dock-gap) + 12px); }
+}
+@media (max-width: 430px) {
+  .task-panel { --name-width: 120px; --column-gap: 10px; }
+}
+@media (max-width: 352px), (orientation: landscape) and (max-width: 450px) {
+  .task-panel { --name-width: 104px; --column-gap: 8px; grid-template-columns: 32px minmax(0, 1fr); }
+  .task-line { padding: 0 9px 0 6px; }
+  .task-name { font-size: 13px; }
+}
+.surface:not(.windows) .task-panel { --row: 46px; }
+@media (pointer: coarse) {
+  .task-area .task-panel[data-mini] { --row: 46px; grid-template-columns: 44px minmax(0, 1fr); }
+}
+@media (max-height: 510px) {
+  .surface .task-area .task-panel[data-mini] { --row: clamp(28px, 9dvh, 40px); }
+}
+
+/* Fill a phone's usable width. Keep the panel at the right on larger displays. */
+.surface:not(.windows) .task-area { margin-right: 0; }
+@media (orientation: portrait) {
+  .surface:not(.windows) .task-area { margin-left: 0; }
+}
+.surface:not(.windows) .task-panel[data-mini=false] { width: min(100%, 440px); }
+.surface:not(.windows) [data-mini=false] .task-line { padding-inline: 2px 16px; }
+.surface:not(.windows) .task-fold, .task-panel[data-mini=true] .task-fold {
+  justify-content: flex-end;
+  padding-right: 4px;
+}
+.surface:not(.windows) .task-detail { padding-inline: 2px 12px; }

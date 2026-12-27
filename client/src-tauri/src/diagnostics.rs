@@ -61,6 +61,9 @@ events! {
     Send => "info", "Send requested";
     Incoming => "info", "Incoming connection";
     Dial => "info", "Connecting";
+    SourceReady => "info", "Discovery source ready";
+    SourceUnavailable => "warning", "Discovery source unavailable";
+    SessionReady => "info", "Temporary session established";
     LanCandidate => "info", "Discovered peer over LAN";
     BleCandidate => "info", "Discovered peer over Bluetooth LE";
     Handoff => "info", "Negotiating Wi-Fi Direct";

@@ -116,6 +116,7 @@ async fn discover_without_wifi(fail_first: bool) {
         name: "PC".into(),
         established: false,
         cleanup_ok: true,
+        handoff: None,
     };
     let radio = Arc::new(Radio::default());
     let opens = Arc::new(AtomicUsize::new(0));

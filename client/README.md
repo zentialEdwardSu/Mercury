@@ -1,6 +1,6 @@
 # Mercury for Windows and Android
 
-Mercury lets you send a batch of files to a nearby device and decide which paired devices may deliver files automatically. Both clients use a React interface inside Tauri 2. Windows keeps a tray process available for incoming offers. Android integrates with the system share sheet and a native background service.
+Mercury transfers files, folders, text, links and images between nearby devices. You can pair devices for regular use or invite someone to a temporary session. Both clients use a React interface inside Tauri 2. Windows keeps a tray process available for incoming offers. Android integrates with the system share sheet and a native background service.
 
 ## Windows quick start
 
@@ -28,9 +28,24 @@ Choose the system language, English or Simplified Chinese under **Settings → L
 
 ## Send and receive
 
-1. Open Mercury on both devices. Select the other device in the device list and enter the six digits it displays.
-2. Drag files into the Windows window or share them to Mercury on Android. Review the queue by selecting the file count. Windows keeps paths, so reselect any file you move or change. Android stages copies and may need time to calculate checksums.
-3. Select an online paired device to send. The recipient accepts or rejects the batch.
+Open Mercury on both devices and choose how to connect from **Devices**.
+
+* **Pair** creates a lasting relationship. Enter the six digits from the other device. Only paired devices can use **Accept automatically**, which you can change in device details.
+* **Invite to a temporary session** uses the clock-and-plus button beside an online device. The other person accepts the invitation directly. Check that the intended device is nearby and its name matches. Names can be imitated. This flow has no numeric identity check and grants no lasting trust. For a first contact that needs an identity check, use pairing.
+
+A temporary session requires a separate decision for **every batch in both directions**, including when a paired device normally accepts automatically. On Android the foreground service keeps the session available in the background. Allow notifications to see the active session and pending requests. Open device details and select **End session** to disconnect. Losing the connection ends the session immediately. Neither device can resume it. Saved files and transfer history remain available.
+
+### Prepare a transfer
+
+1. On **Transfer**, choose files or use the round clipboard button. To send a folder, use the arrow beside **Choose files** or **Add files** and select **Send folder**, or press **Ctrl+Shift+O**. Windows also accepts file and folder drops. Android accepts system shares from other apps.
+2. Select the filename or count to check the draft and remove unwanted items. Windows uses the original paths, so reselect anything you change or move. Android stages private copies.
+3. Select an online paired device or an active temporary session to send. The recipient reviews the batch unless automatic acceptance applies.
+
+Use **Ctrl+V** on Windows or paste into the text field on Android. Review text, a link or an image, then choose **Add to transfer**. Pasting alone does not send anything. Mercury reads the clipboard only on a paste event. Text and links arrive as UTF-8 text files. Pasted images arrive as PNG files. The recipient decides when to open or copy them.
+
+Windows saves to `Downloads\Mercury` by default. Choose a different destination in settings for future transfers. Android saves ordinary files under `Download/Mercury`. For a folder, Mercury recreates the directory hierarchy, including empty subfolders. On Android, use the system folder picker to grant access to a destination the first time you receive a folder. Mercury reuses the granted location while access remains valid. Choosing a source folder for sending is a separate action.
+
+### Find a device
 
 If the computer uses Ethernet and the phone is off the local network, leave Wi-Fi on in Windows for Wi-Fi Direct. You can stay disconnected from the router. If Mercury reports that Wi-Fi is off, turn it on in Windows and select the device again.
 
@@ -38,19 +53,23 @@ With Bluetooth enabled, Windows keeps scanning and advertising when Wi-Fi is off
 
 **Forget device** keeps the pairing until both devices confirm removal over an authenticated connection. **Unpairing pending** persists across restarts and pauses file transfers with that device. Open an updated version of Mercury on both devices and keep a usable LAN or Wi-Fi Direct route available. Discovery retries the request, or you can tap **Retry now**. For a Scribe using Bluetooth discovery alone, select the phone or PC from the Scribe. Previously received files stay in place.
 
-The progress bar counts bytes. Even at 100%, the receiver still needs to verify and save the file, and the sender needs confirmation of that save. A batch success screen appears only after every item succeeds. If the transfer stops partway through, history still lists the files already delivered.
+### Manage concurrent tasks
+
+You can send and receive at the same time and transfer to several devices. Tasks that need the same direction on the same connection wait their turn. A new direct connection also queues if switching networks would interrupt another transfer.
+
+The panel appears below the window controls on Windows and at the top on Android. Each row shows the current filename, direction, status light and progress across the entire batch. Green means transferring, blue means awaiting confirmation, amber means waiting or paused, and brick red indicates an error. Select a row for the file count and available pause, resume, retry and cancel controls. Use the chevron to shrink the panel to the right. The direction arrow then carries the status color and a percentage replaces the bar. Scroll vertically when a fifth row peeks into view.
+
+A full bar still leaves verification, saving and the receipt to finish. The **Transfer** page shows the first completed batch and appends later results to a gallery. Choose a batch, then a file within that batch. A partially delivered batch waits for the retry outcome before showing its saved items. **Done** closes just the selected batch. Use the arrows, drag or scroll on Windows, or swipe horizontally on Android to move between completed tasks. If files are already queued, **Back to draft** keeps the results available.
+
+For received items, **Open**, **Show in folder** and **Add to clipboard** close the selected result after the operation succeeds. Windows opens supported document, media and archive formats. For other types, inspect the containing folder. Clipboard actions are available for UTF-8 text, links and supported images. You can also right-click a received entry in **History** on Windows or long-press it on Android to copy its contents. Android can share received files from history. Older records load as you scroll. Clearing the history keeps the files.
 
 ### Interrupted transfers
 
 Mercury watches the network used by the active session. Windows rechecks the bound interface and address after IP Helper notifications. Android uses the SDK's network callbacks and checks Wi-Fi Direct group membership. A change on an unrelated network does not end the transfer. When no disconnect notification arrives, 30 seconds without inbound activity during streaming triggers the keepalive fallback.
 
-On a local network, keep both apps running. If an accepted transfer loses its connection, the sender tries the same paired device up to three times. The receiver can keep one partial file or saved receipt for five minutes. Both devices need a build with resume support. You may be asked to approve the interrupted file and any remaining files again. Cancel stops automatic retries.
-
-The sender keeps the original file count across retries. The receiver counts the files authorized on the current connection. A resumed file and the remaining batch can therefore appear as separate requests.
+Keep both apps running after a paired transfer is interrupted. Mercury retains resumable state for up to five minutes. Exiting the app discards it. On a local network the sender tries to reconnect automatically up to three times. After a direct connection is lost, Mercury attempts to restore the previous network. Select the failed task and use **Retry** while its checkpoint is available. A receiver may need to approve the interrupted file and the remaining files again. **Cancel** stops retries.
 
 When a transfer is still making progress, there is no total time limit. A stalled data operation normally times out after 60 seconds. If automatic recovery stops, check the inbox before manually sending the remaining queue, especially if the last file had reached 100%.
-
-Windows saves to `Downloads\Mercury` by default. Change the destination in settings for future transfers. You can open a file's folder from history or have Mercury open it once per received batch. Android saves to `Download/Mercury` and can share received files from history. Clearing history leaves the files in place.
 
 ### Diagnostic logs
 
@@ -62,15 +81,15 @@ Pausing keeps existing entries. **Clear log** requires confirmation and clears t
 
 ## Client architecture
 
-Both Tauri targets run the same [Rust model](src-tauri/src/host.rs) and [worker](src-tauri/src/worker.rs). The peer-connection SDK discovers and connects devices. The worker applies user decisions and drives [mercury-core](../core/README.md) for each authenticated connection. The WebView sees opaque IDs and display metadata.
+Both Tauri targets run the same [Rust model](src-tauri/src/host.rs) and [worker](src-tauri/src/worker.rs). The peer-connection SDK discovers and connects devices. The worker applies user decisions and drives [mercury-core](../core/README.md) for each authenticated connection. Draft snapshots expose only opaque IDs and display metadata. Clipboard previews stay in the editor until you add the content. Native code resolves receipt IDs to saved paths or Android content URIs and checks the saved item before opening, copying or deleting it.
 
 The worker separates [retry and cleanup](src-tauri/src/worker/lifecycle.rs), [connection setup](src-tauri/src/worker/connection.rs) and the [active exchange](src-tauri/src/worker/exchange.rs). Each phase comes from the current machine state. A `mercury-change` event signals a new snapshot revision. The [WebView](src/client.ts) subscribes before its first read, coalesces notifications, refreshes on visibility changes and drops older replies. A distinct completion ID lets the UI display a fast transfer even if no intermediate update was rendered.
 
-The [snapshot contract](src/model.ts) exposes one `transfer` view at a time. A running operation carries its ID, stage, optional active file and cancellation permission. A completed operation carries a receipt that remains visible alongside warnings or other queued files. An idle snapshot shows the draft. Cancel, prompt response and receipt dismissal each target their own ID. The host ignores stale cancellations and receipt dismissals. Diagnostics use the same completion transition as the UI.
+The [snapshot contract](src/model.ts) provides a draft, a list of `tasks`, a list of `completions` and the next prompt. A [scheduler](src-tauri/src/tasks.rs) keeps each selection, retry, pause state and set of receipts with its job. [Connection handoff](src-tauri/src/worker/parallel.rs) lets discovery continue while independent send and receive operations use a live connection. The [task panel](src/TaskPanel.tsx) and [gallery](src/Gallery.tsx) target operations, prompts and receipts by ID, so a late response cannot dismiss a newer result.
 
-Subscription and background synchronization requests have a five-second deadline and three retries after 150 ms, 500 ms and 1.5 s. Returning to the foreground or dismissing a synchronization error restarts synchronization. A healthy subscription runs without periodic reads. The progress timer only formats speed and elapsed time during streaming.
+Subscription and background synchronization requests have a five-second deadline and three retries after 150 ms, 500 ms and 1.5 s. Returning to the foreground or dismissing a synchronization error restarts synchronization. A healthy subscription runs without periodic reads.
 
-Android uses the Tauri dialog and filesystem plugins for document selection and streaming. [The Android adapter](src-tauri/src/android) stages files in private storage, verifies the copy written to MediaStore, then publishes it in Downloads. ShareHub 0.1.3 handles system shares. The [outbox](src-tauri/src/outbox.rs) claims its manifest on the Android UI thread and moves files into the queue without loading them into memory. Check the manifest layout when upgrading ShareHub.
+Android uses the Tauri dialog and filesystem plugins for document selection and streaming. [The Android adapter](src-tauri/src/android) stages files in private storage, verifies the copy written to MediaStore, then publishes it in Downloads. The [folder adapter](android-support/src/main/java/io/peerconnection/mercury/FolderTransfer.kt) uses the Android Storage Access Framework for user-selected directory trees. ShareHub 0.1.3 handles system shares. The [outbox](src-tauri/src/outbox.rs) claims its manifest on the Android UI thread and moves files into the queue without loading them into memory. Check the manifest layout when upgrading ShareHub.
 
 Windows and Android keep settings, device preferences, pending removals, draft metadata, receipts and diagnostics in the profile's `mercury.sqlite`. The diagnostic log commits new events, their error chains, retention and sequence together. Android records pending MediaStore downloads and private outbox cleanup there as well. Payload files stay in their original storage. The SDK manages its binary identity and trust records separately.
 
@@ -97,11 +116,11 @@ On Windows, extract each ZIP into its own directory. Each copy of `Install.ps1` 
 
 Mercury targets Android 17 (API 37) and requests local network access through the SDK permission list on Android 17 or newer. If discovery only sees Bluetooth peers, check Nearby devices in system settings.
 
-The Android build creates the SDK bindings AAR with `-Ppeer.android.skipNative=true`. It includes the platform classes and permissions. Cargo links `peer-platform-android` into `libmercury_lib.so` so SDK callbacks and Tauri use one runtime. [Android transport](src-tauri/src/android/transport.rs) captures the application context, opens `AndroidSdk` and keeps the routes guard through discovery and connection cleanup. Kotlin clients outside Mercury can still use the standalone SDK AAR.
+The Android build creates the SDK bindings AAR with `-Ppeer.android.skipNative=true`. It includes the platform classes and permissions. Cargo links `peer-platform-android` into `libmercury_lib.so` so SDK callbacks and Tauri use one runtime. [Android transport](src-tauri/src/android/transport.rs) captures the application context, opens `AndroidSdk` and transfers the LAN monitor to the connection task so discovery can reuse the radio. Kotlin clients outside Mercury can still use the standalone SDK AAR.
 
 When updating the SDK, pin the same Git revision in `client/src-tauri/Cargo.toml`, `core/Cargo.toml` and `kindle/agent/Cargo.toml` and refresh both the root and client lockfiles.
 
-Run `npm ci` and `npm test` with Chrome installed to exercise the UI against the simulated backend. To test the Windows backend, run the following from `client`.
+From `client`, run `npm ci` and `npm test` with Chrome installed to exercise the UI against the simulated backend. To test the Windows backend, run the following from `client`.
 
 ```powershell
 cargo +nightly test --manifest-path src-tauri/Cargo.toml --lib --release --features custom-protocol

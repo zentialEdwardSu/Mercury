@@ -178,7 +178,7 @@ async fn preparation_projects_the_batch_before_any_core_update() {
         }
         start(&mut model, &mut windows, "phone", None).unwrap();
         let active = model.active.as_ref().unwrap();
-        assert_eq!(active["name"], "/batch/2");
+        assert_eq!(active["name"], "left.txt");
         assert_eq!(active["size"], 9);
         assert_eq!(active["count"], 2);
         assert!(active["index"].is_null());
@@ -211,11 +211,11 @@ async fn rejected_manifest_is_one_batch_on_both_sides_and_keeps_the_draft() {
         for (ui, phase) in [(&pc, "waiting"), (&phone, "asking")] {
             let mut changes = ui.lock().unwrap().view_changed.subscribe();
             loop {
-                let active = ui.lock().unwrap().snapshot()["transfer"]["active"].clone();
+                let active = ui.lock().unwrap().snapshot()["tasks"][0]["active"].clone();
                 if active["phase"] == phase {
-                    assert_eq!(active["name"], "/batch/2");
+                    assert_eq!(active["name"], "one.txt");
                     assert_eq!(active["size"], 9);
-                    assert!(active["index"].is_null());
+                    assert_eq!(active["index"], 1);
                     break;
                 }
                 changes.changed().await.unwrap();
@@ -237,7 +237,7 @@ async fn rejected_manifest_is_one_batch_on_both_sides_and_keeps_the_draft() {
             assert_eq!(m.history[0]["name"], "/batch/2");
             assert_eq!(m.history[0]["size"], 9);
             assert_eq!(m.history[0]["status"], "rejected");
-            assert!(m.completion.is_none());
+            assert!(m.completions.is_empty());
             m.restart = true;
             m.wake();
         }
@@ -315,18 +315,12 @@ async fn batch_approval_drives_both_queues_over_loopback() {
     assert!(sender.history.iter().all(|r| r["status"] == "sent"));
     assert!(sender.draft.files.is_empty());
     assert!(!sender.busy && !receiver.busy);
-    let sent = sender.snapshot()["transfer"]["completion"].clone();
+    let sent = sender.snapshot()["completions"][0].clone();
     assert_eq!(sent["name"], "/batch/2");
     assert_eq!(sent["incoming"], false);
-    assert_eq!(sender.snapshot()["transfer"]["completion"], sent);
-    assert_eq!(
-        receiver.snapshot()["transfer"]["completion"]["name"],
-        "/batch/2"
-    );
-    assert_eq!(
-        receiver.snapshot()["transfer"]["completion"]["incoming"],
-        true
-    );
+    assert_eq!(sender.snapshot()["completions"][0], sent);
+    assert_eq!(receiver.snapshot()["completions"][0]["name"], "/batch/2");
+    assert_eq!(receiver.snapshot()["completions"][0]["incoming"], true);
     assert!(
         receiver
             .history
@@ -390,7 +384,7 @@ async fn acknowledged_batch_files_stay_sent_when_clearing_the_draft_fails() {
     assert!(sender.draft.files.is_empty());
     assert_eq!(sender.history.len(), 2);
     assert!(sender.history.iter().all(|entry| entry["status"] == "sent"));
-    assert_eq!(sender.completion.as_ref().unwrap()["name"], "/batch/2");
+    assert_eq!(sender.completions.last().unwrap()["name"], "/batch/2");
     assert_eq!(sender.error.as_deref(), Some("sent_queue_error"));
     assert!(!sender.snapshot().to_string().contains("sentItem"));
 
@@ -599,13 +593,29 @@ async fn retry_only_schedules_the_interrupted_queue_and_honors_cancellation() {
         assert_eq!(m.active.as_ref().unwrap()["phase"], "reconnecting");
         assert_eq!(m.draft.files.len(), 2);
         assert_eq!(m.history.len(), 1);
-        assert!(m.completion.is_none());
+        assert!(m.completions.is_empty());
         let extra = dir.path().join("new.txt");
         fs::write(&extra, b"unrelated").unwrap();
         m.draft.files.push(Item::new(extra).unwrap());
         let pending = m.reconnect.as_ref().unwrap();
         assert_eq!(pending.files.len(), 2);
         assert_eq!(pending.total, 3);
+        let mut job = std::mem::replace(&mut m.current, crate::host::Operation::idle());
+        job.target = "pc-id".into();
+        let id = job.operation_id.clone();
+        let expiry = job.expires;
+        m.retry_job(job, true);
+        m.schedule();
+        assert!(m.current.request.is_none());
+        assert_eq!(m.queue[0].task()["canRetry"], true);
+        m.task_action("retry", &id).unwrap();
+        assert_eq!(m.current.expires, expiry);
+        assert_eq!(m.request.take(), Some(("pc-id".into(), true)));
+        assert!(m.allow_direct());
+        let retry = m.reconnect.as_mut().unwrap();
+        retry.manual = false;
+        retry.attempts = 0;
+        assert!(!m.allow_direct());
         let mut lifecycle = lifecycle::Lifecycle.state_machine();
         let exit = lifecycle::RoundExit {
             result: Ok(()),
@@ -695,7 +705,7 @@ async fn retry_only_schedules_the_interrupted_queue_and_honors_cancellation() {
     assert_eq!(sender.history[0]["status"], "sent");
     assert_eq!(sender.draft.files.len(), 1);
     assert_eq!(sender.draft.files[0].name, "new.txt");
-    assert_eq!(sender.completion.as_ref().unwrap()["name"], "/batch/3");
+    assert_eq!(sender.completions.last().unwrap()["name"], "/batch/3");
     assert_eq!(pc.lock().unwrap().history.len(), 2);
     assert_eq!(
         fs::metadata(dir.path().join("left/send.bin"))

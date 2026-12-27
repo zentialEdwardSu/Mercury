@@ -119,7 +119,7 @@ impl Transport {
         let (sdk, options) =
             round.sdk(lan, direct, ble.map(|driver| move || Ok(driver.clone())))?;
         let db = round.ui.lock().unwrap().db.clone();
-        round
+        let result = round
             .serve(sdk.prefer_wifi_direct_owner(), options, || {
                 Ok(Inbox {
                     staging: self.staging.clone(),
@@ -127,6 +127,12 @@ impl Transport {
                     destination: Some(Arc::new(media::MediaStore::new(&self.app, db))),
                 })
             })
-            .await
+            .await;
+        let monitor = routes.into_lan_monitor();
+        round.hand_off(move |_| {
+            drop(monitor);
+            Ok(())
+        });
+        result
     }
 }

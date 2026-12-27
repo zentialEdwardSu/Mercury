@@ -49,7 +49,9 @@ export function useMercury(onUpdate: Update) {
     const background = action === 'snapshot' || action === 'foreground'
     // An outstanding reply belongs to its prompt or operation. It cannot
     // prevent responding to a different one that arrived in the meantime.
-    const scoped = action === 'respond' || action === 'cancel' || action === 'dismissCompletion'
+    const taskAction = action === 'cancel' || action === 'pause' || action === 'resume' || action === 'retry'
+    const scoped = taskAction || action === 'respond' || action === 'dismissCompletion' ||
+      action === 'openReceived' || action === 'copyReceived' || action === 'openFolder'
     const locked = scoped ? pendingResponses.current : pending.current
     const id = 'id' in data ? data.id : ''
     const key = scoped ? action + '/' + id : action
@@ -73,15 +75,14 @@ export function useMercury(onUpdate: Update) {
         onUpdate(next, latest.current)
         latest.current = next
         setSnapshot(next)
-        if (next.prompt || next.transfer.kind === 'running') setDragging(false)
+        if (next.prompt) setDragging(false)
       }
       return true
     } catch (error) {
       const current = latest.current
-      const view = current?.transfer
       const relevant = action === 'respond' ? current?.prompt?.id === id
-        : action === 'cancel' ? view?.kind === 'running' && view.id === id
-        : action === 'dismissCompletion' ? view?.kind === 'completed' && view.completion.id === id
+        : taskAction ? current?.tasks.some(task => task.id === id)
+        : action === 'dismissCompletion' ? current?.completions.some(item => item.id === id)
         : !background || ticket > applied.current
       if (relevant) {
         refreshError.current = background
@@ -188,8 +189,7 @@ export function useMercury(onUpdate: Update) {
     const unsubscribe = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (stopped) return
       const current = latest.current
-      const available = !!current && !current.prompt && current.transfer.kind !== 'running' &&
-        !document.querySelector('dialog[open]')
+      const available = !!current && !current.prompt && !document.querySelector('dialog[open]')
       setDragging(available && (payload.type === 'enter' || payload.type === 'over'))
       if (available && payload.type === 'drop' && payload.paths.length) {
         void dispatch({ action: 'add', paths: payload.paths })

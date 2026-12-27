@@ -64,6 +64,9 @@ impl WirelessDriver for Tracked {
     ) -> io::Result<Arc<dyn WirelessLease>> {
         let operation = {
             let mut m = self.ui.lock().unwrap();
+            if !m.allow_direct() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             m.journal.note(Code::DirectPreparing);
             m.operation_id.clone()
         };

@@ -167,6 +167,7 @@ pub(super) fn rows(
         let id = hex::encode(pin);
         let pending = m.forget.pending(pin);
         let pref = m.preferences.get(&id).cloned().unwrap_or_default();
+        let kindle = pref.platform == "kindle";
         let name = if pref.broadcast.is_empty() {
             pref.platform
         } else {
@@ -182,10 +183,24 @@ pub(super) fn rows(
         }
         peers.insert(
             id.clone(),
-            json!({"id":id,"name":name,"paired":true,"online":expiry.contains_key(&id),"auto":pref.automatic && !pending,"forgetPending":pending}),
+            json!({"id":id,"name":name,"kindle":kindle,"paired":true,"online":expiry.contains_key(&id),"auto":pref.automatic && !pending,"forgetPending":pending}),
         );
     }
+    // Temporary sessions intentionally do not pin the peer. Fresh discovery
+    // rounds can still advertise it as unpaired. Hide that duplicate only
+    // when its per-round hint matches, never just because the names match.
+    let temporary: Vec<peer_runtime::PeerId> = m
+        .live
+        .iter()
+        .filter(|(_, live)| live.temporary && !live.end)
+        .filter_map(|(id, _)| hex::decode(id).ok()?.try_into().ok())
+        .collect();
     for d in observed.values() {
+        if matches!(d.authentication(), D1Authentication::Pair)
+            && temporary.iter().any(|&peer| d.advertises_peer(peer))
+        {
+            continue;
+        }
         let id = key(d);
         if let D1Authentication::Resume(pin) = d.authentication()
             && let Some(peer) = peers.get_mut(&id)
@@ -208,6 +223,20 @@ pub(super) fn rows(
                 json!({"id":id,"name":name,"online":true,"paired":false,"auto":false,"forgetPending":false}),
             );
         }
+    }
+    m.lan_peers = observed.values().filter(|d| d.has_lan()).map(key).collect();
+    for (id, live) in &m.live {
+        if live.end {
+            continue;
+        }
+        let row = peers.entry(id.clone()).or_insert_with(
+            || json!({"id":id,"name":live.name,"paired":false,"auto":false,"forgetPending":false}),
+        );
+        row["temporary"] = live.temporary.into();
+        if live.temporary {
+            row["auto"] = false.into();
+        }
+        row["online"] = true.into();
     }
     let peers: Vec<_> = peers.into_values().collect();
     if recovered || m.peers != peers {
@@ -242,7 +271,8 @@ pub(super) struct Reconnect {
     id: String,
     retry: mercury_core::Retry,
     files: Vec<Item>,
-    attempts: u8,
+    pub(super) attempts: u8,
+    pub(super) manual: bool,
     total: usize,
 }
 
@@ -250,6 +280,8 @@ pub(super) struct Reconnect {
 mod connection;
 #[path = "worker/lifecycle.rs"]
 mod lifecycle;
+#[path = "worker/parallel.rs"]
+mod parallel;
 #[path = "worker/route.rs"]
 pub(super) mod route;
 
@@ -272,6 +304,7 @@ pub(super) struct Round<'a> {
     pub(super) name: String,
     pub established: bool,
     pub cleanup_ok: bool,
+    pub handoff: Option<parallel::Handoff>,
 }
 impl Round<'_> {
     pub fn sdk<B: BleDriver + 'static>(
@@ -281,7 +314,13 @@ impl Round<'_> {
         ble: Option<impl Fn() -> io::Result<Arc<B>> + Send + Sync + 'static>,
     ) -> Result<(PeerSdk, DiscoveryOptions)> {
         let runtime = self.runtime;
-        let retrying = self.ui.lock().unwrap().reconnect.is_some();
+        let retrying = self
+            .ui
+            .lock()
+            .unwrap()
+            .reconnect
+            .as_ref()
+            .is_some_and(|r| !r.manual);
         let (direct, ble) = if retrying {
             (None, None)
         } else {
@@ -313,7 +352,47 @@ impl Round<'_> {
         if let Some(open) = ble {
             sdk = sdk.with_ble_factory(move || Ok(open()?));
         }
+        let status_ui = self.ui.clone();
+        let sdk = sdk.with_discovery_status(move |source, available, reason| {
+            let mut m = status_ui.lock().unwrap();
+            let code = if available {
+                super::Code::SourceReady
+            } else {
+                super::Code::SourceUnavailable
+            };
+            let foreground = m.foreground;
+            m.journal.detail(
+                code,
+                format!("transport={source} foreground={foreground} {reason}"),
+            );
+        });
         let pairing_ui = self.ui.clone();
+        let temporary_ui = self.ui.clone();
+        let sdk = sdk.with_temporary_confirmation(move |role, _, until, stop| {
+            // Initiating an invitation is consent for exactly the selected
+            // discovery row. A remote invitation always needs its own decision.
+            let (initiated, name) = {
+                let m = temporary_ui.lock().unwrap();
+                if !m.invite || !m.foreground || !m.can_cancel() {
+                    return Ok(false);
+                }
+                (m.initiated, m.invite_name.clone())
+            };
+            if role == BleRole::Central {
+                return Ok(initiated && !stop() && Instant::now() < until);
+            }
+            if initiated {
+                return Ok(false);
+            }
+            question(
+                &temporary_ui,
+                json!({"kind":"invite","peer":name}),
+                until,
+                Some(stop),
+                true,
+            )
+            .map(|v| v == "yes")
+        });
         Ok((
             sdk.with_pairing(move |role, until, stop| pairing(&pairing_ui, role, until, stop)),
             options,
@@ -340,15 +419,27 @@ impl Preflight {
         let files = m
             .reconnect
             .as_ref()
-            .map_or(&m.draft.files, |r| &r.files)
+            .map_or_else(
+                || {
+                    if m.selection.is_empty() {
+                        &m.draft.files
+                    } else {
+                        &m.selection
+                    }
+                },
+                |r| &r.files,
+            )
             .clone();
         // The cached platform is only a hint for speculative local work.
         let kindle = m
             .preferences
             .get(id)
             .is_some_and(|p| p.platform == "kindle");
-        let job = mercury_core::PreparingBatch::start(
-            files.iter().map(|i| i.path.clone()).collect(),
+        let job = mercury_core::PreparingBatch::named(
+            files
+                .iter()
+                .map(|i| (i.path.clone(), i.name.clone()))
+                .collect(),
             kindle,
         );
         Self { files, kindle, job }
@@ -366,7 +457,9 @@ fn preparing_batch(peer: &str, files: &[Item]) -> Result<Value> {
         .iter()
         .try_fold(0u64, |n, file| n.checked_add(file.size))
         .ok_or("too_large")?;
-    Ok(outgoing_batch(peer, files.len(), size))
+    let mut a = outgoing_batch(peer, files.len(), size);
+    a["name"] = files[0].display_name().into();
+    Ok(a)
 }
 
 fn start(
@@ -375,11 +468,27 @@ fn start(
     peer: &str,
     prepared: Option<Preflight>,
 ) -> Result<(Vec<Item>, usize)> {
+    if m.current.expired() {
+        return Err("no_resume".into());
+    }
+    m.expires = None;
     let (files, retry, count) = match m.reconnect.take() {
         Some(reconnect) => (reconnect.files, Some(reconnect.retry), reconnect.total),
         None => {
-            let files = prepared.as_ref().map_or(&m.draft.files, |p| &p.files);
-            if !files.iter().all(|item| m.draft.files.contains(item)) {
+            let files = prepared.as_ref().map_or_else(
+                || {
+                    if m.selection.is_empty() {
+                        &m.draft.files
+                    } else {
+                        &m.selection
+                    }
+                },
+                |p| &p.files,
+            );
+            if !files
+                .iter()
+                .all(|item| m.draft.files.contains(item) || m.selection.contains(item))
+            {
                 return Err("list_expired".into());
             }
             (files.clone(), None, files.len())
@@ -402,22 +511,29 @@ fn start(
         }
     }
     m.busy = true;
+    if m.total == 0 {
+        m.total = count;
+        m.size = files.iter().map(|i| i.size).sum();
+    }
     // A resume requests only its first item. A fresh manifest prepares all
     // items concurrently and has no current file until the batch is approved.
     m.active = Some(if retry.is_none() && files.len() > 1 {
         preparing_batch(peer, &files)?
     } else {
-        json!({"name":files[0].name,"size":files[0].size,"bytes":0,"peer":peer,"incoming":false,"index":count-files.len()+1,"count":count})
+        json!({"name":files[0].display_name(),"size":files[0].size,"bytes":0,"peer":peer,"incoming":false,"index":count-files.len()+1,"count":count})
     });
     let prepared = prepared.filter(|p| p.kindle == (s.remote() == "kindle") && p.files == files);
     s.command(if let Some(p) = prepared {
         Command::Preparing(p.job, retry)
     } else {
-        let paths = files.iter().map(|i| i.path.clone()).collect();
-        match retry {
-            Some(token) => Command::Resume(paths, token),
-            None => Command::Batch(paths),
-        }
+        let items = files
+            .iter()
+            .map(|i| (i.path.clone(), i.name.clone()))
+            .collect();
+        Command::Preparing(
+            mercury_core::PreparingBatch::named(items, s.remote() == "kindle"),
+            retry,
+        )
     })
     .map_err(err)?;
     Ok((files, count))

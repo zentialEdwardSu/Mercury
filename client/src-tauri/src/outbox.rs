@@ -176,14 +176,54 @@ fn forget_copy(db: &SqliteStore, id: &str) -> Result<()> {
 }
 
 pub fn finish_cleanup(db: &SqliteStore, root: &Path, item: &Item) -> Result<()> {
-    remove(root, item)?;
+    if let Ok(relative) = item.path.strip_prefix(root.join("mercury-folders")) {
+        let mut components = relative.components();
+        let key = components
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .ok_or("outbox_invalid")?;
+        if !valid_id(key)
+            || components.next().is_none()
+            || !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err("outbox_invalid".into());
+        }
+        let base = root.join("mercury-folders");
+        if item.path.canonicalize().map_err(err)? != item.path {
+            return Err("outbox_invalid".into());
+        }
+        if item.name.ends_with('/') {
+            fs::remove_dir(&item.path).map_err(err)?;
+        } else {
+            fs::remove_file(&item.path).map_err(err)?;
+        }
+        for dir in item.path.ancestors().skip(1) {
+            if dir == base || fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+    } else {
+        remove(root, item)?;
+    }
     forget_copy(db, &item.id)
 }
 
 pub fn pending(db: &SqliteStore, root: &Path) -> Result<Vec<Item>> {
+    pending_except(db, root, &Default::default())
+}
+pub fn pending_except(
+    db: &SqliteStore,
+    root: &Path,
+    protected: &std::collections::BTreeMap<String, Item>,
+) -> Result<Vec<Item>> {
     let mut files = records(root)?;
     let cleanup = persistence::cleanup(db).map_err(err)?;
     for id in &cleanup {
+        if protected.contains_key(id) {
+            continue;
+        }
         if let Some(item) = files.iter().find(|f| &f.id == id) {
             let _ = finish_cleanup(db, root, item);
         } else if valid_id(id)
@@ -197,6 +237,12 @@ pub fn pending(db: &SqliteStore, root: &Path) -> Result<Vec<Item>> {
         }
     }
     files.retain(|f| !cleanup.contains(&f.id));
+    let draft = persistence::draft(db, "Android".into()).map_err(err)?;
+    files.extend(
+        draft.files.into_iter().filter(|f| {
+            f.path.starts_with(root.join("mercury-folders")) && !cleanup.contains(&f.id)
+        }),
+    );
     Ok(files)
 }
 

@@ -1349,7 +1349,7 @@ impl App {
                 self.publish_file_preparing().await
             }
             Some(Update::Offer(offer)) => self.incoming_offer(offer, 0).await,
-            Some(Update::BatchOffer { summary, names }) => {
+            Some(Update::BatchOffer { summary, names, .. }) => {
                 self.incoming_offer(summary, names.len()).await
             }
             Some(Update::Progress { id, bytes, size }) => {

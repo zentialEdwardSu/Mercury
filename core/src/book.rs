@@ -109,6 +109,22 @@ pub(crate) fn check_offer(name: &str, k: &str, size: u64, kindle: bool) -> Resul
     if size > if kindle { KINDLE_LIMIT } else { MAX } {
         return Err("too_large");
     }
+    if !kindle && let Some(tree) = k.strip_prefix("tree:") {
+        if !crate::wire::is_hex(tree, 32)
+            || name.len() > 2048
+            || !name.contains('/')
+            || (name.ends_with('/') && size != 0)
+        {
+            return Err(UNSAFE);
+        }
+        let components = name.strip_suffix('/').unwrap_or(name).split('/');
+        for (i, component) in components.enumerate() {
+            if i >= 32 || canonical(component, false)? != component {
+                return Err(UNSAFE);
+            }
+        }
+        return Ok(());
+    }
     if kindle {
         check(size > 0 && kind(name)? == k)
     } else {
@@ -391,4 +407,27 @@ fn route_policy() {
     assert!(check_offer("../file", "file", 2, false).is_err());
     assert!(check_offer("CON.txt", "file", 1, false).is_err());
     assert_eq!(kind("a.PRC"), Ok("prc"));
+}
+
+#[test]
+fn tree_policy_rejects_absolute_noncanonical_and_reserved_components() {
+    let tree = format!("tree:{}", "a".repeat(32));
+    assert!(check_offer("Trip/data.txt", &tree, 3, false).is_ok());
+    assert!(check_offer("Trip/empty/", &tree, 0, false).is_ok());
+    assert!(check_offer("Trip/empty/", &tree, 1, false).is_err());
+    assert!(check_offer("Trip/data.txt", &tree, 3, true).is_err());
+    for name in [
+        "/root/file",
+        "../root",
+        "root/../file",
+        "root/./file",
+        "root/CON.txt",
+        "root//file",
+        "C:/file",
+        "root/dir\\file",
+        "root/.hidden",
+        "root/foo:stream",
+    ] {
+        assert!(check_offer(name, &tree, 0, false).is_err(), "{name}");
+    }
 }

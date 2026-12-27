@@ -5,7 +5,11 @@ mod transport;
 mod wifi;
 use super::*;
 pub(super) use direct::direct_lost;
-use jni::{JNIEnv, objects::JObject, sys::jboolean};
+use jni::{
+    JNIEnv,
+    objects::JObject,
+    sys::{jboolean, jlong},
+};
 use std::sync::OnceLock;
 use tauri::{
     AppHandle, Manager, Wry,
@@ -38,7 +42,7 @@ pub fn init() -> TauriPlugin<Wry> {
 
 // Only fixed, native operations cross the plugin boundary. Never pass a
 // webview action, URI or filesystem path directly to execute.
-fn call(app: &AppHandle, action: &str, data: Value) -> Result<Value> {
+pub(super) fn call(app: &AppHandle, action: &str, data: Value) -> Result<Value> {
     app.state::<Mobile>()
         .0
         .run_mobile_plugin("execute", json!({"action":action,"data":data}))
@@ -155,22 +159,53 @@ impl Host {
     fn read_shares(&self) -> Result<()> {
         let _guard = self.state.imports.lock().unwrap();
         let dir = self.state.root.join("sharehub");
-        if !dir.join("manifest.json").is_file() && !dir.join("mercury-import.json").is_file() {
-            return Ok(());
-        }
-        call(&self.state.app, "claimShares", json!({}))?;
-        let result = outbox::consume_shares(&self.state.root);
-        let mut model = self.shared.lock().unwrap();
-        let files = outbox::pending(&model.db, &self.state.root)?;
-        if model.draft.files != files {
-            model.journal.queue(files.len());
-            model.draft(|d| d.files = files)?;
-            if !model.busy {
-                model.completion = None;
+        let manifest = dir.join("mercury-import.json");
+        while dir.join("manifest.json").is_file() || manifest.is_file() {
+            call(&self.state.app, "claimShares", json!({}))?;
+            // ShareHub may supply an image and its caption in the same intent.
+            // Use its stable UUID so retrying an interrupted claim cannot duplicate text.
+            let batch: Value =
+                serde_json::from_slice(&fs::read(&manifest).map_err(err)?).map_err(err)?;
+            let mut invalid = false;
+            for entry in batch["items"].as_array().ok_or("share_missing")? {
+                if !matches!(entry["kind"].as_str(), Some("text" | "url")) {
+                    continue;
+                }
+                let id = entry["id"].as_str().unwrap_or_default().replace('-', "");
+                let Some(text) = entry["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                if text.len() > 1024 * 1024
+                    || id.len() != 32
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    invalid = true;
+                    continue;
+                }
+                let mut model = self.shared.lock().unwrap();
+                if !model.draft.files.iter().any(|f| f.id == id)
+                    && !self.state.root.join("mercury-outbox").join(&id).exists()
+                {
+                    model.add_content(&json!({"text":text,"importId":id}))?;
+                    model.notify_view();
+                }
             }
-            model.notify_view();
+            let result = outbox::consume_shares(&self.state.root);
+            let mut model = self.shared.lock().unwrap();
+            let files = outbox::pending_except(&model.db, &self.state.root, &model.deferred)?;
+            if model.draft.files != files {
+                model.journal.queue(files.len());
+                model.draft(|d| d.files = files)?;
+                model.notify_view();
+            }
+            result?;
+            if invalid {
+                return Err("share_missing".into());
+            }
         }
-        result
+        Ok(())
     }
     fn refresh_shares(&self) {
         if let Err(error) = self.read_shares() {
@@ -211,14 +246,11 @@ impl Host {
             model.draft(|d| d.files.push(item))?;
             let count = model.draft.files.len();
             model.journal.queue(count);
-            if !model.busy {
-                model.completion = None;
-            }
             model.notify_view();
         }
         Ok(())
     }
-    fn received(&self, id: &str) -> Result<(String, String, u64)> {
+    fn received(&self, id: &str) -> Result<(String, String, u64, bool)> {
         let model = self.shared.lock().unwrap();
         let row = model
             .history
@@ -229,6 +261,7 @@ impl Host {
             row["uri"].as_str().ok_or("received_missing")?.into(),
             row["name"].as_str().ok_or("invalid_inbox_name")?.into(),
             row["size"].as_u64().ok_or("size_invalid")?,
+            row["directory"] == true,
         ))
     }
 }
@@ -245,6 +278,17 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
         let host = host(app)?;
         let id = data["id"].as_str().unwrap_or_default();
         match action.as_str() {
+            "pickFolder" => super::folders::pick(app, host)?,
+            "openReceived" | "copyReceived" | "openFolder" => {
+                let (uri, name, size, directory) = host.received(id)?;
+                call(
+                    app,
+                    "receivedAction",
+                    json!({
+                        "operation":action,"uri":uri,"name":name,"size":size,"directory":directory
+                    }),
+                )?;
+            }
             "pick" => {
                 if let Err(error) = host.pick(app) {
                     let mut m = host.shared.lock().unwrap();
@@ -254,14 +298,20 @@ pub async fn mercury(app: AppHandle, action: String, data: Value) -> Result<Valu
                 }
             }
             "share" => {
-                let (uri, name, size) = host.received(id)?;
+                let (uri, name, size, directory) = host.received(id)?;
+                if directory {
+                    return Err("unsupported_file".into());
+                }
                 return Ok(Outcome::Share(
                     host,
                     media::prepare_share(app, &uri, &name, size)?,
                 ));
             }
             "deleteReceived" => {
-                let (uri, name, size) = host.received(id)?;
+                let (uri, name, size, directory) = host.received(id)?;
+                if directory {
+                    return Err("request_invalid".into());
+                }
                 persistence::prepare_delete(&host.shared.lock().unwrap().db, id).map_err(err)?;
                 media::delete_received(app, &uri, &name, size)?;
                 let mut m = host.shared.lock().unwrap();
@@ -329,6 +379,27 @@ extern "system" fn share_ready(_: JNIEnv, _: JObject) {
 #[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MercuryService_working"))]
 extern "system" fn service_working(_: JNIEnv, _: JObject) -> jboolean {
     HOST.get()
-        .is_some_and(|h| h.shared.try_lock().map_or(true, |m| m.active.is_some()))
+        .is_some_and(|h| h.shared.try_lock().map_or(true, |m| m.working()))
         .into()
+}
+
+#[unsafe(export_name = concat!(env!("MERCURY_JNI_PREFIX"), "MercuryService_backgroundNotice"))]
+extern "system" fn background_notice(_: JNIEnv, _: JObject) -> jlong {
+    // No peer names, codes or filenames need to reach the notification service.
+    // -1 keeps the previous notification, 0 clears it, 1 is an idle temporary
+    // session. A higher token identifies a particular decision awaiting input.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(host) = HOST.get() else { return 0 };
+    let Ok(m) = host.shared.try_lock() else {
+        return -1;
+    };
+    if m.foreground {
+        return 0;
+    }
+    let Some(prompt) = m.pending_prompt() else {
+        return jlong::from(m.live.values().any(|live| live.temporary && !live.end));
+    };
+    let mut hash = DefaultHasher::new();
+    prompt["id"].as_str().hash(&mut hash);
+    ((hash.finish() as jlong) & jlong::MAX).max(2)
 }

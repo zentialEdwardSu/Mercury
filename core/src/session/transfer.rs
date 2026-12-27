@@ -108,7 +108,7 @@ impl App {
             // Tokio's filesystem pool reads ahead while the current block is
             // in flight. Two fixed buffers bound memory and preserve byte order.
             let (_, read) = tokio::try_join!(
-                self.network(DATA_IDLE, pipe.write_all(&buf[..bytes])),
+                self.payload(DATA_IDLE, pipe.write_all(&buf[..bytes])),
                 step(30, file.read(&mut next)),
             )?;
             std::mem::swap(&mut buf, &mut next);
@@ -156,6 +156,28 @@ impl App {
             })
             .await?;
         wire::receipt(&receipt[..used], o)
+    }
+
+    // Never drop a partially completed write or reread a block on pause.
+    // The heartbeat and actor cancellation continue while both IO budgets sleep.
+    async fn payload<T, E>(
+        &self,
+        limit: u32,
+        io: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        let mut state = self.paused.subscribe();
+        tokio::pin!(io);
+        loop {
+            state
+                .wait_for(|bits| !bits[0] && !bits[1])
+                .await
+                .map_err(|_| "io")?;
+            tokio::select! {
+                biased;
+                _=state.changed()=>continue,
+                result=self.network(limit,&mut io)=>return result,
+            }
+        }
     }
 
     pub(super) async fn network<T, E>(
@@ -225,7 +247,7 @@ impl App {
         let mut read = tokio::select! {
             biased;
             _ = &mut disconnected => Err("interrupted"),
-            read = self.network(first, stream.read_into(&mut buf)) => read,
+            read = self.payload(first, stream.read_into(&mut buf)) => read,
         };
         loop {
             let bytes = match read {
@@ -243,7 +265,7 @@ impl App {
             if part.bytes + bytes as u64 > o.size {
                 return Err("length");
             }
-            if prefix.len() < 78 && o.kind != "file" {
+            if prefix.len() < 78 && self.c.kindle_route() {
                 prefix.extend_from_slice(&buf[..bytes.min(78 - prefix.len())]);
                 if prefix.len() == 78 {
                     book::header(&o.kind, &prefix)?;
@@ -273,7 +295,7 @@ impl App {
                 Ok(tokio::select! {
                     biased;
                     _ = &mut disconnected => Err("interrupted"),
-                    read = self.network(DATA_IDLE, stream.read_into(&mut next)) => read,
+                    read = self.payload(DATA_IDLE, stream.read_into(&mut next)) => read,
                 })
             };
             let ((), following) = tokio::try_join!(write, read_ahead)?;
@@ -301,8 +323,18 @@ impl App {
         let destination = self.destination.clone();
         let budget = verification_timeout(offer.size) * SECOND;
         let (started, recovery_offer) = (Instant::now(), offer.clone());
+        let trees = self.trees.clone();
+        let peer = self.peer.peer_id();
         let mut publication = tokio::task::spawn_blocking(move || {
-            storage::publish(part.file, &conf, &offer, &guard, destination.as_deref())
+            storage::publish(
+                part.file,
+                &conf,
+                &offer,
+                &guard,
+                destination.as_deref(),
+                &trees,
+                peer,
+            )
         });
         match timeout(budget, &mut publication).await {
             Ok(done) => done.unwrap_or(Err("io")),

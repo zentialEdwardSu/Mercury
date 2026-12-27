@@ -31,7 +31,7 @@ enum OfferPolicy {
 }
 
 fn offer_policy(m: &Model, id: &str) -> OfferPolicy {
-    let automatic = m.preferences.get(id).is_some_and(|p| p.automatic);
+    let automatic = !m.temporary && m.preferences.get(id).is_some_and(|p| p.automatic);
     if m.cancel
         || m.stopping
         || m.installing
@@ -39,7 +39,7 @@ fn offer_policy(m: &Model, id: &str) -> OfferPolicy {
             .iter()
             .any(|p| p["id"] == id && p["forgetPending"] == true)
         || m.request.is_some()
-        || (cfg!(target_os = "android") && !m.foreground && !automatic)
+        || (cfg!(target_os = "android") && !m.foreground && !automatic && !m.temporary)
     {
         OfferPolicy::Reject
     } else if automatic {
@@ -551,6 +551,18 @@ pub(super) async fn run(
     session: &mut Session,
     intent: Intent,
 ) -> Result<()> {
+    scoped(ui, id, peer, session, intent, None).await
+}
+
+pub(super) async fn scoped(
+    ui: &Shared,
+    id: &str,
+    peer: &str,
+    session: &mut Session,
+    intent: Intent,
+    key: Option<&str>,
+) -> Result<()> {
+    use crate::host::tasks::Scope;
     let mut machine = Exchange.state_machine();
     let mut transfer = ExchangeIo {
         id,
@@ -565,7 +577,7 @@ pub(super) async fn run(
         wire_id: None,
     };
     let mut changed = {
-        let mut m = ui.lock().unwrap();
+        let mut m = Scope::lock(ui, key);
         let changed = m.changed.subscribe();
         let (opening, preflight) = match intent {
             Intent::Send(preflight) => (
@@ -590,9 +602,12 @@ pub(super) async fn run(
     };
     loop {
         let deadline = {
-            let mut m = ui.lock().unwrap();
+            let mut m = Scope::lock(ui, key);
             let previous_state = std::mem::discriminant(machine.state());
-            if m.restart && m.request.is_none() && !m.cancel && !m.stopping {
+            if let Some(value) = m.pause_change.take() {
+                let _ = transfer.session.command(Command::Pause(value));
+            }
+            if key.is_none() && m.restart && m.request.is_none() && !m.cancel && !m.stopping {
                 dispatch(&mut machine, Event::Refresh);
             }
             let event = if m.cancel || m.stopping {
@@ -615,7 +630,9 @@ pub(super) async fn run(
                 m.notify_view();
             }
             match machine.state() {
-                State::Idle { until } | State::Draining { until } => Some(*until),
+                State::Idle { until } | State::Draining { until } => {
+                    key.is_none().then_some(*until)
+                }
                 State::Cancelling { until, .. } => *until,
                 State::Done { result } => return result.clone(),
                 State::Recovering {} => return Ok(()),
@@ -628,16 +645,20 @@ pub(super) async fn run(
             _ = changed.changed() => continue,
             update = transfer.session.next() => update,
             _ = wait_until(deadline) => {
-                let mut m = ui.lock().unwrap();
+                let mut m = Scope::lock(ui,key);
                 dispatch(&mut machine, Event::Deadline);
                 project(&mut machine, &mut m, Ok(()));
                 m.notify_view();
                 continue;
             }
         };
-        let mut m = ui.lock().unwrap();
+        let mut m = Scope::lock(ui, key);
+        let was_busy = m.busy;
         let result = transfer.update(&mut m, &mut machine, update);
         project(&mut machine, &mut m, result);
+        if was_busy && !m.busy {
+            m.wake();
+        }
         m.notify_view();
     }
 }
@@ -662,6 +683,10 @@ fn project(machine: &mut StateMachine<Exchange>, m: &mut Model, result: Result<(
             }
             _ => true,
         };
+    if !matches!(state, State::Sending {} | State::Receiving {}) {
+        m.paused = false;
+        m.pause_change = None;
+    }
     let phase = match state {
         State::Preparing { .. } => Some("preparing"),
         State::WaitingForBatchApproval {}
@@ -686,7 +711,8 @@ fn project(machine: &mut StateMachine<Exchange>, m: &mut Model, result: Result<(
         if matches!(state, State::AwaitingReceipt {} | State::Verifying {}) {
             active["bytes"] = active["size"].clone();
         }
-        m.journal.phase(phase, active);
+        let metrics = active.clone();
+        m.journal.phase(phase, &metrics);
     }
     match state {
         State::Idle { .. } | State::Draining { .. } => m.stage = "discovering",
@@ -729,11 +755,9 @@ impl ExchangeIo<'_> {
                 self.attempts = m.reconnect.as_ref().map_or(0, |retry| retry.attempts);
                 self.sent = 0;
                 self.wire_id = None;
-                m.completion = None;
                 (self.files, self.total) = start(m, self.session, self.peer, preflight)?;
             }
             Action::CancelTransfer => {
-                m.completion = None;
                 // The command queue can close before its last update is read.
                 // Keep listening so an authoritative receipt can still win.
                 let _ = self.session.command(Command::Cancel);
@@ -777,20 +801,29 @@ impl ExchangeIo<'_> {
         match update {
             Some(Update::Offer(offer)) => {
                 let message = offer.name.clone();
-                self.offer(m, machine, offer, message, 1)?;
+                let ids = vec![offer.id.clone()];
+                self.offer(m, machine, offer, message, ids)?;
             }
-            Some(Update::BatchOffer { mut summary, names }) => {
+            Some(Update::BatchOffer {
+                mut summary,
+                names,
+                ids,
+            }) => {
                 if names.len() > 1 {
-                    summary.name = format!("/batch/{}", names.len());
+                    summary.name = names[0].clone();
                 }
-                self.offer(m, machine, summary, preview(&names), names.len())?;
+                self.offer(m, machine, summary, preview(&names), ids)?;
             }
             Some(Update::Waiting) => {
                 dispatch(machine, Event::Prepared);
             }
             Some(Update::WaitingForBatch { count, size }) => {
                 if matches!(dispatch(machine, Event::OfferingBatch), Action::ShowBatch) {
-                    m.active = Some(outgoing_batch(peer, count, size));
+                    let mut batch = outgoing_batch(peer, count, size);
+                    if let Some(file) = self.files.get(self.sent) {
+                        batch["name"] = file.display_name().into();
+                    }
+                    m.active = Some(batch);
                 }
             }
             Some(Update::BatchApproved) => {
@@ -800,6 +833,7 @@ impl ExchangeIo<'_> {
             }
             Some(Update::Receiving(offer)) => {
                 if matches!(dispatch(machine, Event::IncomingFile), Action::ShowFile) {
+                    m.wire_id = Some(offer.id.clone());
                     self.wire_id = Some(offer.id);
                     m.active = Some(json!({"name":offer.name,"bytes":0,"size":offer.size,
                         "peer":peer,"index":self.received+1,"count":self.count,"incoming":true,"phase":"waiting"}));
@@ -818,7 +852,8 @@ impl ExchangeIo<'_> {
                 {
                     active["bytes"] = offset.into();
                     if offset > 0 {
-                        m.journal.record(Code::Resume, Metrics::active(active));
+                        let metrics = Metrics::active(active);
+                        m.journal.record(Code::Resume, metrics);
                     }
                     #[cfg(all(test, windows))]
                     eprintln!("stream offset={offset}");
@@ -914,7 +949,7 @@ impl ExchangeIo<'_> {
     fn show_outgoing_file(&self, m: &mut Model) {
         m.active = self.files.get(self.sent).map(|file| {
             json!({
-                "name":file.name,"size":file.size,"bytes":0,"peer":self.peer,
+                "name":file.display_name(),"size":file.size,"bytes":0,"peer":self.peer,
                 "incoming":false,"index":self.total-self.files.len()+self.sent+1,
                 "count":self.total,"phase":"waiting"
             })
@@ -927,8 +962,9 @@ impl ExchangeIo<'_> {
         machine: &mut StateMachine<Exchange>,
         offer: Offer,
         message: String,
-        count: usize,
+        ids: Vec<String>,
     ) -> Result<()> {
+        let count = ids.len();
         let policy = offer_policy(m, self.id);
         let action = dispatch(
             machine,
@@ -953,9 +989,34 @@ impl ExchangeIo<'_> {
                 self.received = 0;
                 self.count = count;
                 self.wire_id = None;
-                if new_operation {
-                    m.begin_operation();
+                // Match the original random wire IDs, never a peer name, path
+                // or receipt timestamp. A resumed file and its separately
+                // approved suffix still belong to the same gallery card.
+                let prior = m.queue.iter().position(|j| {
+                    j.target == self.id
+                        && j.request.is_none()
+                        && !j.expired()
+                        && !m.temporary
+                        && j.manifest
+                            .get(j.receipts.len()..)
+                            .is_some_and(|remaining| remaining.starts_with(&ids))
+                });
+                if let Some(i) = prior {
+                    let mut op = m.queue.remove(i).unwrap();
+                    op.problem = None;
+                    op.expires = None;
+                    op.closing = false;
+                    op.stage = "awaiting_files";
+                    m.current = op;
+                } else {
+                    if new_operation {
+                        m.begin_operation();
+                    }
+                    m.manifest = ids;
+                    m.total = count;
+                    m.size = offer.size;
                 }
+                m.wire_id = Some(offer.id.clone());
                 m.active = Some(
                     json!({"name":offer.name,"bytes":0,"size":offer.size,"peer":peer,
                     "index":(count == 1).then_some(1),"count":count,"incoming":true,"phase":"waiting"}),
@@ -993,9 +1054,26 @@ impl ExchangeIo<'_> {
     fn receipt(&mut self, m: &mut Model, name: &str) {
         self.received += 1;
         self.wire_id = None;
-        m.active = None;
+        if let Some(active) = &mut m.active {
+            active["bytes"] = 0.into();
+        }
         if self.received == self.count {
-            m.complete_transfer(name, self.peer, true, self.count);
+            if m.receipts.len() < m.total && m.manifest.len() == m.total {
+                let idle = crate::host::Operation {
+                    target: self.id.into(),
+                    ..crate::host::Operation::idle()
+                };
+                let mut op = std::mem::replace(&mut m.current, idle);
+                op.expires = Some(Instant::now() + Duration::from_secs(300));
+                op.wire_id = op.manifest.get(op.receipts.len()).cloned();
+                op.stage = "queued";
+                op.busy = true;
+                m.queue.push_back(op);
+                m.wake();
+            } else {
+                m.active = None;
+                m.complete_transfer(name, self.peer, true, m.total.max(self.count));
+            }
         }
     }
 
@@ -1041,20 +1119,39 @@ impl ExchangeIo<'_> {
                 Action::RetainRecovery
             )
         {
+            m.expires = Some(Instant::now() + Duration::from_secs(300));
             m.reconnect = Some(Reconnect {
                 id: self.id.into(),
                 retry: retry.expect("verified recovery token"),
                 files: self.files.split_off(self.sent),
                 attempts: self.attempts,
+                manual: false,
                 total: self.total,
             });
             return;
         }
         let mut incoming = false;
+        if interrupted && !m.temporary && m.active.as_ref().is_some_and(|a| a["incoming"] == true) {
+            m.problem = Some("await_reconnect".into());
+            m.expires = Some(Instant::now() + Duration::from_secs(300));
+            return;
+        }
+        if !matches!(
+            error.as_str(),
+            "cancelled" | "rejected" | "expired" | "idle_timeout"
+        ) && let Some(a) = m.active.clone()
+        {
+            m.retain_failure(&a, error_message(&error));
+        }
         if let Some(active) = m.active.take() {
             incoming = active["incoming"] == true;
+            let label = if m.total > 1 && m.receipts.is_empty() && error == "rejected" {
+                format!("/batch/{}", m.total)
+            } else {
+                active["name"].as_str().unwrap_or_default().to_string()
+            };
             m.history(
-                active["name"].as_str().unwrap_or_default(),
+                &label,
                 active["size"].as_u64().unwrap_or(0),
                 peer,
                 incoming,
@@ -1077,6 +1174,10 @@ impl ExchangeIo<'_> {
                     m.error = Some("peer_declined".into());
                 }
                 m.prompt = None;
+                if !m.receipts.is_empty() {
+                    let total = m.total;
+                    m.complete_transfer("", peer, incoming, total);
+                }
                 self.files.clear();
                 Event::Rejected(Instant::now())
             }
@@ -1196,7 +1297,7 @@ mod tests {
             assert!(!matches!(action, Action::RecordSent));
             project(&mut machine, &mut model, Ok(()));
             assert_eq!(model.active.as_ref().unwrap()["phase"], phase);
-            assert!(model.completion.is_none());
+            assert!(model.completions.is_empty());
         }
         assert!(matches!(
             dispatch(&mut machine, Event::SentNext { approved: false }),
@@ -1334,10 +1435,10 @@ mod tests {
             dispatch(&mut machine, Event::OutcomeUnknown { incoming });
             project(&mut machine, &mut model, Ok(()));
             assert_eq!(model.error.as_deref(), Some(message));
-            assert!(model.completion.is_none());
+            assert!(model.completions.is_empty());
             assert!(matches!(machine.state(), State::NeedsReview { .. }));
-            assert_eq!(model.snapshot()["transfer"]["stage"], "closing");
-            assert_eq!(model.snapshot()["transfer"]["canCancel"], false);
+            assert_eq!(model.stage, "closing");
+            assert!(model.snapshot()["tasks"].as_array().unwrap().is_empty());
         }
     }
 
@@ -1364,9 +1465,8 @@ mod tests {
         let view = model.snapshot();
         assert_eq!(view["error"], "receipt_warning");
         assert!(view["prompt"].is_null());
-        assert!(view["transfer"]["active"].is_null());
-        assert_eq!(view["transfer"]["stage"], "closing");
-        assert_eq!(view["transfer"]["canCancel"], false);
+        assert_eq!(model.stage, "closing");
+        assert!(view["tasks"].as_array().unwrap().is_empty());
     }
 
     #[test]

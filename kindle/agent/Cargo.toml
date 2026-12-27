@@ -1,7 +1,7 @@
 [package]
 license = "GPL-3.0-only"
 name = "mercury-agent"
-version = "1.1.14"
+version = "1.2.0"
 edition.workspace = true
 
 [dependencies]
@@ -11,9 +11,9 @@ serde_json = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 mercury-core = { path = "../../core" }
 libc = "0.2"
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "5b866618807c617c98dfb56dc5c9725080f942e3" }
-peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "5b866618807c617c98dfb56dc5c9725080f942e3" }
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "5b866618807c617c98dfb56dc5c9725080f942e3" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "8ff3aeec5f96934b8ba4d191a9e4bb93e43f060c" }
+peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "8ff3aeec5f96934b8ba4d191a9e4bb93e43f060c" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "8ff3aeec5f96934b8ba4d191a9e4bb93e43f060c" }
 rustix = { version = "1", features = ["fs", "net"] }
 statig = "0.4.1"
 tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }

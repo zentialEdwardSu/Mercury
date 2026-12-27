@@ -109,6 +109,8 @@ struct PendingRow {
     app: AppHandle,
     publication: Publication,
     committed: bool,
+    tree: bool,
+    directory: bool,
 }
 
 impl Drop for PendingRow {
@@ -116,8 +118,8 @@ impl Drop for PendingRow {
         if !self.committed
             && super::call(
                 &self.app,
-                "mediaDiscard",
-                json!({"uri":self.publication.uri}),
+                if self.tree {"folderDiscard"}else{"mediaDiscard"},
+                json!({"uri":self.publication.uri,"name":self.publication.name,"size":self.publication.size,"directory":self.directory}),
             )
             .is_ok()
         {
@@ -128,13 +130,17 @@ impl Drop for PendingRow {
 
 impl PendingPublication for PendingRow {
     fn commit(&mut self) -> Result<Publication, &'static str> {
-        super::call(
+        let result=super::call(
             &self.app,
-            "mediaCommit",
-            json!({"uri":self.publication.uri,"name":self.publication.name,"size":self.publication.size}),
-        )
-        .map_err(media_error)?;
+            if self.tree {"folderCommit"}else{"mediaCommit"},
+            json!({"uri":self.publication.uri,"name":self.publication.name,"size":self.publication.size,"directory":self.directory}),
+        ).map_err(media_error)?;
         self.committed = true;
+        if self.tree {
+            self.publication.uri = result["uri"].as_str().ok_or("io")?.to_owned();
+            self.publication.name = result["name"].as_str().ok_or("io")?.to_owned();
+            return Ok(self.publication.clone());
+        }
         // The system has published the file. A failed cleanup can be retried
         // on startup and must not change an acknowledged publication.
         let _ = release_row(&self.db, &self.publication.uri);
@@ -157,12 +163,27 @@ impl ReceiveDestination for MediaStore {
         if cancelled() {
             return Err("cancelled");
         }
-        let row = super::call(
-            &self.app,
-            "mediaReserve",
-            json!({"name":offer.name,"mimeType":mime(&offer.kind)}),
-        )
-        .map_err(media_error)?;
+        let tree = offer.kind.strip_prefix("tree:");
+        let directory = offer.name.ends_with('/');
+        let row = if let Some(key) = tree {
+            super::call(&self.app, "folderDestination", json!({})).map_err(media_error)?;
+            if cancelled() {
+                return Err("cancelled");
+            }
+            super::call(
+                &self.app,
+                "folderPrepare",
+                json!({"tree":key,"relative":offer.name,"size":offer.size,"directory":directory}),
+            )
+            .map_err(media_error)?
+        } else {
+            super::call(
+                &self.app,
+                "mediaReserve",
+                json!({"name":offer.name,"mimeType":mime(&offer.kind)}),
+            )
+            .map_err(media_error)?
+        };
         let uri = row["uri"].as_str().ok_or("io")?.to_owned();
         let pending = PendingRow {
             db: self.db.clone(),
@@ -173,24 +194,31 @@ impl ReceiveDestination for MediaStore {
                 uri,
             },
             committed: false,
+            tree: tree.is_some(),
+            directory,
         };
-        self.db
-            .write(|tx| {
-                tx.execute(
-                    "INSERT INTO pending_downloads VALUES(?)",
-                    [&pending.publication.uri],
-                )
-                .map(drop)
-            })
-            .map_err(io_error)?;
+        if tree.is_none() {
+            self.db
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO pending_downloads VALUES(?)",
+                        [&pending.publication.uri],
+                    )
+                    .map(drop)
+                })
+                .map_err(io_error)?;
+        }
         let name = &pending.publication.name;
-        let kindle = offer.kind != "file";
+        let kindle = tree.is_none() && offer.kind != "file";
         book::canonical(name, kindle)?;
         if kindle && book::kind(name)? != offer.kind {
             return Err("unsupported_file_type");
         }
         if cancelled() {
             return Err("cancelled");
+        }
+        if directory {
+            return Ok(Box::new(pending));
         }
         let uri = &pending.publication.uri;
         let mut output = open_content(&self.app, uri, true).map_err(io_error)?;

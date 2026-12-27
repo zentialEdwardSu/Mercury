@@ -211,6 +211,7 @@ impl Exchange {
             x.app.update(Update::BatchOffer {
                 summary,
                 names: files.iter().map(|o| o.name.clone()).collect(),
+                ids: files.iter().map(|o| o.id.clone()).collect(),
             });
             self.response = Some(call);
             self.expire_at(self.started + 60 * SECOND, "expired");
@@ -244,6 +245,7 @@ impl Exchange {
             files.pop_front();
         }
         self.started = Instant::now();
+        x.app.paused.send_replace([false; 2]);
         self.item = Some(offer.clone());
         self.resuming = part.is_some();
         self.part = part;
@@ -384,6 +386,15 @@ impl Exchange {
                 let id = self.batch_id.clone();
                 self.schedule(async move {
                     let manifest = manifest.map_err(|_| wire::BAD)?;
+                    if manifest.len()>batch::MAX_MANIFEST {return Err("too_large");}
+                    let mut offset=0;
+                    while manifest.len()-offset>12000 {
+                        let mut end=offset+12000;
+                        while !manifest.is_char_boundary(end) {end-=1;}
+                        rpc(&app.peer,json!({"v":3,"op":"batch.part","id":id,"offset":offset,"part":&manifest[offset..end]}),10).await?;
+                        offset=end;
+                    }
+                    let manifest=&manifest[offset..];
                     rpc(
                         &app.peer,
                         json!({"v":3,"op":"batch.offer","id":id,"manifest":manifest}),
@@ -398,8 +409,12 @@ impl Exchange {
                     unreachable!()
                 };
                 let (file, offer) = files.pop_front().expect("one authorized item");
+                app.paused.send_replace([false; 2]);
                 self.item = Some(offer.clone());
-                self.handle = Some(file);
+                self.handle = match file.open() {
+                    Ok(file) => Some(file),
+                    Err(e) => return self.fail(x, e),
+                };
                 self.bytes = 0;
                 self.file = file_flow::new();
                 self.file.handle(&F::Send { resume });

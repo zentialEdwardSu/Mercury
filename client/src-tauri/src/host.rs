@@ -34,6 +34,11 @@ use android::Storage;
 #[cfg(windows)]
 use desktop::Storage;
 
+#[path = "tasks.rs"]
+mod tasks;
+use tasks::{Live, Operation};
+#[path = "folders.rs"]
+mod folders;
 type Shared = Arc<Mutex<Model>>;
 
 /// One model and one authenticated peer runtime per application process.
@@ -133,7 +138,11 @@ impl Item {
     }
     fn missing(&self) -> bool {
         self.path.metadata().map_or(true, |m| {
-            !m.is_file() || m.len() != self.size || modified(&m) != self.modified
+            if self.name.ends_with('/') {
+                !m.is_dir() || modified(&m) != self.modified
+            } else {
+                !m.is_file() || m.len() != self.size || modified(&m) != self.modified
+            }
         })
     }
 }
@@ -151,6 +160,20 @@ struct Draft {
 fn valid(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 48 && !name.chars().any(mercury_core::book::invisible)
 }
+fn copyable(v: &Value) -> bool {
+    v["directory"] != true
+        && v["incoming"] == true
+        && v["status"] == "received"
+        && v["name"]
+            .as_str()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "txt" | "png" | "jpeg" | "jpg" | "bmp" | "gif" | "webp"
+                )
+            })
+}
 struct Model {
     journal: Journal,
     changed: tokio::sync::watch::Sender<()>,
@@ -159,7 +182,6 @@ struct Model {
     probe_lan: Option<peer_runtime::ConnectedPeer>,
     view_revision: u64,
     wake_blocking: Arc<Condvar>,
-    #[cfg(any(test, target_os = "android"))]
     root: PathBuf,
     db: SqliteStore,
     draft: Draft,
@@ -168,7 +190,14 @@ struct Model {
     history: Vec<Value>,
     #[cfg(windows)]
     open_after: bool,
-    stage: &'static str,
+    current: Operation,
+    jobs: BTreeMap<String, Operation>,
+    queue: std::collections::VecDeque<Operation>,
+    live: BTreeMap<String, Live>,
+    lan_peers: std::collections::BTreeSet<String>,
+    completions: Vec<Value>,
+    failures: Vec<Value>,
+    deferred: BTreeMap<String, Item>,
     last_seen: BTreeMap<String, std::time::Instant>,
     peers: Vec<Value>,
     stopping: bool,
@@ -180,20 +209,9 @@ struct Model {
     #[cfg(windows)]
     attention: Option<tauri::AppHandle>,
     restart: bool,
-    request: Option<(String, bool)>,
     recovery: mercury_core::Recovery,
-    reconnect: Option<worker::Reconnect>,
-    cancel: bool,
-    busy: bool,
-    closing: bool,
     #[cfg(target_os = "android")]
     wifi_issue: Option<String>,
-    operation_id: String,
-    prompt_generation: u64,
-    prompt: Option<Value>,
-    response: Option<String>,
-    active: Option<Value>,
-    completion: Option<Value>,
     error: Option<String>,
 }
 impl Model {
@@ -224,7 +242,6 @@ impl Model {
             view_changed: tokio::sync::watch::channel(0).0,
             view_revision: 0,
             wake_blocking: Arc::default(),
-            #[cfg(any(test, target_os = "android"))]
             root: root.into(),
             draft,
             history,
@@ -240,24 +257,20 @@ impl Model {
             attention: None,
             #[cfg(windows)]
             open_after: db.get("open_after")?.unwrap_or(false),
-            stage: "discovering",
+            current: Operation::idle(),
+            jobs: Default::default(),
+            queue: Default::default(),
+            live: Default::default(),
+            lan_peers: Default::default(),
+            completions: vec![],
+            failures: vec![],
+            deferred: BTreeMap::new(),
             last_seen: BTreeMap::new(),
             peers: vec![],
             restart: false,
-            request: None,
             recovery: mercury_core::Recovery::default(),
-            reconnect: None,
-            cancel: false,
-            busy: false,
-            closing: false,
             #[cfg(target_os = "android")]
             wifi_issue: None,
-            operation_id: id(),
-            prompt_generation: 0,
-            prompt: None,
-            response: None,
-            active: None,
-            completion: None,
             #[cfg(all(test, windows))]
             probe_lan: None,
             error: None,
@@ -310,17 +323,18 @@ impl Model {
                 .into(),
             );
         } else {
-            #[cfg(target_os = "android")]
-            if outbox::finish_cleanup(&self.db, &self.root, item).is_err() {
-                self.journal.note(Code::QueueFailed);
-                self.error = Some("sent_cleanup".into());
-            }
+            self.defer_cleanup(item.clone());
         }
         self.remember(receipt);
     }
     fn published(&mut self, p: mercury_core::Publication, peer: &str) {
+        let directory = self
+            .active
+            .as_ref()
+            .and_then(|a| a["name"].as_str())
+            .is_some_and(|name| name.ends_with('/'));
         self.append(json!({"id":id(),"time":millis(),"name":p.name,"size":p.size,
-            "peer":peer,"incoming":true,"status":"received","uri":p.uri,"deletable":true,"shareable":true}));
+            "peer":peer,"incoming":true,"status":"received","uri":p.uri,"folder":true,"directory":directory,"deletable":!directory,"shareable":!directory}));
     }
     fn mark_deleted(&mut self, target: &str) -> Result<()> {
         let item = self
@@ -336,6 +350,13 @@ impl Model {
         }
         item["deletable"] = false.into();
         item["status"] = "deleted".into();
+        for panel in &mut self.completions {
+            if let Some(files) = panel["files"].as_array_mut() {
+                files.retain(|v| v["id"] != target);
+            }
+        }
+        self.completions
+            .retain(|v| v["files"].as_array().is_some_and(|files| !files.is_empty()));
         Ok(())
     }
     fn complete_transfer(&mut self, name: &str, peer: &str, incoming: bool, count: usize) {
@@ -355,7 +376,11 @@ impl Model {
         } else {
             name.into()
         };
-        self.completion = Some(json!({"id":id(),"name":name,"peer":peer,"incoming":incoming}));
+        let files = std::mem::take(&mut self.receipts);
+        let receipt = json!({"id":id(),"name":name,"peer":peer,"incoming":incoming,"files":files,"total":count});
+        self.completions.push(receipt);
+        self.total = 0;
+        self.size = 0;
     }
     fn append(&mut self, value: Value) {
         if persistence::append(&self.db, &value, None).is_err() {
@@ -381,7 +406,32 @@ impl Model {
             .unwrap_or_default();
         metrics.size = value["size"].as_u64();
         self.journal.record(code, metrics);
+        if matches!(value["status"].as_str(), Some("sent" | "received")) {
+            self.receipts.push(
+                json!({"id":value["id"],"name":value["name"],"size":value["size"],
+            "peer":value["peer"],"incoming":value["incoming"],"folder":value["folder"]==true,
+            "copyable":copyable(&value)}),
+            );
+        }
         self.history.insert(0, value);
+    }
+    fn retain_failure(&mut self, active: &Value, message: &str) {
+        if self.cancel || self.stopping || active["name"].as_str().is_none_or(str::is_empty) {
+            return;
+        }
+        let mut row = self.current.task();
+        if row["active"].is_null() {
+            row["active"] = active.clone();
+        }
+        row["active"]["phase"] = "failed".into();
+        row["canResume"] = false.into();
+        row["canPause"] = false.into();
+        row["canCancel"] = true.into();
+        row["canRetry"] = false.into();
+        row["error"] = message.into();
+        row["stage"] = "failed".into();
+        self.failures.retain(|f| f["id"] != row["id"]);
+        self.failures.push(row);
     }
     fn snapshot(&mut self) -> Value {
         // Order replies by the point where the host reads the model. IPC
@@ -391,13 +441,14 @@ impl Model {
             .draft
             .files
             .iter()
-            .map(|f| json!({"id":f.id,"name":f.name,"size":f.size,"missing":f.missing()}))
+            .map(|f| json!({"id":f.id,"name":f.display_name(),"size":f.size,"missing":f.missing()}))
             .collect();
         let history: Vec<_> = self
             .history
             .iter()
             .cloned()
             .map(|mut v| {
+                v["copyable"] = copyable(&v).into();
                 if let Some(m) = v.as_object_mut() {
                     m.remove("storedPath");
                     m.remove("stamp");
@@ -406,22 +457,19 @@ impl Model {
                 v
             })
             .collect();
-        // Only one view of the exchange is valid at a time. A saved item in
-        // the history is not a receipt for a batch that is still running.
-        let transfer = if self.busy {
-            json!({"kind":"running","id":self.operation_id,"stage":self.stage,
-                "active":self.active.as_ref().filter(|_| !self.closing),"canCancel":self.can_cancel()})
-        } else if let Some(receipt) = &self.completion {
-            json!({"kind":"completed","completion":receipt})
-        } else {
-            json!({"kind":"idle"})
-        };
-        json!({"revision":self.view_revision,"transfer":transfer,"android":cfg!(target_os="android"),
+        let tasks: Vec<_> = self
+            .operations()
+            .filter(|o| o.busy && !o.closing)
+            .map(Operation::task)
+            .chain(self.failures.iter().cloned())
+            .collect();
+        json!({"revision":self.view_revision,"tasks":tasks,"completions":self.completions,"android":cfg!(target_os="android"),
             "name":self.draft.name,"files":files,"peers":self.peers,"history":history,
-            "prompt":self.prompt,"error":self.error})
+            "prompt":self.pending_prompt(),"error":self.error})
     }
 
     fn notify_view(&mut self) {
+        self.collect_payloads();
         self.view_revision += 1;
         self.view_changed.send_replace(self.view_revision);
     }
@@ -437,7 +485,6 @@ impl Model {
         self.operation_id = id();
         self.busy = true;
         self.closing = false;
-        self.completion = None;
         self.error = None;
     }
     fn can_cancel(&self) -> bool {
@@ -521,11 +568,8 @@ impl Model {
         if paths.is_empty() {
             return Ok(());
         }
-        let items = paths
-            .into_iter()
-            .map(Item::new)
-            .collect::<Result<Vec<_>>>()
-            .inspect_err(|_| self.journal.note(Code::ImportFailed))?;
+        let items =
+            folders::expand(paths).inspect_err(|_| self.journal.note(Code::ImportFailed))?;
         self.draft(|d| {
             for item in items {
                 if let Some(old) = d.files.iter_mut().find(|old| old.path == item.path) {
@@ -536,9 +580,6 @@ impl Model {
             }
         })?;
         self.journal.queue(self.draft.files.len());
-        if !self.busy {
-            self.completion = None;
-        }
         Ok(())
     }
     fn remove(&mut self, target: &str) -> Result<()> {
@@ -547,14 +588,19 @@ impl Model {
             if let Some(file) = self.draft.files.iter().find(|f| f.id == target).cloned() {
                 persistence::withdraw(&self.db, target).map_err(err)?;
                 self.draft.files.retain(|f| f.id != target);
-                if outbox::finish_cleanup(&self.db, &self.root, &file).is_err() {
-                    self.error = Some("cleanup_pending".into());
-                }
+                self.defer_cleanup(file);
             }
             Ok(())
         }
         #[cfg(windows)]
-        self.draft(|d| d.files.retain(|f| f.id != target))
+        {
+            let removed = self.draft.files.iter().find(|f| f.id == target).cloned();
+            self.draft(|d| d.files.retain(|f| f.id != target))?;
+            if let Some(item) = removed {
+                self.defer_cleanup(item);
+            }
+            Ok(())
+        }
     }
     fn act(&mut self, action: &str, data: Value, runtime: &PeerRuntime) -> Result<()> {
         let target = data["id"].as_str().unwrap_or("");
@@ -563,27 +609,32 @@ impl Model {
             "snapshot" => {}
             "foreground" => self.set_foreground(value),
             #[cfg(windows)]
-            "openFolder" | "deleteReceived" => {
-                self.received_action(target, action == "deleteReceived")?
+            "openFolder" | "deleteReceived" | "openReceived" | "copyReceived" => {
+                self.received_action(target, action)?
             }
             "dismiss" => self.error = None,
-            "dismissCompletion" => {
-                if !self.busy && self.completion.as_ref().is_some_and(|c| c["id"] == target) {
-                    self.completion = None;
-                }
-            }
-            "cancel" => {
-                if !self.can_cancel() || target != self.operation_id {
-                    return Ok(());
-                }
-                self.journal.note(Code::Cancel);
-                self.cancel = true;
-                self.prompt = None;
-                self.response = Some("no".into());
-                self.request = None;
+            "dismissCompletion" => self.completions.retain(|v| v["id"] != target),
+            "pause" | "resume" | "retry" | "cancel" => self.task_action(action, target)?,
+            "endSession" => {
+                let live = self
+                    .live
+                    .get_mut(target)
+                    .filter(|l| l.temporary)
+                    .ok_or("request_invalid")?;
+                live.end = true;
                 self.wake();
             }
             "respond" => {
+                if let Some(job) = self
+                    .jobs
+                    .values_mut()
+                    .find(|job| job.prompt.as_ref().is_some_and(|p| p["id"] == target))
+                {
+                    job.prompt = None;
+                    job.response = Some(data["value"].as_str().unwrap_or("no").into());
+                    self.wake();
+                    return Ok(());
+                }
                 if self.prompt.as_ref().is_none_or(|p| p["id"] != target) {
                     return Err("request_invalid".into());
                 }
@@ -602,12 +653,23 @@ impl Model {
             "clear" => {
                 persistence::clear(&self.db).map_err(err)?;
                 self.history.clear();
+                self.completions.clear();
             }
             "refresh" => {
                 self.restart = true;
                 self.wake();
             }
-            _ if self.installing || self.busy || self.prompt.is_some() => return Err("busy".into()),
+            _ if self.installing => return Err("busy".into()),
+            "addContent" => self.add_content(&data)?,
+            "pair" | "send" | "invite" => {
+                self.reserve(target, action == "send", action == "invite")?
+            }
+            "forget"
+                if self.live.contains_key(target)
+                    || self.operations().any(|o| o.busy && o.target == target) =>
+            {
+                return Err("busy".into());
+            }
             "rename" => {
                 let name = data["name"].as_str().unwrap_or("").trim();
                 if !valid(name) {
@@ -622,40 +684,6 @@ impl Model {
             "remove" => {
                 self.remove(target)?;
                 self.journal.queue(self.draft.files.len());
-            }
-            "pair" | "send" => {
-                let sending = action == "send";
-                if self
-                    .peers
-                    .iter()
-                    .any(|p| p["id"] == target && p["forgetPending"] == true)
-                {
-                    return Err("forget_pending".into());
-                }
-                if !self
-                    .peers
-                    .iter()
-                    .any(|p| p["id"] == target && p["paired"] == sending && p["online"] == true)
-                {
-                    self.journal.note(Code::Offline);
-                    return Err("select_online".into());
-                }
-                if sending {
-                    if self.draft.files.is_empty() {
-                        return Err("select_files".into());
-                    }
-                    if let Some(file) = self.draft.files.iter().find(|f| f.missing()) {
-                        self.journal.note(Code::SourceMissing);
-                        return Err(format!("reselect:{}", file.name));
-                    }
-                }
-                self.stage = "discovering";
-                self.request = Some((target.into(), sending));
-                self.begin_operation();
-                self.journal
-                    .note(if sending { Code::Send } else { Code::Pair });
-                self.cancel = false;
-                self.wake();
             }
             "auto" | "forget" => {
                 let mut pin = [0u8; 32];
@@ -702,9 +730,9 @@ mod view_tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = PeerRuntime::open(dir.path().join("peer")).unwrap();
         let mut model = Model::load(dir.path()).unwrap();
-        assert_eq!(model.snapshot()["transfer"], json!({"kind":"idle"}));
+        assert_eq!(model.snapshot()["tasks"], json!([]));
         model.begin_operation();
-        let running = model.snapshot()["transfer"].clone();
+        let running = model.snapshot()["tasks"][0].clone();
         assert_eq!(running["kind"], "running");
         assert_eq!(running["id"], model.operation_id);
         assert_eq!(running["canCancel"], true);
@@ -725,46 +753,41 @@ mod view_tests {
                 .is_err()
         );
         assert_eq!(model.response.as_deref(), Some("no"));
-        assert_eq!(model.snapshot()["transfer"]["canCancel"], false);
+        assert_eq!(model.snapshot()["tasks"][0]["canCancel"], false);
 
         // The final publication can win a cancellation race. The receipt is
         // exposed when the exchange finishes, independently of a log warning.
         model.complete_transfer("old", "pc", true, 1);
         let in_flight = model.snapshot();
-        assert!(in_flight["transfer"].get("completion").is_none());
+        assert!(in_flight["completions"].as_array().unwrap().len() == 1);
         model.busy = false;
         model.error = Some("history_failed".into());
-        let old = model.snapshot()["transfer"]["completion"].clone();
+        let old = model.snapshot()["completions"][0].clone();
         assert_eq!(old["name"], "old");
         model.complete_transfer("new", "pc", true, 1);
         model
             .act("dismissCompletion", json!({"id":old["id"]}), &runtime)
             .unwrap();
-        let current = model.snapshot()["transfer"].clone();
-        assert_eq!(current["kind"], "completed");
-        assert_eq!(current["completion"]["name"], "new");
+        let current = model.snapshot()["completions"][0].clone();
+        assert_eq!(current["name"], "new");
         model
-            .act(
-                "dismissCompletion",
-                json!({"id":current["completion"]["id"]}),
-                &runtime,
-            )
+            .act("dismissCompletion", json!({"id":current["id"]}), &runtime)
             .unwrap();
-        assert_eq!(model.snapshot()["transfer"], json!({"kind":"idle"}));
+        assert_eq!(model.snapshot()["tasks"], json!([]));
         assert!(model.error.is_some());
     }
 
     #[test]
-    fn only_a_successful_new_selection_replaces_the_receipt() {
+    fn a_new_selection_preserves_the_gallery() {
         let dir = tempfile::tempdir().unwrap();
         let mut model = Model::load(dir.path()).unwrap();
         model.complete_transfer("book", "pc", false, 1);
         model.add(vec![]).unwrap();
         let path = dir.path().join("next.txt");
         assert!(model.add(vec![path.clone()]).is_err());
-        assert_eq!(model.snapshot()["transfer"]["kind"], "completed");
+        assert_eq!(model.snapshot()["completions"][0]["name"], "book");
         fs::write(&path, "data").unwrap();
         model.add(vec![path]).unwrap();
-        assert_eq!(model.snapshot()["transfer"]["kind"], "idle");
+        assert_eq!(model.snapshot()["completions"][0]["name"], "book");
     }
 }

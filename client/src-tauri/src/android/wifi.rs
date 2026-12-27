@@ -40,7 +40,7 @@ pub(super) fn authorize(
 ) -> bool {
     let operation = {
         let mut m = ui.lock().unwrap();
-        if !m.can_cancel() || attempt.check().is_err() {
+        if !m.allow_direct() || attempt.check().is_err() {
             return false;
         }
         m.journal.detail(
@@ -58,7 +58,7 @@ pub(super) fn authorize(
     };
     let result = check(app, ui, attempt);
     let mut m = ui.lock().unwrap();
-    if operation != m.operation_id || !m.can_cancel() {
+    if operation != m.operation_id || !m.allow_direct() {
         return false;
     }
     if let Err(reason) = result {

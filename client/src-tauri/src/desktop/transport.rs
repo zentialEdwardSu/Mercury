@@ -69,8 +69,17 @@ impl Transport {
             lan.as_ref(),
             move || radio.ble(),
             move |role, until| {
+                // The physical-device test can observe both discovery media
+                // without ever authorizing a Wi-Fi Direct handoff.
+                #[cfg(test)]
+                if std::env::var_os("MERCURY_PROBE_KEEP_WIFI").is_some() {
+                    return Err(Error::Cancelled);
+                }
                 {
                     let mut model = u.lock().unwrap();
+                    if !model.allow_direct() {
+                        return Err(Error::Cancelled);
+                    }
                     model.journal.note(crate::host::Code::Handoff);
                     model.set_stage("preparing_direct");
                 }
@@ -129,21 +138,41 @@ impl Transport {
                 })
             })
             .await;
-        drop(stop_monitor);
-        if let Some(monitor) = monitor {
-            let _ = monitor.await;
-        }
         let station = station.lock().unwrap().take();
-        let station_cleanup = station.map_or(Ok(()), |station| {
-            let outcome = station.finish(platform, state, round.established, round.cleanup_ok);
-            if matches!(outcome, Ok("restored")) {
-                ui.lock().unwrap().journal.note(crate::host::Code::Restored);
+        let platform = platform.clone();
+        let state = state.clone();
+        let ui = ui.clone();
+        let established = round.established;
+        let executor = tokio::runtime::Handle::current();
+        // Discovery owns only the picker. Keep the LAN loss subscription
+        // with the selected route until link shutdown finishes.
+        let monitor = if round.handoff.is_some() {
+            Some((stop_monitor, monitor))
+        } else {
+            drop(stop_monitor);
+            if let Some(monitor) = monitor {
+                let _ = monitor.await;
             }
-            outcome.map(|_| ()).map_err(err)
+            None
+        };
+        round.hand_off(move |ok| {
+            if let Some((stop, task)) = monitor {
+                drop(stop);
+                if let Some(task) = task {
+                    let _ = executor.block_on(task);
+                }
+            }
+            let station_cleanup = station.map_or(Ok(()), |station| {
+                let outcome = station.finish(&platform, &state, established, ok);
+                if matches!(outcome, Ok("restored")) {
+                    ui.lock().unwrap().journal.note(crate::host::Code::Restored);
+                }
+                outcome.map(|_| ()).map_err(err)
+            });
+            let lan_cleanup = lan.map_or(Ok(()), |l| l.lease.close().map_err(err));
+            station_cleanup.and(lan_cleanup)
         });
-        let lan_cleanup = lan.map_or(Ok(()), |l| l.lease.close().map_err(err));
-        round.cleanup_ok &= station_cleanup.is_ok() && lan_cleanup.is_ok();
-        station_cleanup.and(lan_cleanup).and(result)
+        result
     }
 }
 

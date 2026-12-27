@@ -136,6 +136,9 @@ class MercuryPlugin(private val activity: Activity) : Plugin(activity) {
                     "deviceName" -> JSObject().put("name",
                         Settings.Global.getString(context.contentResolver, "device_name") ?: Build.MODEL)
                     "claimShares" -> withContext(Dispatchers.Main) { claimShares() }
+                    "folderPick", "folderDestination", "folderPrepare", "folderCommit", "folderDiscard" ->
+                        FolderTransfer.execute(activity, action, data)
+                    "receivedAction" -> storage.receivedAction(activity, data)
                     "preferences" -> withContext(Dispatchers.Main) { preferences(data.getString("operation")) }
                     else -> storage.execute(action, data)
                 })
