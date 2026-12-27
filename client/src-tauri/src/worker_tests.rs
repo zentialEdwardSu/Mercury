@@ -9,6 +9,60 @@ fn sending(ui: &Shared, id: &str) -> Intent {
 }
 
 #[test]
+fn paired_name_ignores_missing_invalid_and_short_ble_names_and_preserves_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let mut m = Model::load_named(root.path(), "PC".into()).unwrap();
+    let id = hex::encode([3u8; 32]);
+    m.update_pref(&id, |p| {
+        p.platform = "android".into();
+        p.automatic = true;
+    })
+    .unwrap();
+    let full = "我的手机 Pro";
+    assert_eq!(remember_name(&mut m, &id, Some(full), true), Some(full));
+    let changes = m.db.read(|db| Ok(db.total_changes())).unwrap();
+    for (name, lan) in [
+        (None, true),
+        (Some("  "), true),
+        (Some("bad\u{202e}name"), true),
+        (Some("我的手机"), false),
+        (Some(full), true),
+    ] {
+        remember_name(&mut m, &id, name, lan);
+    }
+    assert_eq!(m.db.read(|db| Ok(db.total_changes())).unwrap(), changes);
+    assert_eq!(m.preferences[&id].broadcast, full);
+
+    // A complete LAN announcement can intentionally shorten the name.
+    remember_name(&mut m, &id, Some("我的手机"), true);
+    drop(m);
+    let restored = Model::load_named(root.path(), "PC".into()).unwrap();
+    let pref = &restored.preferences[&id];
+    assert_eq!(pref.broadcast, "我的手机");
+    assert_eq!(pref.platform, "android");
+    assert!(pref.automatic);
+}
+
+#[test]
+fn failed_name_write_keeps_the_last_commit_and_retries_on_rediscovery() {
+    let root = tempfile::tempdir().unwrap();
+    let mut m = Model::load_named(root.path(), "PC".into()).unwrap();
+    let id = hex::encode([4u8; 32]);
+    remember_name(&mut m, &id, Some("Phone"), false);
+    m.db.read(|db| db.execute_batch("PRAGMA query_only=ON"))
+        .unwrap();
+    assert_eq!(
+        remember_name(&mut m, &id, Some("Phone Pro"), true),
+        Some("Phone Pro")
+    );
+    assert_eq!(m.preferences[&id].broadcast, "Phone");
+    m.db.read(|db| db.execute_batch("PRAGMA query_only=OFF"))
+        .unwrap();
+    remember_name(&mut m, &id, Some("Phone Pro"), true);
+    assert_eq!(m.preferences[&id].broadcast, "Phone Pro");
+}
+
+#[test]
 fn batch_prompt_lists_only_the_first_four_names() {
     assert_eq!(preview(&["a".into(), "b".into()]), "a\nb");
     let names = (1..=6).map(|n| n.to_string()).collect::<Vec<_>>();

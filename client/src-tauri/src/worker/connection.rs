@@ -1,7 +1,7 @@
 use super::{
     Config, D1Authentication, Device, DiscoveryEvent, DiscoveryOptions, Duration, Error, Inbox,
     Instant, Intent, PeerSdk, Preflight, Result, Round, Session, cancelled, err, exchange, json,
-    key, question, rows, wait_until,
+    key, question, remember_name, rows, wait_until,
 };
 use crate::host::Code;
 use peer_runtime::{Connection, Discovery, PathKind};
@@ -570,6 +570,15 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
     {
         return Event::Finished(Err("identity_changed".into()));
     }
+    // Pairing commits the SDK pin before the application session can open.
+    if !m.forget.pending(pin) {
+        remember_name(
+            &mut m,
+            &hex::encode(pin),
+            device.display_name(),
+            device.has_lan(),
+        );
+    }
     if m.prompt.take().is_some() {
         m.notify_view();
     }
@@ -637,20 +646,14 @@ fn ready_session(
     let id = hex::encode(link.info().peer_id);
     let mut m = round.ui.lock().unwrap();
     m.journal.note(Code::Ready);
-    let pref = m.preferences.entry(id.clone()).or_default();
-    pref.platform = session.remote().into();
-    if let Some(name) = device
-        .display_name()
-        .filter(|name| device.has_lan() || !pref.broadcast.starts_with(name))
-    {
-        pref.broadcast = name.into();
-    }
+    m.update_pref(&id, |pref| pref.platform = session.remote().into())
+        .map_err(err)?;
+    let pref = &m.preferences[&id];
     let peer = if pref.broadcast.is_empty() {
         pref.platform.clone()
     } else {
         pref.broadcast.clone()
     };
-    m.persist_pref(&id)?;
     rows(&mut m, round.runtime, &BTreeMap::new());
     if let Some(p) = m
         .peers

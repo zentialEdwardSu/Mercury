@@ -127,7 +127,31 @@ fn key(d: &Device) -> String {
 }
 const RECENT: Duration = Duration::from_secs(9);
 
-fn rows(
+// Discovery names are display metadata only. Callers must already have a pinned ID.
+fn remember_name<'a>(
+    m: &mut Model,
+    id: &str,
+    advertised: Option<&'a str>,
+    lan: bool,
+) -> Option<&'a str> {
+    let name = advertised.filter(|name| super::valid(name))?;
+    if let Some(pref) = m.preferences.get(id) {
+        if pref.broadcast == name {
+            return Some(name);
+        }
+        // A BLE advertisement may only have room for the start of the LAN name.
+        if !lan && pref.broadcast.starts_with(name) {
+            return None;
+        }
+    }
+    if let Err(error) = m.update_pref(id, |pref| pref.broadcast = name.into()) {
+        m.journal
+            .capture(super::Code::PeerNameSaveFailed, "devices.broadcast", &error);
+    }
+    Some(name)
+}
+
+pub(super) fn rows(
     m: &mut Model,
     runtime: &PeerRuntime,
     observed: &BTreeMap<(u64, u64), Device>,
@@ -163,29 +187,27 @@ fn rows(
     }
     for d in observed.values() {
         let id = key(d);
-        let paired = peers.contains_key(&id);
-        if paired {
+        if let D1Authentication::Resume(pin) = d.authentication()
+            && let Some(peer) = peers.get_mut(&id)
+        {
             expiry.remove(&id);
             m.last_seen.insert(id.clone(), now);
+            peer["online"] = true.into();
+            if !m.forget.pending(pin)
+                && let Some(name) = remember_name(m, &id, d.display_name(), d.has_lan())
+            {
+                peer["name"] = name.into();
+            }
+        } else if m.foreground && matches!(d.authentication(), D1Authentication::Pair) {
+            let name = d
+                .display_name()
+                .filter(|name| super::valid(name))
+                .unwrap_or_default();
+            peers.insert(
+                id.clone(),
+                json!({"id":id,"name":name,"online":true,"paired":false,"auto":false,"forgetPending":false}),
+            );
         }
-        if !paired && (!m.foreground || !matches!(d.authentication(), D1Authentication::Pair)) {
-            continue;
-        }
-        let fallback = peers
-            .get(&id)
-            .and_then(|v| v["name"].as_str())
-            .unwrap_or_default();
-        let name = d
-            .display_name()
-            .filter(|n| d.has_lan() || !fallback.starts_with(n))
-            .unwrap_or(fallback)
-            .to_owned();
-        let pending = peers.get(&id).is_some_and(|p| p["forgetPending"] == true);
-        let auto = !pending && m.preferences.get(&id).is_some_and(|p| p.automatic);
-        peers.insert(
-            id.clone(),
-            json!({"id":id,"name":name,"online":true,"paired":paired,"auto":auto,"forgetPending":pending}),
-        );
     }
     let peers: Vec<_> = peers.into_values().collect();
     if recovered || m.peers != peers {

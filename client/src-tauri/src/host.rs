@@ -263,8 +263,15 @@ impl Model {
             error: None,
         })
     }
-    fn persist_pref(&self, id: &str) -> Result<()> {
-        self.db.put_device(id, &self.preferences[id]).map_err(err)
+    fn update_pref(&mut self, id: &str, edit: impl FnOnce(&mut Preference)) -> io::Result<()> {
+        let current = self.preferences.get(id);
+        let mut next = current.cloned().unwrap_or_default();
+        edit(&mut next);
+        if current != Some(&next) {
+            self.db.put_device(id, &next)?;
+            self.preferences.insert(id.into(), next);
+        }
+        Ok(())
     }
     fn draft(&mut self, change: impl FnOnce(&mut Draft)) -> Result<()> {
         let mut draft = self.draft.clone();
@@ -670,12 +677,8 @@ impl Model {
                     if self.forget.pending(pin) {
                         return Err("forget_pending".into());
                     }
-                    let before = self.preferences.clone();
-                    self.preferences.entry(target.into()).or_default().automatic = value;
-                    if let Err(e) = self.persist_pref(target) {
-                        self.preferences = before;
-                        return Err(e);
-                    }
+                    self.update_pref(target, |pref| pref.automatic = value)
+                        .map_err(err)?;
                     for p in &mut self.peers {
                         if p["id"] == target {
                             p["auto"] = value.into()

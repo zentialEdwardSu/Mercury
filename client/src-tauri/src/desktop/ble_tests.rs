@@ -4,6 +4,7 @@ use peer_platform::{
     BleCandidate, BleEvent, BleGeneration, BleLinkId, BleRole, CandidateId, D1Hint,
 };
 use std::{
+    collections::BTreeMap,
     io,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -11,6 +12,7 @@ use std::{
 
 #[derive(Default)]
 struct Radio {
+    phone: Option<Arc<Radio>>,
     scan: Mutex<Option<BleGeneration>>,
     advertisement: Mutex<Option<(D1Hint, String)>>,
     stops: AtomicUsize,
@@ -41,29 +43,41 @@ impl BleDriver for Radio {
         Ok(())
     }
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
+        let remote = if let Some(phone) = &self.phone {
+            let Some(remote) = phone.advertisement.lock().unwrap().clone() else {
+                std::thread::sleep(timeout);
+                return Ok(None);
+            };
+            Some(remote)
+        } else {
+            None
+        };
         let Some(generation) = self.scan.lock().unwrap().take() else {
             std::thread::sleep(timeout);
             return Ok(None);
         };
         // A nearby phone in its own discovery round.
-        let mut hint = self
-            .advertisement
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .0
-            .bytes();
-        hint[1] = D1Hint::connectable_flags(true, true);
-        hint[2] ^= 1;
+        let (hint, name) = remote.unwrap_or_else(|| {
+            let mut hint = self
+                .advertisement
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .0
+                .bytes();
+            hint[1] = D1Hint::connectable_flags(true, true);
+            hint[2] ^= 1;
+            (D1Hint::decode(hint).unwrap(), "Phone".into())
+        });
         Ok(Some(BleEvent::CandidateFound {
             generation,
             candidate: BleCandidate {
                 id: CandidateId(7),
                 rssi: Some(-50),
                 connectable: Some(true),
-                service_data: Some(hint.to_vec()),
-                manufacturer_data: Some(b"Phone".to_vec()),
+                service_data: Some(hint.bytes().to_vec()),
+                manufacturer_data: Some(name.into_bytes()),
             },
         }))
     }
@@ -133,6 +147,16 @@ async fn discover_without_wifi(fail_first: bool) {
     let device = picker.next().await.unwrap();
     assert!(device.has_ble() && !device.has_lan());
     assert_eq!(device.display_name(), Some("Phone"));
+    {
+        let mut model = ui.lock().unwrap();
+        worker::rows(
+            &mut model,
+            &runtime,
+            &BTreeMap::from([(device.id(), device)]),
+        );
+        assert!(model.preferences.is_empty());
+        assert_eq!(model.peers[0]["paired"], false);
+    }
     let (hint, name) = radio.advertisement.lock().unwrap().clone().unwrap();
     assert!(hint.can_pair() && hint.can_accept() && hint.is_p2p());
     assert_eq!(name, "PC");
@@ -156,4 +180,71 @@ async fn transient_radio_failure_reopens_ble_without_lan() {
     tokio::time::timeout(Duration::from_secs(6), discover_without_wifi(true))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn paired_phone_name_survives_discovery_loss_and_restart_without_a_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let pc = PeerRuntime::open(root.join("pc")).unwrap();
+    let phone = PeerRuntime::open(root.join("phone")).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let mut host = phone.host_quic(local).await.unwrap();
+    let invitation = host.open_invitation().unwrap();
+    let _client = pc
+        .client()
+        .pair(host.local_addr(), invitation.code())
+        .await
+        .unwrap();
+    let _server = host.accept().await.unwrap();
+    let provisioner = phone
+        .arm_ble_provisioning(local, pc.peer_id())
+        .await
+        .unwrap();
+    let endpoint = provisioner.local_addr().unwrap();
+    let client = pc.client();
+    tokio::try_join!(
+        provisioner.provision(),
+        client.provision_ble_psk(endpoint, phone.peer_id())
+    )
+    .unwrap();
+    let route = || peer_runtime::bootstrap::ConnectionRoute::WifiDirect(network::discovery_only());
+    let options = DiscoveryOptions {
+        ble: true,
+        udp: false,
+    };
+    let radio = Arc::new(Radio::default());
+    let mut advertiser = PeerSdk::new(phone.clone(), radio.clone(), route())
+        .with_device_name("Phone")
+        .unwrap();
+    let _advertising = advertiser.discover_with_options(options).await.unwrap();
+    let receiver = Arc::new(Radio {
+        phone: Some(radio),
+        ..Radio::default()
+    });
+    let mut sdk = PeerSdk::new(pc.clone(), receiver, route());
+    let mut picker = sdk.discover_with_options(options).await.unwrap();
+    let device = tokio::time::timeout(Duration::from_secs(6), picker.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(device.possible_peer(), Some(phone.peer_id()));
+    sdk.stop_discovery().await.unwrap();
+    advertiser.stop_discovery().await.unwrap();
+
+    let mut model = Model::load(root).unwrap();
+    let observed = BTreeMap::from([(device.id(), device)]);
+    worker::rows(&mut model, &pc, &observed);
+    assert_eq!(model.peers[0]["online"], true);
+    assert_eq!(model.peers[0]["name"], "Phone");
+    model.last_seen.clear();
+    worker::rows(&mut model, &pc, &BTreeMap::new());
+    assert_eq!(model.peers[0]["online"], false);
+    assert_eq!(model.peers[0]["name"], "Phone");
+    drop(model);
+
+    let mut restored = Model::load(root).unwrap();
+    worker::rows(&mut restored, &pc, &BTreeMap::new());
+    assert_eq!(restored.peers[0]["name"], "Phone");
+    assert_eq!(restored.peers[0]["auto"], false);
 }

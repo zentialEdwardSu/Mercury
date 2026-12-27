@@ -79,6 +79,7 @@ events! {
     DirectCheckFailed => "error", "Wi-Fi Direct check failed";
     DirectSetupFailed => "error", "Wi-Fi Direct setup failed";
     DiscoveryFailed => "error", "Device discovery failed";
+    PeerNameSaveFailed => "warning", "Could not save the paired device name";
     HandshakeFailed => "error", "Mercury protocol handshake failed";
     TransferError => "error", "Transfer error";
     CleanupFailed => "error", "Connection cleanup failed";
