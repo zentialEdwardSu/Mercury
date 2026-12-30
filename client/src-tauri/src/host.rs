@@ -580,12 +580,14 @@ impl Model {
         self.notify_view();
     }
     #[cfg(windows)]
-    fn add(&mut self, paths: Vec<PathBuf>) -> Result<()> {
-        if paths.is_empty() {
+    fn can_drop(&self) -> bool {
+        !self.stopping && !self.installing && self.pending_prompt().is_none()
+    }
+    #[cfg(windows)]
+    fn add_items(&mut self, items: Vec<Item>) -> Result<()> {
+        if items.is_empty() {
             return Ok(());
         }
-        let items =
-            folders::expand(paths).inspect_err(|_| self.journal.note(Code::ImportFailed))?;
         self.draft(|d| {
             for item in items {
                 if let Some(old) = d.files.iter_mut().find(|old| old.path == item.path) {
@@ -597,6 +599,39 @@ impl Model {
         })?;
         self.journal.queue(self.draft.files.len());
         Ok(())
+    }
+    #[cfg(windows)]
+    fn add(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let items =
+            folders::expand(paths).inspect_err(|_| self.journal.note(Code::ImportFailed))?;
+        self.add_items(items)
+    }
+    #[cfg(windows)]
+    fn drop_paths(ui: &Shared, paths: Vec<PathBuf>) {
+        if paths.is_empty() || !ui.lock().unwrap().can_drop() {
+            return;
+        }
+        let expanded = folders::expand(paths);
+        let mut model = ui.lock().unwrap();
+        if !model.can_drop() {
+            return;
+        }
+        model.error = None;
+        match expanded {
+            Ok(items) => {
+                if let Err(error) = model.add_items(items) {
+                    model.error = Some(error);
+                }
+            }
+            Err(error) => {
+                model.journal.note(Code::ImportFailed);
+                model.error = Some(error);
+            }
+        }
+        model.notify_view();
     }
     fn remove(&mut self, target: &str) -> Result<()> {
         #[cfg(target_os = "android")]
@@ -701,8 +736,6 @@ impl Model {
                 self.restart = true;
                 self.wake();
             }
-            #[cfg(windows)]
-            "add" => self.add(serde_json::from_value(data["paths"].clone()).map_err(err)?)?,
             "remove" => {
                 self.remove(target)?;
                 self.journal.queue(self.draft.files.len());
@@ -811,5 +844,48 @@ mod view_tests {
         fs::write(&path, "data").unwrap();
         model.add(vec![path]).unwrap();
         assert_eq!(model.snapshot()["completions"][0]["name"], "book");
+    }
+
+    #[test]
+    fn windows_drop_is_native_only_and_never_accepts_webview_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = PeerRuntime::open(dir.path().join("peer")).unwrap();
+        let ui = Arc::new(Mutex::new(Model::load(dir.path()).unwrap()));
+        let file = dir.path().join("dropped.txt");
+        fs::write(&file, "payload").unwrap();
+
+        assert_eq!(
+            ui.lock()
+                .unwrap()
+                .act("add", json!({"paths": [file]}), &runtime),
+            Err("operation_unknown".into())
+        );
+        assert!(ui.lock().unwrap().draft.files.is_empty());
+
+        ui.lock().unwrap().ask(json!({"kind": "confirm"}));
+        let rev_before = ui.lock().unwrap().view_revision;
+        Model::drop_paths(&ui, vec![file.clone()]);
+        assert!(ui.lock().unwrap().draft.files.is_empty());
+        assert_eq!(ui.lock().unwrap().view_revision, rev_before);
+
+        ui.lock().unwrap().prompt = None;
+        let missing = dir.path().join("missing.txt");
+        Model::drop_paths(&ui, vec![missing]);
+        {
+            let m = ui.lock().unwrap();
+            assert!(m.draft.files.is_empty());
+            assert!(m.error.is_some());
+            assert!(m.view_revision > rev_before);
+        }
+
+        let rev_after_err = ui.lock().unwrap().view_revision;
+        Model::drop_paths(&ui, vec![file.clone()]);
+        {
+            let m = ui.lock().unwrap();
+            assert_eq!(m.draft.files.len(), 1);
+            assert_eq!(m.draft.files[0].path, file);
+            assert!(m.error.is_none());
+            assert!(m.view_revision > rev_after_err);
+        }
     }
 }

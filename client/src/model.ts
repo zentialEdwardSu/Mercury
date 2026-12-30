@@ -97,7 +97,6 @@ export type Action =
   | { action: 'addContent'; image: string }
   | { action: 'foreground'; value: boolean }
   | { action: 'setMiShare'; value: boolean }
-  | { action: 'add'; paths: string[] }
   | { action: 'rename'; name: string }
   | { action: 'remove' | 'pair' | 'send' | 'forget' | 'share' | 'openFolder' | 'deleteReceived'; id: string }
   | { action: 'auto'; id: string; value: boolean }

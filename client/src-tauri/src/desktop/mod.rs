@@ -25,7 +25,11 @@ impl Model {
     pub(super) fn stamp(path: &Path) -> Result<String> {
         use std::os::windows::fs::MetadataExt;
         let meta = path.symlink_metadata().map_err(|_| "file_moved")?;
-        if !path.is_absolute() || meta.file_attributes() & 0x400 != 0 {
+        if !path.is_absolute()
+            || meta.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+        {
             return Err("file_changed".into());
         }
         if meta.is_dir() {
@@ -89,7 +93,16 @@ impl Model {
             _ => return Err("request_invalid".into()),
         }
         persistence::prepare_delete(&self.db, target).map_err(err)?;
-        if item["stamp"] != Self::stamp(&path)? {
+        if !Self::stamp(&path).is_ok_and(|stamp| item["stamp"] == stamp) {
+            self.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE transfers SET deleting=0 WHERE item_id=? AND incoming=1",
+                        [target],
+                    )
+                    .map(drop)
+                })
+                .map_err(err)?;
             return Err("file_changed_kept".into());
         }
         fs::remove_file(&path).map_err(err)?;
@@ -164,18 +177,24 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
         }
     })?;
     let handle = Mutex::new(Some(thread));
-    main.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event
-            && tray_ready
-            && window.hide().is_ok()
-        {
+    main.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } if tray_ready && window.hide().is_ok() => {
             api.prevent_close();
             stop.lock().unwrap().set_tray(true);
-        } else if matches!(event, tauri::WindowEvent::Destroyed)
-            && let Some(t) = handle.lock().unwrap().take()
-        {
-            shutdown(&stop, t)
         }
+        tauri::WindowEvent::Destroyed => {
+            if let Some(t) = handle.lock().unwrap().take() {
+                shutdown(&stop, t)
+            }
+        }
+        tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. })
+            if !paths.is_empty() =>
+        {
+            let ui = stop.clone();
+            let paths = paths.clone();
+            tauri::async_runtime::spawn_blocking(move || Model::drop_paths(&ui, paths));
+        }
+        _ => {}
     });
     Ok(())
 }
@@ -186,6 +205,7 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
         let current = host.state.inbox_override();
         let mut selected = None;
         if action == "pickInbox" {
+            if host.shared.lock().unwrap().working() {return Err("location_busy".into());}
             let mut picker = app.dialog().file().set_title(crate::language::text("Choose download folder", "选择接收文件夹"));
             if let Some(start) = current
                 .as_ref()

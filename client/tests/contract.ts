@@ -88,6 +88,10 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
       drag(action, paths) {
         const event = 'tauri://drag-' + action
         callbacks[listeners.get(event)!]({ event, payload: { position: { x: 0, y: 0 }, paths } })
+        if (action === 'drop' && !this.snapshot.prompt && paths.length) {
+          this.snapshot.files = files.slice(0, paths.length)
+          this.notify()
+        }
       },
     }
     Object.assign(window, {
@@ -178,8 +182,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
           }
           switch (request.action) {
             case 'pick':
-            case 'add':
-              state.files = files.slice(0, request.action === 'add' ? request.paths.length : state.files.length + 1)
+              state.files = files.slice(0, state.files.length + 1)
               break
             case 'pickFolder':
               state.files.push({ id: 'folder', name: '旅行/照片/01.jpg', size: 400 })

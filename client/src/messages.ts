@@ -160,7 +160,6 @@ export const messages = {
   action_failed: ["Action failed. Try again.", "操作失败，请重试"],
   app_only: ["Open this page in Mercury.", "请在 Mercury 应用中打开"],
   subscription_failed: ["Could not receive status updates.", "无法接收状态更新"],
-  drop_failed: ["Could not add dropped files. Use Choose files.", "无法拖入文件，请点击选择文件"],
   log_read_failed: ["Could not read the diagnostic log.", "无法读取诊断日志"],
   log_failed: ["Log action failed. Try again.", "日志操作失败，请重试"],
   record_logs: ["Record diagnostics", "记录诊断日志"],

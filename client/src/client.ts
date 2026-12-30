@@ -98,7 +98,7 @@ export function useMercury(onUpdate: Update) {
   }, [onUpdate])
 
   useEffect(() => {
-    if (!isTauri() && !('__TAURI_INTERNALS__' in window)) {
+    if (!isTauri()) {
       setFailure('app_only')
       return
     }
@@ -119,6 +119,7 @@ export function useMercury(onUpdate: Update) {
       try {
         if (!unsubscribe) {
           const listener = getCurrentWebview().listen<number>('mercury-change', ({ payload }) => {
+            if (typeof payload !== 'number' || !Number.isFinite(payload)) return
             pendingRevision = Math.max(pendingRevision, payload)
             void sync()
           })
@@ -186,22 +187,22 @@ export function useMercury(onUpdate: Update) {
   useEffect(() => {
     if (!desktop) return
     let stopped = false
+    // Dropped file paths are processed natively in Rust via WindowEvent::DragDrop.
+    // The WebView only tracks drag state for the overlay and never sends paths over IPC.
     const unsubscribe = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (stopped) return
       const current = latest.current
       const available = !!current && !current.prompt && !document.querySelector('dialog[open]')
       setDragging(available && (payload.type === 'enter' || payload.type === 'over'))
       if (available && payload.type === 'drop' && payload.paths.length) {
-        void dispatch({ action: 'add', paths: payload.paths })
+        setFailure('')
       }
-    }).catch(() => {
-      if (!stopped) setFailure('drop_failed')
-    })
+    }).catch(() => {})
     return () => {
       stopped = true
       void unsubscribe.then(stop => stop?.())
     }
-  }, [desktop, dispatch])
+  }, [desktop])
 
   function dismiss() {
     setFailure('')
