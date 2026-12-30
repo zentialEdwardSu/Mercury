@@ -48,16 +48,32 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
     const ticket = ++revision.current
     try {
       const next = await invoke<Log>('diagnostics', { action: 'status' })
-      if (ticket === revision.current) setLog(next)
+      if (ticket === revision.current) {
+        setLog(next)
+        setProblem('')
+      }
     } catch {
       if (ticket === revision.current) setProblem('log_read_failed')
     }
   }, [])
   useEffect(() => {
-    const subscribed = listen('mercury-log', refresh).catch(() => undefined)
-    void subscribed.then(refresh)
+    let timer: number | undefined
+    let stopped = false
+    function schedule() {
+      if (stopped || pending.current || timer !== undefined) return
+      const ticket = revision.current
+      timer = window.setTimeout(() => {
+        timer = undefined
+        if (ticket === revision.current) void refresh()
+      }, 150)
+    }
+    const subscribed = listen('mercury-log', schedule).catch(() => undefined)
+    void subscribed.then(() => { if (!stopped) void refresh() })
     window.addEventListener('focus', refresh)
     return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      ++revision.current
       window.removeEventListener('focus', refresh)
       void subscribed.then(off => off?.())
     }
@@ -70,9 +86,11 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
     setConfirm(false)
     setProblem('')
     setNotice('')
+    let exported = false
     try {
       if (action === 'export') {
         const result = await invoke<{ saved: boolean; records: number }>('diagnostics', { action })
+        exported = true
         if (result.saved) setNotice('log_saved:' + result.records)
       } else {
         setLog(await invoke<Log>('diagnostics', { action }))
@@ -83,7 +101,7 @@ export function Diagnostics({ expanded, toggle }: { expanded: boolean; toggle: (
     } finally {
       pending.current = false
       setBusy(undefined)
-      void refresh()
+      if (exported) void refresh()
     }
   }
   const entries = log?.entries ?? []

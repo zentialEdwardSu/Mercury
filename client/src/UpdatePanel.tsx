@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { useLanguage } from './i18n'
+import { messages } from './messages'
 import { Icon } from './Icons'
 import './update.css'
 
@@ -42,7 +43,7 @@ async function request(action: Action) {
   if (current.action || !isTauri()) return
   change({ action, problem: undefined, progress: 0, started: false })
   try {
-    const result = await invoke<Status>('update', { action, version: current.offer?.version ?? null })
+    const result = await invoke<Status | Pick<Status, 'automatic'>>('update', { action, version: current.offer?.version ?? null })
     const checked = current.checked || action === 'check' || (action === 'auto' && result.automatic)
     change({ ...result, checked, started: action === 'install' })
   } catch (error) {
@@ -59,7 +60,9 @@ export function useUpdateNotice() {
   useEffect(() => {
     if (!isTauri()) return
     const pending = listen<number>('mercury-update-progress', event => {
-      if (current.action === 'download') change({ progress: event.payload })
+      if (current.action === 'download' && Number.isFinite(event.payload)) {
+        change({ progress: Math.min(100, Math.max(0, event.payload)) })
+      }
     })
     let stopped = false
     let last = 0
@@ -112,7 +115,7 @@ export function UpdatePanel({ android }: { android: boolean }) {
           {started && android ? t('update_started') : t('update_ready')}
         </div>}
       </>}
-      {problem && <div role="alert" className="alert">{message('update_' + problem)}</div>}
+      {problem && <div role="alert" className="alert">{Object.hasOwn(messages, 'update_' + problem) ? message('update_' + problem) : t('update_failed')}</div>}
       <div className="update-actions">
         <button disabled={!!action} onClick={() => void request('check')}>{t('update_check')}</button>
         {offer && <>
