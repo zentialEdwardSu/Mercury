@@ -104,6 +104,7 @@ export function PromptDialog({ prompt, dispatch, ...layer }: { prompt: RequestPr
   }
   return (
     <Modal title={titles[prompt.kind]} close={reject} {...layer}>
+      {prompt.protocol === 'lyra' && <p className="subtle">{t('mi_unverified')}</p>}
       {prompt.peer && (isReceive || invite || !supplied.includes(prompt.peer)) && (
         <bdi className={invite ? 'wrap invitation-peer' : 'wrap'}>{prompt.peer}</bdi>
       )}

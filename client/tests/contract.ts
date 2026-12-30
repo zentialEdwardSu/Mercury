@@ -190,6 +190,7 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
               break
             case 'remove': state.files = state.files.filter(f => f.id !== request.id); break
             case 'rename': state.name = request.name; break
+            case 'setMiShare': state.miShare = request.value ? 'on' : 'off'; break
             case 'auto': state.peers.find(p => p.id === request.id)!.auto = request.value; break
             case 'forget': {
               const peer = state.peers.find(p => p.id === request.id)!

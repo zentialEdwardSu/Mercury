@@ -56,7 +56,7 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, compose, 
     return <div className="stage empty"><FileMark />{sources}</div>
   }
   const total = files.reduce((bytes, file) => bytes + file.size, 0)
-  const recipients = peers.filter(peer => (peer.paired || peer.temporary) && peer.online && !peer.forgetPending)
+  const recipients = peers.filter(peer => (peer.paired || peer.temporary || peer.protocol === 'lyra') && peer.online && !peer.forgetPending)
   return (
     <div className="stage draft">
       <button className="bundle" aria-expanded={open} aria-controls="files" disabled={missing}
@@ -84,9 +84,10 @@ export function Draft({ files, peers, disabled, dispatch, showDevices, compose, 
           <div className="list recipients">
             {recipients.map(peer => (
               <button key={peer.id} className="row" disabled={disabled}
-                aria-label={t('to') + ' ' + peer.name + (peer.shortId ? ' ' + peer.shortId : '')}
+                aria-label={t('to') + ' ' + peer.name + (peer.shortId ? ' ' + peer.shortId : '') + (peer.protocol === 'lyra' ? ' · ' + t('mi_share') : '')}
                 onClick={() => void dispatch({ action: 'send', id: peer.id })}>
                 <Icon name={peer.temporary ? 'session' : 'devices'} /><PeerLabel peer={peer} />
+                {peer.protocol === 'lyra' && <span className="subtle">{t('mi_share')}</span>}
                 {peer.temporary && <span className="subtle">{t('temporary')}</span>}<Icon name="fly" />
               </button>
             ))}
@@ -115,7 +116,14 @@ export function Devices({ peers, disabled, dispatch, details }: {
       </div>
       <div className="list">
         {!peers.length && <p className="subtle">{t('no_devices')}</p>}
-        {peers.map(peer => (
+        {peers.map(peer => peer.protocol === 'lyra' ? (
+          <div key={peer.id} className="device-row">
+            <div className="row">
+              <Icon name="devices" /><PeerLabel peer={peer} />
+              <span className="subtle">{t('mi_share')}</span>
+            </div>
+          </div>
+        ) : (
           <div key={peer.id} className="device-row">
             <button className="row"
               onClick={() => peer.paired || peer.temporary ? details(peer.id) : void dispatch({ action: 'pair', id: peer.id })}

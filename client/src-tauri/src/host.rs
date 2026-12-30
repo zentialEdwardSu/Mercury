@@ -5,6 +5,9 @@ pub(crate) mod android;
 #[cfg(windows)]
 #[path = "desktop/mod.rs"]
 pub(crate) mod desktop;
+#[cfg(windows)]
+#[path = "desktop/mi.rs"]
+mod mi;
 #[path = "diagnostics.rs"]
 pub(crate) mod diagnostics;
 #[cfg(any(target_os = "android", test))]
@@ -190,6 +193,8 @@ struct Model {
     history: Vec<Value>,
     #[cfg(windows)]
     open_after: bool,
+    #[cfg(windows)]
+    mi: mi::MiShare,
     current: Operation,
     jobs: BTreeMap<String, Operation>,
     queue: std::collections::VecDeque<Operation>,
@@ -257,6 +262,8 @@ impl Model {
             attention: None,
             #[cfg(windows)]
             open_after: db.get("open_after")?.unwrap_or(false),
+            #[cfg(windows)]
+            mi: mi::MiShare::load(&db)?,
             current: Operation::idle(),
             jobs: Default::default(),
             queue: Default::default(),
@@ -463,9 +470,12 @@ impl Model {
             .map(Operation::task)
             .chain(self.failures.iter().cloned())
             .collect();
-        json!({"revision":self.view_revision,"tasks":tasks,"completions":self.completions,"android":cfg!(target_os="android"),
+        let snapshot = json!({"revision":self.view_revision,"tasks":tasks,"completions":self.completions,"android":cfg!(target_os="android"),
             "name":self.draft.name,"files":files,"peers":self.peers,"history":history,
-            "prompt":self.pending_prompt(),"error":self.error})
+            "prompt":self.pending_prompt(),"error":self.error});
+        #[cfg(windows)]
+        let snapshot = self.mi.extend_snapshot(snapshot);
+        snapshot
     }
 
     fn notify_view(&mut self) {
@@ -554,7 +564,7 @@ impl Model {
         p["id"] = id().into();
         self.response = None;
         #[cfg(windows)]
-        if self.in_tray
+        if (self.in_tray || p["kind"] == "receive")
             && let Some(app) = &self.attention
         {
             desktop::tray::pending(app, p["id"].as_str().unwrap().to_owned());
@@ -656,10 +666,16 @@ impl Model {
                 self.completions.clear();
             }
             "refresh" => {
+                #[cfg(windows)]
+                {
+                    self.mi.refresh = true;
+                }
                 self.restart = true;
                 self.wake();
             }
             _ if self.installing => return Err("busy".into()),
+            #[cfg(windows)]
+            "setMiShare" => self.set_mi_share(value)?,
             "addContent" => self.add_content(&data)?,
             "pair" | "send" | "invite" => {
                 self.reserve(target, action == "send", action == "invite")?

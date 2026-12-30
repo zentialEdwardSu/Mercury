@@ -60,6 +60,9 @@ events! {
     Declined => "info", "Rejected request because the receiver is unavailable";
     Send => "info", "Send requested";
     Incoming => "info", "Incoming connection";
+    MiListening => "info", "Xiaomi Share receiver ready";
+    MiConnected => "info", "Xiaomi Share peer connected";
+    MiApproval => "info", "Xiaomi Share request waiting for local approval";
     Dial => "info", "Connecting";
     SourceReady => "info", "Discovery source ready";
     SourceUnavailable => "warning", "Discovery source unavailable";

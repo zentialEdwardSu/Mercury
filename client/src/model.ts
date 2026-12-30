@@ -1,4 +1,5 @@
 export interface Peer {
+  protocol?: 'lyra'
   id: string
   name: string
   online: boolean
@@ -63,6 +64,7 @@ export interface RunningTransfer {
 }
 
 export interface RequestPrompt {
+  protocol?: 'lyra'
   id: string
   kind: 'pin' | 'code' | 'confirm' | 'receive' | 'invite'
   message?: string
@@ -73,6 +75,7 @@ export interface RequestPrompt {
 }
 
 export interface Snapshot {
+  miShare?: 'off' | 'starting' | 'on' | 'error'
   tasks: RunningTransfer[]
   completions: Completion[]
   name: string
@@ -93,6 +96,7 @@ export type Action =
   | { action: 'addContent'; text: string }
   | { action: 'addContent'; image: string }
   | { action: 'foreground'; value: boolean }
+  | { action: 'setMiShare'; value: boolean }
   | { action: 'add'; paths: string[] }
   | { action: 'rename'; name: string }
   | { action: 'remove' | 'pair' | 'send' | 'forget' | 'share' | 'openFolder' | 'deleteReceived'; id: string }
@@ -132,7 +136,7 @@ export function visiblePeers(peers: Peer[]) {
   for (const { name } of byId.values()) names.set(name, (names.get(name) || 0) + 1)
   return Array.from(byId.values(), peer => ({
     ...peer,
-    shortId: names.get(peer.name)! > 1 ? peer.id.slice(0, 6).toUpperCase() : '',
+    shortId: names.get(peer.name)! > 1 ? peer.id.replace(/^mi:/, '').slice(0, 6).toUpperCase() : '',
   })).sort((a, b) => Number(b.online) - Number(a.online) || Number(b.paired) - Number(a.paired))
 }
 

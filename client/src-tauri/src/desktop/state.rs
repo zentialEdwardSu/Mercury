@@ -192,7 +192,7 @@ unsafe fn matching_acls(actual: *const ACL, expected: *const ACL) -> bool {
     }
 }
 
-fn pin(path: &Path, access: u32) -> io::Result<File> {
+pub(in crate::host) fn pin(path: &Path, access: u32) -> io::Result<File> {
     open_checked(
         path,
         OpenOptions::new()

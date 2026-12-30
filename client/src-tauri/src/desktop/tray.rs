@@ -30,21 +30,25 @@ pub(in crate::host) fn pending(app: &AppHandle, id: String) {
         let Some(host) = handle.try_state::<Host>() else {
             return;
         };
-        {
+        let in_tray = {
             let model = host.shared.lock().unwrap();
-            if model.stopping
-                || !model.in_tray
-                || !model.pending_prompt().is_some_and(|p| p["id"] == id)
-            {
+            if model.stopping || !model.pending_prompt().is_some_and(|p| p["id"] == id) {
                 return;
             }
-        }
+            model.in_tray
+        };
         let Some(window) = handle.get_webview_window("main") else {
             return;
         };
-        if window.show().is_ok() {
-            let _ = window.unminimize();
+        // WebView2 defers snapshots while minimized. Query the native
+        // window even if its visibility event has not reached the model.
+        if in_tray && window.show().is_ok() {
             host.shared.lock().unwrap().set_tray(false);
+        }
+        if in_tray || window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        if !window.is_focused().unwrap_or(false) {
             let _ = window.request_user_attention(Some(UserAttentionType::Informational));
         }
     });

@@ -14,6 +14,20 @@ The installer puts the app in `%LOCALAPPDATA%\Programs\Mercury` and adds a Start
 
 Closing the window leaves Mercury in the tray. Click its icon to reopen it. Exit from the tray before a manual installation or rollback. To restore an installed copy from its latest backup, run `.\Install.ps1 -Rollback` from an extracted ZIP. An incomplete backup stops the rollback.
 
+## Xiaomi Share on Windows
+
+Turn on **Settings → Xiaomi Share** to make this PC visible on a trusted IPv4 LAN. This setting is off by default. While enabled it stays active in the tray. Any compatible device on the LAN can see the advertised name and request a transfer. No Xiaomi login or Mercury installation on the phone is required.
+
+1. Connect both devices to the same subnet and turn on Xiaomi Share on the HyperOS device. Keep the phone awake.
+2. To send from Windows, choose one or more files on **Transfer** and select the recipient marked **Xiaomi Share**. Confirm receipt on the phone.
+3. To receive on Windows, use the phone’s system share sheet and select this PC. Verify the sender and batch before accepting. The sender name is unverified. Mercury asks for every batch, even when a paired Mercury device has the same name.
+
+The Windows receiver saves to the configured inbox and keeps existing files on name collisions. Choose a local folder on a drive that supports hard links, such as NTFS. Mercury processes one incoming Xiaomi Share batch at a time and can send concurrently. Select individual files. Folder transfers, pause, cancellation during transmission and automatic resume are unavailable for this protocol. If a send ends without final confirmation the draft stays intact. Check the other device for partial delivery before retrying.
+
+When a request arrives, Mercury restores a minimized window or opens it from the tray. It creates a temporary directory in the inbox only after approval and removes it when the batch ends. You can leave Xiaomi Share enabled between transfers.
+
+If discovery fails, check that LAN multicast is allowed, the network does not isolate clients, and Windows Firewall permits Mercury on the trusted network. Discovery uses mDNS over UDP 5353. Transfers negotiate additional UDP and TCP ports. The app does not change firewall rules. If a phone keeps waiting, enable diagnostic logging and try again. The log distinguishes receiver startup, a peer connection, and a request awaiting approval.
+
 ## Updates and language
 
 Mercury checks the latest stable GitHub Release at startup and periodically while visible. A dot on the settings button indicates an available update. In **Settings → Updates**, turn off **Check automatically** for manual checks only. Review the English release notes and select **Download**. After verification, confirm installation or choose **Later**. Finish transfers and pairing before installing.
@@ -124,4 +138,38 @@ From `client`, run `npm ci` and `npm test` with Chrome installed to exercise the
 
 ```powershell
 cargo +nightly test --manifest-path src-tauri/Cargo.toml --lib --release --features custom-protocol
+```
+
+To exercise the signed-out sender and receiver with real sockets, run the following test on a LAN with multicast enabled. It advertises a temporary test name and restricts the incoming link to localhost.
+
+```powershell
+cargo +nightly test --manifest-path src-tauri/Cargo.toml --lib signed_out_loopback -- --ignored
+```
+
+## Windows third-party notice
+
+The Windows Xiaomi Share implementation uses [mi-connect-lite v0.3.1](https://github.com/CakeAL/mi-connect-lite/tree/v0.3.1).
+
+```text
+MIT License
+
+Copyright (c) 2026 mi-connect-lite contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

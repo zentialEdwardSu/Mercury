@@ -6,11 +6,14 @@ import { Dropdown } from './Dropdown'
 import { UpdatePanel } from './UpdatePanel'
 import type { LanguagePreference } from './i18n'
 import { Diagnostics } from './DiagnosticsPanel'
+import type { Dispatch, Snapshot } from './model'
 
 type Operation = 'status' | 'grant' | 'settings' | 'radios' | 'firewall' | 'pickInbox' | 'resetInbox' | 'enableOpen' | 'disableOpen'
 type Info = { version: string; missing?: string[]; inbox?: string; customInbox?: boolean; openAfter?: boolean }
 
-export function Preferences({ android, close }: { android: boolean; close: () => void }) {
+export function Preferences({ android, miShare = 'off', dispatch, close }: {
+  android: boolean; miShare?: Snapshot['miShare']; dispatch: Dispatch; close: () => void
+}) {
   const { t, message, language, preference, change } = useLanguage()
   const [info, setInfo] = useState<Info>()
   const [problem, setProblem] = useState('')
@@ -87,6 +90,13 @@ export function Preferences({ android, close }: { android: boolean; close: () =>
           disabled={!info} onClick={() => void open(info?.openAfter ? 'disableOpen' : 'enableOpen')}>
           {t('open_after')}<span />
         </button>
+        <button className="pref-row option" role="switch" aria-checked={miShare !== 'off'}
+          aria-describedby="mi-info" onClick={() => void dispatch({ action: 'setMiShare', value: miShare === 'off' })}>
+          {t('mi_share')}<span />
+        </button>
+        <p id="mi-info" className="subtle">{t('mi_hint')}</p>
+        {miShare === 'starting' && <p role="status" className="subtle">{t('mi_starting')}</p>}
+        {miShare === 'error' && <p role="alert" className="alert">{t('mi_error')}</p>}
         <button className="pref-row" onClick={() => void open('radios')}>{t('wireless_permissions')}<Icon name="next" /></button>
         <button className="pref-row" onClick={() => void open('firewall')}>{t('firewall')}<Icon name="next" /></button>
       </>}

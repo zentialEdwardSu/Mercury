@@ -36,6 +36,9 @@ pub(super) struct Operation {
 }
 
 impl Operation {
+    fn mi_active(&self) -> bool {
+        self.target.starts_with("mi:") && self.stage != "queued"
+    }
     pub fn idle() -> Self {
         Self {
             stage: "discovering",
@@ -67,7 +70,9 @@ impl Operation {
             if self.total > 0 {
                 a["size"] = self.size.into();
                 a["count"] = self.total.into();
-                a["index"] = (self.receipts.len() + 1).min(self.total).into();
+                if !self.mi_active() || a["incoming"] == true {
+                    a["index"] = (self.receipts.len() + 1).min(self.total).into();
+                }
                 let done = self
                     .receipts
                     .iter()
@@ -79,7 +84,7 @@ impl Operation {
                 .into();
             }
         }
-        let can_cancel = self.busy && !self.cancel && !self.closing;
+        let can_cancel = self.busy && !self.cancel && !self.closing && !self.mi_active();
         let stream = matches!(
             active.as_ref().and_then(|v| v["phase"].as_str()),
             Some("sending" | "receiving")
@@ -152,7 +157,7 @@ impl Drop for Scope<'_> {
 }
 
 impl Model {
-    fn swap_operation(&mut self, key: &str) {
+    pub(super) fn swap_operation(&mut self, key: &str) {
         std::mem::swap(
             &mut self.current,
             self.jobs.get_mut(key).expect("attached peer"),
@@ -209,16 +214,24 @@ impl Model {
         self.wake();
     }
     pub fn reserve(&mut self, target: &str, sending: bool, invite: bool) -> Result<()> {
+        #[cfg(windows)]
+        let mi = self.mi.row(target);
+        #[cfg(not(windows))]
+        let mi: Option<Value> = None;
         let peer = self
             .peers
             .iter()
             .find(|v| v["id"] == target)
+            .or(mi.as_ref())
             .ok_or("select_online")?;
+        if mi.is_some() && (!sending || invite) {
+            return Err("request_invalid".into());
+        }
         if peer["forgetPending"] == true {
             return Err("forget_pending".into());
         }
         if peer["online"] != true
-            || (sending && peer["paired"] != true && peer["temporary"] != true)
+            || (sending && mi.is_none() && peer["paired"] != true && peer["temporary"] != true)
             || (!sending && !invite && peer["paired"] == true)
         {
             return Err("select_online".into());
@@ -228,7 +241,9 @@ impl Model {
         }
         let mut op = Operation {
             target: target.into(),
-            request: Some((target.into(), sending)),
+            // The Lyra worker consumes its own queue entries. Only a V5
+            // operation may enter the peer-connection discovery scheduler.
+            request: mi.is_none().then(|| (target.into(), sending)),
             invite,
             initiated: true,
             busy: true,
@@ -239,6 +254,9 @@ impl Model {
         if sending {
             if self.draft.files.is_empty() {
                 return Err("select_files".into());
+            }
+            if mi.is_some() && self.draft.files.iter().any(|f| f.name.contains('/')) {
+                return Err("mi_files_only".into());
             }
             if let Some(f) = self.draft.files.iter().find(|f| f.missing()) {
                 self.journal.note(Code::SourceMissing);
@@ -388,6 +406,9 @@ impl Model {
             .chain(self.jobs.values_mut())
             .find(|j| j.operation_id == target);
         let Some(op) = op else { return Ok(()) };
+        if op.mi_active() {
+            return Err("request_invalid".into());
+        }
         if !op.busy || op.cancel || op.closing {
             return Ok(());
         }

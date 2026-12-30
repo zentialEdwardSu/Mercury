@@ -46,6 +46,9 @@ jni = "0.21.1"
 peer-platform-android = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
 
 [target.'cfg(windows)'.dependencies]
+mc-daemon = { git = "https://github.com/CakeAL/mi-connect-lite.git", rev = "e194a6ed6f2bfbdd0deb7e7ee98ed2dea7b056aa" }
+mc-discovery = { git = "https://github.com/CakeAL/mi-connect-lite.git", rev = "e194a6ed6f2bfbdd0deb7e7ee98ed2dea7b056aa" }
+mc-proto = { git = "https://github.com/CakeAL/mi-connect-lite.git", rev = "e194a6ed6f2bfbdd0deb7e7ee98ed2dea7b056aa" }
 arboard = "3.6"
 futures-lite = "2"
 tauri = { version = "2", features = ["tray-icon"] }

@@ -25,6 +25,10 @@ Download a matching build from [Mercury Releases](https://github.com/zentialEdwa
 
 Each device follows its system language by default. Chinese locales select Simplified Chinese. Other locales select English. Choose **English**, **简体中文** or the system setting in the app. Diagnostic messages and release notes stay in English.
 
+## Xiaomi Share on Windows
+
+Enable **Settings → Xiaomi Share** to exchange files with HyperOS on the same IPv4 LAN. This optional Windows feature uses [mi-connect-lite](https://github.com/CakeAL/mi-connect-lite/tree/v0.3.1) in signed-out mode. The phone uses its system share sheet. Every incoming batch requires approval. See [setup and limitations](client/README.md#xiaomi-share-on-windows).
+
 ## Sharing between Windows and Android
 
 Select a nearby device and invite it for a temporary session or use the persistent pairing flow below. Each batch in a temporary session requires a decision. Ending the session or losing the link removes the temporary authorization. A first encounter uses the device name for recognition without comparing a numeric code.

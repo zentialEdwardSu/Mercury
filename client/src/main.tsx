@@ -113,7 +113,8 @@ function App() {
           <progress aria-label={t('starting')} />}
       </div>
     )
-    if (settings) return <Preferences android={snapshot.android} close={() => setSettings(false)} />
+    if (settings) return <Preferences android={snapshot.android} miShare={snapshot.miShare}
+      dispatch={dispatch} close={() => setSettings(false)} />
     switch (page) {
       case 'devices':
         return <Devices peers={peers} dispatch={dispatch} disabled={working}

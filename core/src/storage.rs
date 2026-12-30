@@ -142,7 +142,7 @@ fn available(path: &Path) -> Result<u64> {
     Ok((s.f_bavail as u128 * s.f_frsize as u128).min(u64::MAX as u128) as u64)
 }
 #[cfg(windows)]
-fn available(path: &Path) -> Result<u64> {
+pub fn available(path: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut size = 0;

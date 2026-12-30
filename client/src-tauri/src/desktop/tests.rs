@@ -92,6 +92,76 @@ fn tray_hides_discovery_but_preserves_transfer_and_consent() {
 }
 
 #[test]
+#[ignore = "needs an interactive Windows desktop with WebView2"]
+fn incoming_offer_restores_minimized_and_tray_windows() {
+    use std::time::{Duration, Instant};
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    fn wait_until(check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "window state did not change");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::State::open(Some(temp.path().join("state"))).unwrap());
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .any_thread()
+        .build(context)
+        .unwrap();
+    let window = WebviewWindowBuilder::new(
+        &app,
+        "main",
+        WebviewUrl::External("about:blank".parse().unwrap()),
+    )
+    .data_directory(temp.path().join("webview"))
+    .title("Mercury window test")
+    .focused(false)
+    .skip_taskbar(true)
+    .position(-8000.0, -8000.0)
+    .build()
+    .unwrap();
+    let mut model = Model::load(state.root()).unwrap();
+    model.attention = Some(app.handle().clone());
+    let shared = Arc::new(Mutex::new(model));
+    app.manage(Host {
+        runtime: PeerRuntime::open(state.runtime()).unwrap(),
+        state,
+        shared: shared.clone(),
+    });
+    let handle = app.handle().clone();
+    let worker = std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for tray in [false, true] {
+                if tray {
+                    window.hide().unwrap();
+                    wait_until(|| !window.is_visible().unwrap());
+                    shared.lock().unwrap().set_tray(true);
+                } else {
+                    window.minimize().unwrap();
+                    wait_until(|| window.is_minimized().unwrap());
+                }
+                shared
+                    .lock()
+                    .unwrap()
+                    .ask(json!({"kind":"receive","protocol":"lyra"}));
+                wait_until(|| window.is_visible().unwrap() && !window.is_minimized().unwrap());
+                let mut model = shared.lock().unwrap();
+                assert!(!model.in_tray && model.response.is_none());
+                assert_eq!(model.prompt.take().unwrap()["protocol"], "lyra");
+            }
+        }));
+        handle.exit(0);
+        result
+    });
+    app.run_return(|_, _| {});
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn draft_is_durable_and_missing_sources_never_disappear() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

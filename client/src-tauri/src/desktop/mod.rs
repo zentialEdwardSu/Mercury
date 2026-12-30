@@ -6,7 +6,7 @@ use tauri_plugin_dialog::DialogExt;
 mod network;
 mod received;
 pub(super) use network::{DirectAdapter, direct_lost};
-mod state;
+pub(super) mod state;
 pub(super) mod transport;
 pub(crate) mod tray;
 
@@ -22,7 +22,7 @@ impl Model {
             .map_err(err)?;
         Ok(())
     }
-    fn stamp(path: &Path) -> Result<String> {
+    pub(super) fn stamp(path: &Path) -> Result<String> {
         use std::os::windows::fs::MetadataExt;
         let meta = path.symlink_metadata().map_err(|_| "file_moved")?;
         if !path.is_absolute() || meta.file_attributes() & 0x400 != 0 {
@@ -151,15 +151,18 @@ pub fn init(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error:
     // If the shell cannot create a tray icon, keep the normal close behavior.
     language(app.handle(), None)?;
     let tray_ready = tray::install(app).is_ok();
-    if tray_ready {
-        shared.lock().unwrap().attention = Some(app.handle().clone());
-    }
+    // A minimized window still needs to be restored when tray setup fails.
+    shared.lock().unwrap().attention = Some(app.handle().clone());
     app.state::<Host>().notify_frontend(app.handle().clone());
     let window = main.clone();
     let stop = shared.clone();
-    let thread = app
-        .state::<Host>()
-        .spawn(move |ui, runtime| transport::run(ui, runtime, state))?;
+    let thread = app.state::<Host>().spawn(move |ui, runtime| {
+        let service = mi::spawn(ui.clone(), state.clone());
+        transport::run(ui, runtime, state);
+        if let Ok(handle) = service {
+            let _ = handle.join();
+        }
+    })?;
     let handle = Mutex::new(Some(thread));
     main.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
@@ -214,6 +217,8 @@ pub async fn inbox_preferences(app: tauri::AppHandle, action: String) -> Result<
                     .map_err(|_| "reset_failed")?;
             }
             // Config holds a snapshot of the inbox. Retire any idle session.
+            m.mi.reload();
+            m.notify_view();
             m.restart = true;
             m.wake();
         }
