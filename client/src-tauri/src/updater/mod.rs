@@ -50,6 +50,8 @@ fn shared(app: &AppHandle) -> Result<Shared> {
 
 fn download(app: &AppHandle, offer: &github::Offer) -> Result<Download> {
     let cache = app.path().app_cache_dir().map_err(|_| "storage")?;
+    #[cfg(target_os = "android")]
+    let cache = cache.join("updates");
     fs::create_dir_all(&cache).map_err(|_| "storage")?;
     let mut file = tempfile::Builder::new()
         .prefix("mercury-update-")

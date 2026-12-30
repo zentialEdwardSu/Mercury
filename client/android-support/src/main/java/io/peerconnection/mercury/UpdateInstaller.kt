@@ -20,7 +20,7 @@ internal suspend fun installUpdate(activity: Activity, data: JSObject): JSObject
     require(Regex("""mercury-update-[a-zA-Z0-9_-]+\.apk""").matches(name))
     // Android may alias the profile directory. Resolve the trusted parent
     // first, then reject any link at the downloaded file itself.
-    val apk = File(activity.cacheDir.canonicalFile, name)
+    val apk = File(File(activity.cacheDir.canonicalFile, "updates"), name)
     require(apk.canonicalFile == apk && apk.isFile)
     val pm = activity.packageManager
     val flags = PackageManager.GET_SIGNING_CERTIFICATES
