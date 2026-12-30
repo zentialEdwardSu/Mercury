@@ -141,7 +141,7 @@ static int kpm_bridge(bool apply, const char *current, const char *version) {
   void *lib = load_library(LIBKPM);
   if (!lib)
     return 20;
-#define RESOLVE(result, name, args) if (!load_symbol(lib, "KPM_" #name, &api.name)) return 20;
+#define RESOLVE(result, name, args) if (!load_symbol(lib, "KPM_" #name, &api.name)) { dlclose(lib); return 20; }
   KPM_API(RESOLVE)
 #undef RESOLVE
   KContext ctx = {NULL, KPM_ROOT "/kpm.db", KPM_ROOT "/packages", 1};

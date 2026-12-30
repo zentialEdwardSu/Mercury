@@ -110,6 +110,7 @@ static int paint(void *widget,void *event,void *payload) {
     (void)event;
     Control *ctl=payload;
     void *c=gdk_cairo_create(gtk_widget_get_window(widget));
+    if (!c) return 0;
     double bg=(ctl->type==CLOSE) ^ ctl->pressed;
     cairo_set_source_rgb(c,bg,bg,bg); cairo_paint(c);
     cairo_set_source_rgb(c,1-bg,1-bg,1-bg);
@@ -298,9 +299,9 @@ static int panel_type(void) {
                 unsigned long type,len,left;
                 int format;
                 result="checking";
-                if (!XGetWindowProperty(d,kids[i],role,0,8,0,0,&type,&format,&len,&left,&raw) && raw && format==8)
+                if (!XGetWindowProperty(d,kids[i],role,0,8,0,0,&type,&format,&len,&left,&raw) && raw && format==8 && left==0 && len>0 && len<=32)
                     for (unsigned k=0;k<sizeof kinds/sizeof *kinds;++k)
-                        if (!strcmp((char *)raw,kinds[k])) result=kinds[k];
+                        if (len==strlen(kinds[k]) && !strcmp((char *)raw,kinds[k])) result=kinds[k];
                 if (raw) XFree(raw);
             }
             if (title) XFree(title);

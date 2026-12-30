@@ -96,7 +96,8 @@ static int notebook_source(Hint *hint,const char *context) {
     }
     if (!count || count>1000000) return 0;
     for (unsigned i=0;i<sizeof id;++i) hint->relative[i]=id[i];
-    for (unsigned i=0;i<=strlen(name);++i) hint->name[i]=name[i];
+    const __SIZE_TYPE__ name_len=strlen(name);
+    for (__SIZE_TYPE__ i=0;i<=name_len;++i) hint->name[i]=name[i];
     hint->pages=count;
     hint->kind=NOTEBOOK;
     return 1;
@@ -125,10 +126,9 @@ static enum Source classify(const char *path) {
         if (*s=='/') { if (++depth>=16) return UNKNOWN; name=s+1; }
     }
     const char *ext=strrchr(name,'.');
-    if (!ext) return UNSUPPORTED;
+    if (!ext || strlen(name)>180 || *name==' ') return UNSUPPORTED;
     if (!g_ascii_strcasecmp(ext,".kfx")) return KFX;
     if (!g_ascii_strcasecmp(ext,".azw")) return AZW;
-    if (strlen(name)>180 || *name==' ') return UNSUPPORTED;
     if (!g_ascii_strcasecmp(ext,".pdf") || !g_ascii_strcasecmp(ext,".txt") ||
         !g_ascii_strcasecmp(ext,".mobi") || !g_ascii_strcasecmp(ext,".azw3") ||
         !g_ascii_strcasecmp(ext,".prc") || !g_ascii_strcasecmp(ext,".azw1") ||

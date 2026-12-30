@@ -292,11 +292,18 @@ static void keyboard(bool open) {
   } else
     status(T(keyboard_failed));
 }
+static bool valid_peer(const char *peer) {
+  return strlen(peer) == 64 && strspn(peer, "0123456789abcdef") == 64;
+}
 static void keyboard_tick(void) {
   if (u.lipc <= 0)
     return;
   int status_code = 0;
-  if (waitpid(u.lipc, &status_code, WNOHANG) == 0) {
+  pid_t result;
+  do {
+    result = waitpid(u.lipc, &status_code, WNOHANG);
+  } while (result < 0 && errno == EINTR);
+  if (result == 0) {
     if (now() - u.lipc_at > 2000)
       kill(u.lipc, SIGKILL);
     return;
@@ -304,7 +311,7 @@ static void keyboard_tick(void) {
   u.lipc = 0;
   if (u.keyboard_requested != u.keyboard)
     keyboard(u.keyboard_requested);
-  else if (u.keyboard && status_code != 0)
+  else if (u.keyboard && (result < 0 || status_code != 0))
     status(T(keyboard_failed));
 }
 static void open_keyboard(W *widget) {
@@ -1171,7 +1178,7 @@ static void incoming(const Packet *p) {
     status("%s", "");
   } else if (IS("peer") && u.peers_n < ROWS) {
     const char *peer = STR(p, "peer");
-    if (strlen(peer) != 64 || strspn(peer, "0123456789abcdef") != 64)
+    if (!valid_peer(peer))
       return;
     show(u.empty_peers, false);
     unsigned i = u.peers_n++;
@@ -1526,10 +1533,11 @@ static void action(W *button, void *data) {
       return;
     struct row *r = &u.nearby[u.visible_near[pos]];
     if (u.scanning && !u.connecting && r->used && r->enabled) {
-      if (u.chosen && r->automatic && !r->forget_pending && !u.pairing && !u.export_pending)
+      if (u.chosen && r->automatic && !r->forget_pending && !u.pairing && !u.export_pending) {
+        if (!valid_peer(r->peer)) return;
         command("send_to", ",\"row\":%llu,\"peer\":\"%s\",\"revision\":%llu",
                 r->id, r->peer, u.revision);
-      else
+      } else
         command("select", ",\"row\":%llu", r->id);
     }
   } else if (a >= BOOK_ROW && (unsigned)(a - BOOK_ROW) < u.books_n) {
@@ -2357,12 +2365,6 @@ static bool start_agent(void) {
   } while (now() < until && !ending);
   return false;
 }
-static bool stop_agent(void) {
-  if (channel >= 0)
-    close(channel);
-  channel = -1;
-  return true;
-}
 int main(int argc, char **argv) {
   if (OFFICIAL_BUILD && argc == 4 && (!strcmp(argv[1], "--kpm-check") || !strcmp(argv[1], "--kpm-install")))
     return kpm_bridge(!strcmp(argv[1], "--kpm-install"), argv[2], argv[3]);
@@ -2379,12 +2381,12 @@ int main(int argc, char **argv) {
       !g.gtk_init_check(&argc, &argv))
     return 2;
   if (!start_agent()) {
-    stop_agent();
+    if (channel >= 0) close(channel);
     return 3;
   }
   GIOChannel *io = g.g_io_channel_unix_new(channel);
   if (!io) {
-    stop_agent();
+    if (channel >= 0) close(channel);
     return 4;
   }
   g.g_io_add_watch(io, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL, packet_ready,
@@ -2402,5 +2404,6 @@ int main(int argc, char **argv) {
   clear_preview();
   g.g_io_channel_unref(io);
   g.gtk_widget_destroy(u.window);
-  return stop_agent() && u.done ? 0 : 5;
+  if (channel >= 0) close(channel);
+  return u.done ? 0 : 5;
 }

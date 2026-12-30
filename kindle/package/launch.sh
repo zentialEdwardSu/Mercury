@@ -31,8 +31,7 @@ trap cleanup EXIT
 [ ! -e "$install_lock" ] || fail 'another lifecycle operation is active'
 
 export DISPLAY=:0
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
-unset LD_PRELOAD LD_LIBRARY_PATH
+unset MERCURY_JXR_DECODER
 cd -- "$app"
 if ! service_pid >/dev/null; then
     if [ -e "$service_record" ] || [ -L "$service_record" ]; then

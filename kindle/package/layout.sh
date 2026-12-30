@@ -1,5 +1,9 @@
 #!/bin/sh
 # Shared KPM layout and ownership checks. Sourced by each lifecycle entry point.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+IFS=$(printf ' \t\n_')
+IFS=${IFS%_}
+unset LD_PRELOAD LD_LIBRARY_PATH
 package=mercury
 title='Mercury'
 app=/pdata/.$package
@@ -39,7 +43,11 @@ own_shortcut() {
 # Only in-app installs carry a digest from the independently fetched index.
 verify_download() {
     [ -n "${MERCURY_UPDATE_SHA256:-}" ] || return 0
-    case "${MERCURY_UPDATE_VERSION:-}" in ''|*[!0-9.]*) fail 'invalid update version';; esac
+    case "${MERCURY_UPDATE_VERSION:-}" in
+        ''|*[!0-9.]*|.*|*.|*..*|*.*.*.*) fail 'invalid update version' ;;
+        *.*.*) ;;
+        *) fail 'invalid update version' ;;
+    esac
     archive="/mnt/us/kmc/kpm/packages/tmp/${package}_${MERCURY_UPDATE_VERSION}_kindlehf.kpkg"
     plain_file "$archive" || fail 'KPM archive is missing'
     digest=$(sha256sum "$archive") || fail 'cannot verify the KPM archive'
@@ -55,7 +63,7 @@ service_pid() {
     pid=$(cat "$service_record")
     safe_pid "$pid" || return 1
     [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$app/mercury-agent" ] || return 1
-    tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fx -- --service >/dev/null || return 1
+    tr '\000' '\n' 2>/dev/null <"/proc/$pid/cmdline" | grep -Fx -- --service >/dev/null || return 1
     printf '%s\n' "$pid"
 }
 

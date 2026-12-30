@@ -110,7 +110,7 @@ static int dispatch_x(void *ch,int condition,void *user) {
     (void)ch; (void)user;
     if (condition & (8|16|32)) { gtk_main_quit(); return 0; }
     while (XPending(display)) {
-        XEvent ev;
+        XEvent ev = {0};
         XNextEvent(display,&ev);
         Xid id=ev.e.child;
         if (ev.e.type==19) consider(id); /* MapNotify */
@@ -150,7 +150,7 @@ static int close_timeout(void *unused) {
 /* Ask the owner to cancel the dialog. Never unmap the window behind its back. */
 static void request_close(void) {
     if (!sheet || closing || !matches(sheet) || !get_info(sheet,&area)) return;
-    XEvent ev;
+    XEvent ev = {0};
     ev.client.type=33;
     ev.client.window=sheet;
     ev.client.display=display;
