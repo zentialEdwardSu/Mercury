@@ -105,7 +105,10 @@ class AndroidKey:
         fingerprint = required("CERT_SHA256").lower().replace(":", "")
         if not re.fullmatch("[0-9a-f]{64}", fingerprint):
             raise ValueError("Expected a SHA-256 fingerprint for the Android signing certificate")
-        return cls(base64.b64decode(required("KEYSTORE_BASE64"), validate=True),
+        encoded = "".join(required("KEYSTORE_BASE64").split())
+        if not encoded:
+            raise ValueError("Empty MERCURY_ANDROID_KEYSTORE_BASE64")
+        return cls(base64.b64decode(encoded, validate=True),
                    required("KEY_ALIAS"), required("STORE_PASSWORD"), required("KEY_PASSWORD"),
                    fingerprint)
 
@@ -157,7 +160,11 @@ def verify_signer(apk, apksigner, fingerprint):
 
 def check_kindle(package, version):
     with tarfile.open(package, "r:gz") as archive:
-        manifest = json.load(archive.extractfile("manifest.json"))
+        member = archive.extractfile("manifest.json")
+        if member is None:
+            raise ValueError(f"Invalid manifest.json in {package}")
+        with member:
+            manifest = json.load(member)
     if (manifest["id"] != "mercury" or manifest["supported_platforms"] != ["kindlehf"] or
             manifest["version"] != list(map(int, version.split(".")))):
         raise ValueError(f"Expected Mercury {version} in {package}")

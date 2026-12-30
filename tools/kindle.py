@@ -69,11 +69,20 @@ def jxr(zig, offline=False):
         if offline:
             raise ValueError(f"Missing offline source archive {archive}")
         url = f"https://codeload.github.com/mircomir/jxrlib/tar.gz/{JXR_REV}"
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != JXR_SHA256:
-            raise ValueError("jxrlib download hash mismatch")
-        archive.write_bytes(data)
+        with tempfile.TemporaryDirectory(dir=stage) as directory:
+            temporary = Path(directory) / archive.name
+            digest = hashlib.sha256()
+            size = 0
+            with urllib.request.urlopen(url, timeout=60) as response, temporary.open("xb") as output:
+                while chunk := response.read(64 * 1024):
+                    size += len(chunk)
+                    if size > 32 * 1024 * 1024:
+                        raise ValueError("jxrlib download too large")
+                    digest.update(chunk)
+                    output.write(chunk)
+            if digest.hexdigest() != JXR_SHA256:
+                raise ValueError("jxrlib download hash mismatch")
+            temporary.replace(archive)
     with archive.open("rb") as handle, tempfile.TemporaryDirectory(dir=stage) as tmp:
         if hashlib.file_digest(handle, "sha256").hexdigest() != JXR_SHA256:
             raise ValueError("jxrlib archive hash mismatch")

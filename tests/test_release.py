@@ -164,7 +164,7 @@ class ReleaseTests(unittest.TestCase):
         sdk = self.root / "sdk"
         tools = sdk / "build-tools/37.0.0"
         tools.mkdir(parents=True)
-        (tools / "aapt2.exe").touch()
+        (tools / ("aapt2.exe" if os.name == "nt" else "aapt2")).touch()
         apk = self.root / "application.apk"
         identifier = release.app_config()["identifier"]
         info = (f"package: name='{identifier}' versionName='2.34.56' versionCode='2034056'\n"
@@ -212,7 +212,7 @@ class ReleaseTests(unittest.TestCase):
                 release.build(self.root, "1.0.0", self.root, "zig", False)
             build.assert_not_called()
             os.environ.update(MERCURY_ANDROID_CERT_SHA256="ab:" * 31 + "ab",
-                              MERCURY_ANDROID_KEYSTORE_BASE64="YWJj", MERCURY_ANDROID_KEY_ALIAS="release",
+                              MERCURY_ANDROID_KEYSTORE_BASE64=" YW\nJj \r\n", MERCURY_ANDROID_KEY_ALIAS="release",
                               MERCURY_ANDROID_KEY_PASSWORD="example", MERCURY_ANDROID_STORE_PASSWORD="example")
             key = release.AndroidKey.take()
             self.assertEqual(key.keystore, b"abc")

@@ -4,10 +4,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
+from pathlib import Path
 
 from .common import CLIENT, TARGET, TAURI, app_config, run, sdk_root, tool
 
+AAPT2 = "aapt2.exe" if os.name == "nt" else "aapt2"
 DEV_VERSION = "0.0.1-dev"
 
 
@@ -21,29 +24,43 @@ def npm(*args, env=None, offline=False):
 
 def check_exe(exe, version):
     api = ctypes.WinDLL("version")
+    dword = ctypes.c_uint32
+    pointer = ctypes.c_void_p
+    api.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(dword)]
+    api.GetFileVersionInfoSizeW.restype = dword
+    api.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, dword, dword, pointer]
+    api.GetFileVersionInfoW.restype = ctypes.c_int
+    api.VerQueryValueW.argtypes = [pointer, ctypes.c_wchar_p, ctypes.POINTER(pointer), ctypes.POINTER(ctypes.c_uint)]
+    api.VerQueryValueW.restype = ctypes.c_int
     size = api.GetFileVersionInfoSizeW(str(exe), None)
+    if not size:
+        raise ValueError(f"Cannot read version of {exe}")
     data = ctypes.create_string_buffer(size)
-    info = ctypes.POINTER(ctypes.c_uint32)()
-    length = ctypes.c_uint()
-    if (not size or not api.GetFileVersionInfoW(str(exe), 0, size, data) or
-            not api.VerQueryValueW(data, "\\", ctypes.byref(info), ctypes.byref(length))
-            or length.value < 24 or info[0] != 0xFEEF04BD):
+    if not api.GetFileVersionInfoW(str(exe), 0, size, data):
+        raise ValueError(f"Cannot read version of {exe}")
+
+    def query(key, kind, minimum):
+        value = pointer()
+        length = ctypes.c_uint()
+        if (not api.VerQueryValueW(data, key, ctypes.byref(value), ctypes.byref(length))
+                or not value or length.value < minimum):
+            raise ValueError(f"Cannot read {key} from {exe}")
+        return ctypes.cast(value, kind)
+
+    info = query("\\", ctypes.POINTER(dword), 24)
+    if info[0] != 0xFEEF04BD:
         raise ValueError(f"Cannot read version of {exe}")
     actual = f"{info[4] >> 16}.{info[4] & 65535}.{info[5] >> 16}"
     if actual != version.split("-")[0]:
         raise ValueError(f"Expected Mercury.exe {version}, found {actual}")
     # The fixed numeric resource loses the Dev suffix. Verify the same name
     # and version Windows Explorer and the installer see, even at v0.0.1.
-    translation = ctypes.POINTER(ctypes.c_uint16)()
-    if (not api.VerQueryValueW(data, r"\VarFileInfo\Translation", ctypes.byref(translation), ctypes.byref(length))
-            or length.value < 4):
-        raise ValueError(f"Cannot read product information from {exe}")
+    translation = query(r"\VarFileInfo\Translation", ctypes.POINTER(ctypes.c_uint16), 4)
     root = fr"\StringFileInfo\{translation[0]:04x}{translation[1]:04x}"
     product = "Mercury Dev" if version == DEV_VERSION else "Mercury"
     for name, expected in (("ProductName", product), ("ProductVersion", version), ("FileVersion", version)):
-        field = ctypes.c_wchar_p()
-        if (not api.VerQueryValueW(data, root + "\\" + name, ctypes.byref(field), ctypes.byref(length))
-                or field.value != expected):
+        field = query(root + "\\" + name, ctypes.c_wchar_p, 1)
+        if field.value != expected:
             raise ValueError(f"Expected {name} {expected} in {exe}, found {field.value}")
 
 
@@ -69,14 +86,17 @@ def windows(offline=False):
     check_exe(exe, version)
     shutil.copyfile(exe, stage / f"{product}.exe")
     output = TARGET / f"{stage.name}.zip"
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
-        for name in (f"{product}.exe", "peer_connection_windows.dll", "vcruntime140.dll", "Install.ps1", "README.md"):
-            package.write(stage / name, name)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        temporary = Path(directory) / output.name
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as package:
+            for name in (f"{product}.exe", "peer_connection_windows.dll", "vcruntime140.dll", "Install.ps1", "README.md"):
+                package.write(stage / name, name)
+        temporary.replace(output)
     return output
 
 
 def android_tools(sdk):
-    tools = sorted((sdk / "build-tools").glob("*/aapt2.exe"),
+    tools = sorted((sdk / "build-tools").glob(f"*/{AAPT2}"),
                    key=lambda p: tuple(map(int, re.findall(r"\d+", p.parent.name))))
     if not tools:
         raise ValueError(f"Android SDK build-tools missing in {sdk}")
@@ -84,7 +104,7 @@ def android_tools(sdk):
 
 
 def check_apk_identity(apk, sdk, *, version, code, distribution):
-    info = subprocess.check_output([android_tools(sdk) / "aapt2.exe", "dump", "badging", apk], encoding="utf-8")
+    info = subprocess.check_output([android_tools(sdk) / AAPT2, "dump", "badging", apk], encoding="utf-8")
     package = re.search(r"^package: (.*)$", info, re.M)
     namespace = app_config()["identifier"]
     app_id = namespace if distribution else namespace + ".dev"
