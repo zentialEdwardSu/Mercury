@@ -115,11 +115,11 @@ class MercuryPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun execute(invoke: Invoke) {
-        val args = invoke.getArgs()
-        val action = args.getString("action")
-        val data = args.getJSObject("data") ?: JSObject()
         scope.launch {
             try {
+                val args = invoke.getArgs()
+                val action = args.getString("action")
+                val data = args.getJSObject("data") ?: JSObject()
                 invoke.resolve(when (action) {
                     "language" -> context.resolveLanguage(data)
                     "installUpdate" -> installUpdate(activity, data)

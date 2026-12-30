@@ -3,6 +3,16 @@ use super::{Draft, Item, SqliteStore, Value, io, json};
 use mercury_core::database::sql::{self, params};
 use std::path::PathBuf;
 
+fn read_item(r: &sql::Row<'_>) -> sql::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?,
+        path: PathBuf::from(r.get::<_, String>(1)?),
+        name: r.get(2)?,
+        size: r.get(3)?,
+        modified: r.get(4)?,
+    })
+}
+
 pub(super) fn draft(db: &SqliteStore, fallback: String) -> io::Result<Draft> {
     let name = match db.get::<String>("device_name")?.filter(|n| super::valid(n)) {
         Some(name) => name,
@@ -13,15 +23,7 @@ pub(super) fn draft(db: &SqliteStore, fallback: String) -> io::Result<Draft> {
     };
     let files = db.read(|db| {
         db.prepare("SELECT item_id,path,name,size,modified FROM draft ORDER BY position")?
-            .query_map([], |r| {
-                Ok(Item {
-                    id: r.get(0)?,
-                    path: PathBuf::from(r.get::<_, String>(1)?),
-                    name: r.get(2)?,
-                    size: r.get(3)?,
-                    modified: r.get(4)?,
-                })
-            })?
+            .query_map([], read_item)?
             .collect()
     })?;
     Ok(Draft { name, files })
@@ -106,10 +108,37 @@ pub(super) fn cleanup(db: &SqliteStore) -> io::Result<std::collections::HashSet<
 }
 
 #[cfg(any(test, target_os = "android"))]
+pub(super) fn cleanup_items(
+    db: &SqliteStore,
+) -> io::Result<std::collections::BTreeMap<String, Item>> {
+    db.read(|conn| {
+        conn.prepare("SELECT item_id,path,name,size,modified FROM outbox_payloads")?
+            .query_map([], |r| {
+                let item = read_item(r)?;
+                Ok((item.id.clone(), item))
+            })?
+            .collect()
+    })
+}
+
+fn stage_cleanup(tx: &sql::Transaction<'_>, item: &str) -> sql::Result<()> {
+    tx.execute("INSERT OR IGNORE INTO outbox_cleanup VALUES(?)", [item])?;
+    // Folder item IDs do not encode their staging path. Record it before retiring
+    // the draft, so a restart only removes the specific copy we handed off.
+    #[cfg(any(test, target_os = "android"))]
+    tx.execute(
+        "INSERT OR IGNORE INTO outbox_payloads
+         SELECT item_id,path,name,size,modified FROM draft WHERE item_id=?",
+        [item],
+    )?;
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "android"))]
 pub(super) fn withdraw(db: &SqliteStore, item: &str) -> io::Result<()> {
     db.write(|tx| {
+        stage_cleanup(tx, item)?;
         tx.execute("DELETE FROM draft WHERE item_id=?", [item])?;
-        tx.execute("INSERT OR IGNORE INTO outbox_cleanup VALUES(?)", [item])?;
         Ok(())
     })
 }
@@ -146,14 +175,11 @@ pub(super) fn append(
         )?;
         match completed {
             Some(Completion::Sent(item)) => {
-                tx.execute("DELETE FROM draft WHERE item_id=?", [item])?;
-                // The Android private copy can outlive this commit.
                 #[cfg(target_os = "android")]
-                tx.execute("INSERT OR IGNORE INTO outbox_cleanup VALUES(?)", [item])?;
+                stage_cleanup(tx, item)?;
+                tx.execute("DELETE FROM draft WHERE item_id=?", [item])?;
             }
-            Some(Completion::Suppress(item)) => {
-                tx.execute("INSERT OR IGNORE INTO outbox_cleanup VALUES(?)", [item])?;
-            }
+            Some(Completion::Suppress(item)) => stage_cleanup(tx, item)?,
             None => (),
         }
         Ok(())

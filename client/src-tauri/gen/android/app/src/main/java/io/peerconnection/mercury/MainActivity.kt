@@ -56,11 +56,12 @@ class MainActivity : TauriActivity() {
     if (intent.action == Intent.ACTION_SEND) (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)?.let { streams.add(it) }
     else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { streams.addAll(it) }
     intent.clipData?.let { clip -> for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let { streams.add(it) } }
+    intent.clipData = null
     val readable = streams.filter { uri ->
       runCatching {
-        require(uri.scheme == "content")
+        require(uri.scheme == "content" && uri.authority?.substringAfterLast('@') != "$packageName.fileprovider")
         // ShareHub uses the reported extension for its private staging file.
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
           val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
           if (column >= 0 && cursor.moveToFirst()) cursor.getString(column)?.let { name ->
             require('/' !in name && '\\' !in name && name.substringAfterLast('.', "").toByteArray().size <= 218)

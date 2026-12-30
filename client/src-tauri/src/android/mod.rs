@@ -164,10 +164,9 @@ impl Host {
             call(&self.state.app, "claimShares", json!({}))?;
             // ShareHub may supply an image and its caption in the same intent.
             // Use its stable UUID so retrying an interrupted claim cannot duplicate text.
-            let batch: Value =
-                serde_json::from_slice(&fs::read(&manifest).map_err(err)?).map_err(err)?;
+            let batch = outbox::read_manifest(&self.state.root)?;
             let mut invalid = false;
-            for entry in batch["items"].as_array().ok_or("share_missing")? {
+            for entry in &batch.items {
                 if !matches!(entry["kind"].as_str(), Some("text" | "url")) {
                     continue;
                 }
@@ -175,12 +174,7 @@ impl Host {
                 let Some(text) = entry["text"].as_str().filter(|s| !s.trim().is_empty()) else {
                     continue;
                 };
-                if text.len() > 1024 * 1024
-                    || id.len() != 32
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                {
+                if text.len() > 1024 * 1024 || !valid_id(&id) {
                     invalid = true;
                     continue;
                 }
@@ -192,7 +186,7 @@ impl Host {
                     model.notify_view();
                 }
             }
-            let result = outbox::consume_shares(&self.state.root);
+            let result = outbox::consume_shares(&self.state.root, batch);
             let mut model = self.shared.lock().unwrap();
             let files = outbox::pending_except(&model.db, &self.state.root, &model.deferred)?;
             if model.draft.files != files {

@@ -20,6 +20,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import app.tauri.plugin.JSObject
 import java.io.File
 import java.text.Normalizer
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +56,7 @@ internal object FolderPaths {
 
     fun uniqueRoot(requested: String, occupied: Set<String>): String {
         val root = segment(requested)
-        if (root.lowercase() !in occupied) return root
+        if (root.lowercase(Locale.ROOT) !in occupied) return root
         for (index in 1..maxItems) {
             val suffix = " ($index)"
             var prefix = root
@@ -63,7 +64,7 @@ internal object FolderPaths {
                 prefix = prefix.substring(0, prefix.offsetByCodePoints(prefix.length, -1))
             }
             val proposal = prefix.trimEnd() + suffix
-            if (proposal.lowercase() !in occupied) return segment(proposal)
+            if (proposal.lowercase(Locale.ROOT) !in occupied) return segment(proposal)
         }
         error("io")
     }
@@ -276,7 +277,7 @@ internal object FolderTransfer {
                 val names = mutableSetOf<String>()
                 if (children.isEmpty()) check(++count <= FolderPaths.maxItems) { "too_large" }
                 for (child in children) {
-                    require(names.add(Normalizer.normalize(child.name, Normalizer.Form.NFC).lowercase())) { "unsafe_name" }
+                    require(names.add(Normalizer.normalize(child.name, Normalizer.Form.NFC).lowercase(Locale.ROOT))) { "unsafe_name" }
                     visit(child, dest, relative)
                 }
             } else {
@@ -311,6 +312,7 @@ internal object FolderTransfer {
         // A single file can take longer than the checkpoint lifetime.
         // The Rust receiver owns the tree key across files in this batch.
         trees.entries.removeAll { (other, tree) -> other != key && tree.active == 0 && now - tree.lastUsed > 300_000 }
+        require(key in trees || trees.size < 1024) { "busy" }
         val tree = trees.getOrPut(key) { Tree(rootOf(grant), parts.first()) }
         require(tree.parent == rootOf(grant) && tree.originalName == parts.first()) { "unsafe_name" }
         require(relative !in tree.items && tree.items.size < FolderPaths.maxItems) { "unsafe_name" }
@@ -327,9 +329,9 @@ internal object FolderTransfer {
                     require(checked.directory && checked.name == existing.name) { "file_changed" }
                     checked
                 } else {
-                    val names = resolver.children(parent).mapTo(mutableSetOf()) { it.name.lowercase() }
+                    val names = resolver.children(parent).mapTo(mutableSetOf()) { it.name.lowercase(Locale.ROOT) }
                     val chosen = if (index == 0) FolderPaths.uniqueRoot(requested, names) else requested
-                    require(chosen.lowercase() !in names) { "file_changed" }
+                    require(chosen.lowercase(Locale.ROOT) !in names) { "file_changed" }
                     create(resolver, parent, chosen, true).also { tree.folders[path] = it }
                 }
                 if (directory && index == parts.lastIndex) {
@@ -376,43 +378,54 @@ internal object FolderTransfer {
         val uri = Uri.parse(data.getString("uri"))
         val reservation = reservations[uri] ?: if (commit) error("received_missing") else return JSObject()
         val (tree, relative, parent, entry, name, size) = reservation
-        require(name == data.getString("name") && size == data.getLong("size") &&
-            entry.directory == data.getBoolean("directory")) { "file_changed" }
         val resolver = context.contentResolver
-        require(resolver.hasGrant(treeOf(uri)) && treeOf(uri) == treeOf(tree.parent)) { "permission_denied" }
-        val journal = receipts(context)
-        val published = if (commit) {
+        var owned = entry
+        var canClean = false
+        try {
+            require(resolver.hasGrant(treeOf(uri)) && treeOf(uri) == treeOf(tree.parent)) { "permission_denied" }
+            canClean = true
+            require(name == data.getString("name") && size == data.getLong("size") &&
+                entry.directory == data.getBoolean("directory")) { "file_changed" }
+            val journal = receipts(context)
+            if (!commit) {
+                if (!entry.directory) {
+                    check(removeOwned(resolver, entry)) { "io" }
+                    journal.forget(uri)
+                }
+                tree.items.remove(relative)
+                prune(resolver, tree, relative)
+                return JSObject()
+            }
             val current = resolver.entry(uri)
             require(current.name == entry.name && current.directory == entry.directory) { "file_changed" }
-            val result = if (entry.directory) {
+            if (entry.directory) {
                 require(resolver.children(uri).isEmpty()) { "file_changed" }
-                uri
             } else {
                 require(current.size == size && resolver.children(parent).none { it.name.equals(name, ignoreCase = true) }) {
                     "file_changed"
                 }
                 val renamed = DocumentsContract.renameDocument(resolver, uri, name) ?: error("io")
-                require(treeOf(renamed) == treeOf(parent)) { "permission_denied" }
+                require(treeOf(renamed) == treeOf(parent) && renamed != parent) { "permission_denied" }
+                owned = entry.copy(uri = renamed, name = name)
                 val final = resolver.entry(renamed)
                 require(!final.directory && final.name == name && final.size == size) { "file_changed" }
-                renamed
             }
-            journal.publish(uri, result)
-            result
-        } else {
-            if (!entry.directory) {
-                check(removeOwned(resolver, entry)) { "io" }
-                journal.forget(uri)
-            }
+            journal.publish(uri, owned.uri)
+            return JSObject().put("uri", owned.uri.toString()).put("name", name)
+        } catch (failure: Throwable) {
             tree.items.remove(relative)
-            prune(resolver, tree, relative)
-            null
+            if (canClean) {
+                if (commit && !entry.directory) runCatching {
+                    if (removeOwned(resolver, owned)) receipts(context).forget(uri)
+                }
+                prune(resolver, tree, relative)
+            }
+            throw failure
+        } finally {
+            reservations.remove(uri)
+            tree.active--
+            tree.lastUsed = SystemClock.elapsedRealtime()
         }
-        reservations.remove(uri)
-        tree.active--
-        tree.lastUsed = SystemClock.elapsedRealtime()
-        return if (published == null) JSObject()
-            else JSObject().put("uri", published.toString()).put("name", name)
     }
 
     // Delete only entries created by this transfer that have kept their names

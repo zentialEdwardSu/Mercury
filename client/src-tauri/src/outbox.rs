@@ -1,6 +1,6 @@
 //! Private Android payloads stay in files. SQLite owns the draft, including
 //! send receipts that still need their local payload cleaned up.
-use super::{Item, Model, Result, err};
+use super::{Item, Model, Result, err, valid_id};
 use super::{SqliteStore, persistence};
 use serde::Deserialize;
 use serde_json::Value;
@@ -9,10 +9,6 @@ use std::{
     io::{self, Read},
     path::Path,
 };
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 pub fn records(root: &Path) -> Result<Vec<Item>> {
     let outbox = root.join("mercury-outbox");
@@ -74,20 +70,26 @@ pub fn import(root: &Path, id: &str, name: &str, mut source: impl Read) -> Resul
 }
 
 #[derive(Deserialize)]
-struct Manifest {
-    items: Vec<Value>,
+pub(super) struct Manifest {
+    pub items: Vec<Value>,
+}
+
+pub(super) fn read_manifest(root: &Path) -> Result<Manifest> {
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = fs::File::open(root.join("sharehub/mercury-import.json")).map_err(err)?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64 > MAX {
+        return Err("too_large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(err)
 }
 /// ShareHub only offers a whole-blob read and a clear-all operation. Claim its
 /// manifest on the Android UI thread, then move the private files without a
 /// second copy. A fresh share can arrive while this manifest is being drained.
-pub fn consume_shares(root: &Path) -> Result<()> {
+pub(super) fn consume_shares(root: &Path, batch: Manifest) -> Result<()> {
     let inbox = root.join("sharehub");
     let manifest = inbox.join("mercury-import.json");
-    if !manifest.exists() {
-        return Ok(());
-    }
-    let batch: Manifest =
-        serde_json::from_slice(&fs::read(&manifest).map_err(err)?).map_err(err)?;
     let mut retry = false;
     let mut invalid = false;
     for entry in batch.items {
@@ -169,6 +171,7 @@ fn device_name(name: &str) -> String {
 
 fn forget_copy(db: &SqliteStore, id: &str) -> Result<()> {
     db.write(|tx| {
+        tx.execute("DELETE FROM draft WHERE item_id=?", [id])?;
         tx.execute("DELETE FROM outbox_cleanup WHERE item_id=?", [id])
             .map(drop)
     })
@@ -191,7 +194,21 @@ pub fn finish_cleanup(db: &SqliteStore, root: &Path, item: &Item) -> Result<()> 
             return Err("outbox_invalid".into());
         }
         let base = root.join("mercury-folders");
-        if item.path.canonicalize().map_err(err)? != item.path {
+        let mut dir = base.clone();
+        for component in relative.components() {
+            dir.push(component);
+            match dir.symlink_metadata() {
+                Ok(m) if m.is_symlink() => return Err("outbox_invalid".into()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return forget_copy(db, &item.id),
+                Err(e) => return Err(err(e)),
+            }
+        }
+        if item.path.canonicalize().map_err(err)?
+            != base.canonicalize().map_err(err)?.join(relative)
+            || base.symlink_metadata().map_err(err)?.is_symlink()
+            || item.missing()
+        {
             return Err("outbox_invalid".into());
         }
         if item.name.ends_with('/') {
@@ -220,11 +237,17 @@ pub fn pending_except(
 ) -> Result<Vec<Item>> {
     let mut files = records(root)?;
     let cleanup = persistence::cleanup(db).map_err(err)?;
+    let payloads = persistence::cleanup_items(db).map_err(err)?;
     for id in &cleanup {
         if protected.contains_key(id) {
             continue;
         }
-        if let Some(item) = files.iter().find(|f| &f.id == id) {
+        if let Some(item) = payloads
+            .get(id)
+            .filter(|f| f.path.starts_with(root.join("mercury-folders")))
+        {
+            let _ = finish_cleanup(db, root, item);
+        } else if let Some(item) = files.iter().find(|f| &f.id == id) {
             let _ = finish_cleanup(db, root, item);
         } else if valid_id(id)
             && root
@@ -298,6 +321,40 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_folder_cleanup_preserves_other_staged_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("mercury-folders").join(ID).join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["one.txt", "two.txt"] {
+            fs::write(folder.join(name), "data").unwrap();
+        }
+        let mut model = load(root, "Phone").unwrap();
+        let items = super::super::folders::expand(vec![folder.clone()]).unwrap();
+        let item = items[0].clone();
+        model.draft(|d| d.files = items).unwrap();
+        persistence::withdraw(&model.db, &item.id).unwrap();
+        drop(model);
+        let reopened = load(root, "Phone").unwrap();
+        assert!(!item.path.exists());
+        assert!(folder.join("two.txt").is_file());
+        assert_eq!(reopened.draft.files.len(), 1);
+        assert!(persistence::cleanup(&reopened.db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn manifests_and_import_ids_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("sharehub");
+        fs::create_dir(&inbox).unwrap();
+        let manifest = fs::File::create(inbox.join("mercury-import.json")).unwrap();
+        manifest.set_len(4 * 1024 * 1024 + 1).unwrap();
+        assert!(matches!(read_manifest(root.path()),Err(reason) if reason=="too_large"));
+        assert!(valid_id(ID));
+        assert!(!valid_id(&ID.to_uppercase()));
+    }
+
+    #[test]
     fn incoming_shares_resume_without_overwriting_or_traversing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -312,7 +369,7 @@ mod tests {
             &json!({"items":[item,item,{"id":ID,"file":"../unsafe","kind":"file","name":"bad"}]}),
         )
         .unwrap();
-        assert!(consume_shares(root).is_err());
+        assert!(consume_shares(root, read_manifest(root).unwrap()).is_err());
         assert!(!manifest.exists());
         assert_eq!(records(root).unwrap().len(), 1);
         let missing = "a".repeat(32);
@@ -321,7 +378,7 @@ mod tests {
             &json!({"items":[{"id":missing,"file":missing,"name":"gone","kind":"file"}]}),
         )
         .unwrap();
-        assert!(consume_shares(root).is_err());
+        assert!(consume_shares(root, read_manifest(root).unwrap()).is_err());
         assert!(!manifest.exists());
         assert_eq!(fs::read(&records(root).unwrap()[0].path).unwrap(), b"ok");
     }

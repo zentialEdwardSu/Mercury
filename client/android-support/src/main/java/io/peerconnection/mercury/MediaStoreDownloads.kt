@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.AssetFileDescriptor
+import java.util.Locale
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -117,16 +119,43 @@ internal class MediaStoreDownloads(private val context: Context) {
         val uri = Uri.parse(data.getString("uri"))
         val name = data.getString("name")
         val size = data.getLong("size")
-        val mime = if (DocumentsContract.isTreeUri(uri)) checkedDocument(uri, name, size, data.optBoolean("directory"))
-            else checkedReceived(checkedUri(uri.toString()), name).mimeType
-        if (mime == Document.MIME_TYPE_DIR) return Receipt(uri, name, size, mime)
+        val row = if (DocumentsContract.isTreeUri(uri)) null else checkedReceived(checkedUri(uri.toString()), name)
+        val mime = if (row == null) checkedDocument(uri, name, size, data.optBoolean("directory")) else row.mimeType
+        if (mime == Document.MIME_TYPE_DIR) {
+            require(row == null && data.optBoolean("directory")) { "file_changed" }
+            return Receipt(uri, name, size, mime)
+        }
         // The Downloads index may lag publication. Check the descriptor itself.
         resolver.openAssetFileDescriptor(uri, "r")?.use {
-            require(it.length == size) { "file_changed" }
+            val length = it.length
+            if (length == AssetFileDescriptor.UNKNOWN_LENGTH) {
+                // SAF size was verified by checkedDocument. For Downloads use its owned row.
+                require(row == null || row.size == size) { "file_changed" }
+            } else require(length == size) { "file_changed" }
         } ?: error("received_missing")
         val inferred = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
         return Receipt(uri, name, size, inferred ?: mime ?: "application/octet-stream")
     }
+
+    // Mirror desktop/received.rs. Never hand an arbitrary provider MIME to ACTION_VIEW.
+    private val openTypes = mapOf(
+        "txt" to "text/plain", "pdf" to "application/pdf", "md" to "text/markdown", "csv" to "text/csv",
+        "rtf" to "application/rtf", "doc" to "application/msword", "xls" to "application/vnd.ms-excel",
+        "ppt" to "application/vnd.ms-powerpoint",
+        "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" to "application/vnd.oasis.opendocument.text", "ods" to "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" to "application/vnd.oasis.opendocument.presentation", "epub" to "application/epub+zip",
+        "azw3" to "application/vnd.amazon.ebook", "mobi" to "application/x-mobipocket-ebook",
+        "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "bmp" to "image/bmp",
+        "gif" to "image/gif", "webp" to "image/webp", "tiff" to "image/tiff", "heic" to "image/heic",
+        "avif" to "image/avif", "mp3" to "audio/mpeg", "mp4" to "video/mp4", "avi" to "video/x-msvideo",
+        "flac" to "audio/flac", "mpg" to "video/mpeg", "mkv" to "video/x-matroska", "aac" to "audio/aac",
+        "wav" to "audio/wav", "mov" to "video/quicktime", "webm" to "video/webm", "m4a" to "audio/mp4",
+        "ogg" to "audio/ogg", "zip" to "application/zip", "7z" to "application/x-7z-compressed",
+        "rar" to "application/vnd.rar", "tar" to "application/x-tar", "gz" to "application/gzip"
+    )
 
     private fun containingFolder(uri: Uri): Uri {
         if (DocumentsContract.isTreeUri(uri)) {
@@ -178,8 +207,9 @@ internal class MediaStoreDownloads(private val context: Context) {
                 val intent = Intent(Intent.ACTION_VIEW).apply {
                     if (directory) setDataAndType(containingFolder(file.uri), Document.MIME_TYPE_DIR)
                     else {
-                        require(file.mime != "application/vnd.android.package-archive") { "unsupported_file" }
-                        setDataAndType(file.uri, file.mime)
+                        val type = if (file.mime == Document.MIME_TYPE_DIR) Document.MIME_TYPE_DIR
+                            else openTypes[file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)] ?: error("unsupported_file")
+                        setDataAndType(file.uri, type)
                     }
                     if (!directory || DocumentsContract.isTreeUri(file.uri)) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }

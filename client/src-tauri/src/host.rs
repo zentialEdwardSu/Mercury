@@ -5,11 +5,11 @@ pub(crate) mod android;
 #[cfg(windows)]
 #[path = "desktop/mod.rs"]
 pub(crate) mod desktop;
+#[path = "diagnostics.rs"]
+pub(crate) mod diagnostics;
 #[cfg(windows)]
 #[path = "desktop/mi.rs"]
 mod mi;
-#[path = "diagnostics.rs"]
-pub(crate) mod diagnostics;
 #[cfg(any(target_os = "android", test))]
 #[path = "outbox.rs"]
 mod outbox;
@@ -103,6 +103,12 @@ fn millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 fn id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

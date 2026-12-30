@@ -15,7 +15,7 @@ impl Item {
 }
 
 fn walk(path: PathBuf, prefix: &str, items: &mut Vec<Item>) -> Result<()> {
-    if items.len() >= 10000 || prefix.matches('/').count() >= 32 || prefix.len() > 2048 {
+    if items.len() >= 10000 || prefix.matches('/').count() >= 32 {
         return Err("too_large".into());
     }
     let meta = path.symlink_metadata().map_err(err)?;
@@ -25,7 +25,10 @@ fn walk(path: PathBuf, prefix: &str, items: &mut Vec<Item>) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
             return Err("select_local".into());
         }
     }
@@ -38,10 +41,17 @@ fn walk(path: PathBuf, prefix: &str, items: &mut Vec<Item>) -> Result<()> {
         prefix,
         mercury_core::book::canonical(leaf, false).map_err(err)?
     );
+    if name.len() + usize::from(meta.is_dir()) > 2048 {
+        return Err("too_large".into());
+    }
     if meta.is_file() {
-        let mut file = Item::new(path)?;
-        file.name = name;
-        items.push(file);
+        items.push(Item {
+            id: id(),
+            path,
+            name,
+            size: meta.len(),
+            modified: modified(&meta),
+        });
     } else if meta.is_dir() {
         let mut paths = fs::read_dir(&path)
             .map_err(err)?
@@ -116,13 +126,7 @@ fn validate_png(bytes: &[u8]) -> Result<()> {
 impl Model {
     pub fn add_content(&mut self, data: &Value) -> Result<()> {
         let item_id = match data["importId"].as_str() {
-            Some(v)
-                if v.len() == 32
-                    && v.bytes()
-                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) =>
-            {
-                v.to_owned()
-            }
+            Some(v) if valid_id(v) => v.to_owned(),
             Some(_) => return Err("file_id_invalid".into()),
             None => mercury_core::random_id(),
         };
@@ -205,8 +209,7 @@ impl Model {
             #[cfg(windows)]
             {
                 let dir = self.root.join("mercury-outbox").join(id);
-                if id.len() == 32
-                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                if valid_id(id)
                     && item.path.parent() == Some(&dir)
                     && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
                     && item.path.symlink_metadata().is_ok_and(|m| m.is_file())
