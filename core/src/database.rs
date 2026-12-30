@@ -62,6 +62,15 @@ impl SqliteStore {
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(windows)]
+        match path.symlink_metadata() {
+            Ok(m) if !m.is_file() || crate::storage::is_link(&m) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         let db = Connection::open_with_flags(
             path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -93,6 +102,10 @@ impl SqliteStore {
                 stored_path TEXT, stamp TEXT, uri TEXT, deletable INTEGER, shareable INTEGER, folder INTEGER
             ) STRICT;
             CREATE TABLE IF NOT EXISTS outbox_cleanup(item_id TEXT PRIMARY KEY) STRICT;
+            CREATE TABLE IF NOT EXISTS outbox_payloads(
+                item_id TEXT PRIMARY KEY REFERENCES outbox_cleanup(item_id) ON DELETE CASCADE,
+                path TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS pending_downloads(uri TEXT PRIMARY KEY) STRICT;
             COMMIT;").map_err(io::Error::other)?;
         Ok(Self(Arc::new(Mutex::new(db))))

@@ -79,21 +79,22 @@ impl Commit {
     }
 }
 
+pub(crate) fn is_link(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    m.is_symlink()
+}
+
 fn plain(path: &Path) -> Result<()> {
     for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         match p.symlink_metadata() {
-            Ok(m) => {
-                if m.is_symlink() {
-                    return Err("unsafe_name");
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if m.file_attributes() & 0x400 != 0 {
-                        return Err("unsafe_name");
-                    }
-                }
-            }
+            Ok(m) if is_link(&m) => return Err("unsafe_name"),
+            Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             _ => return Err("io"),
         }
@@ -118,10 +119,13 @@ pub fn source(path: &Path) -> Result<(String, File)> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000).share_mode(1);
+        options
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(1);
     }
     let file = options.open(path).map_err(|_| "io")?;
-    if !file.metadata().map_err(|_| "io")?.is_file() {
+    let metadata = file.metadata().map_err(|_| "io")?;
+    if is_link(&metadata) || !metadata.is_file() {
         return Err("unsafe_name");
     }
     Ok((name.to_owned(), file))
@@ -230,6 +234,25 @@ struct Tree {
     owner: std::sync::Weak<()>,
 }
 
+fn collision_name(stem: &str, ext: &str, number: u32, kindle: bool) -> Result<String> {
+    let suffix = format!(" ({number}){ext}");
+    let budget = book::NAME_LIMIT.saturating_sub(suffix.len());
+    let mut prefix = &stem[..stem.floor_char_boundary(budget)];
+    // Compatibility normalization may expand some characters.
+    while !prefix.is_empty() {
+        let name = format!("{prefix}{suffix}");
+        if book::safe_name(&name, kindle).is_ok() {
+            return Ok(name);
+        }
+        prefix = &prefix[..prefix.floor_char_boundary(prefix.len() - 1)];
+    }
+    Err("unsafe_name")
+}
+
+fn plain_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+}
+
 impl Trees {
     /// Pin the root across arbitrarily slow file transfers. A different
     /// connection must never evict an active tree while sweeping old entries.
@@ -255,7 +278,7 @@ impl Trees {
                 || v.touched.elapsed() < std::time::Duration::from_secs(300)
         });
         if !trees.contains_key(&key) {
-            if trees.len() >= 1024 {
+            if trees.len() >= 1024 || trees.keys().filter(|(p, _, _)| *p == peer).count() >= 128 {
                 return Err("busy");
             }
             let mut target = base.join(root);
@@ -263,8 +286,7 @@ impl Trees {
                 plain(base)?;
                 for number in 0..10000 {
                     if number > 0 {
-                        let candidate = format!("{root} ({number})");
-                        book::safe_name(&candidate, false)?;
+                        let candidate = collision_name(root, "", number, false)?;
                         target = base.join(candidate);
                     }
                     match fs::create_dir(&target) {
@@ -296,7 +318,7 @@ impl Trees {
         let mut dir = tree.root.clone();
         if !external {
             plain(&dir)?;
-            if !dir.is_dir() {
+            if !plain_dir(&dir) {
                 return Err("io");
             }
             for component in tail.split('/').take(tail.matches('/').count()) {
@@ -304,7 +326,7 @@ impl Trees {
                 plain(&dir)?;
                 match fs::create_dir(&dir) {
                     Ok(()) => (),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && plain_dir(&dir) => (),
                     Err(_) => return Err("io"),
                 }
                 plain(&dir)?;
@@ -381,9 +403,8 @@ pub(crate) fn publish(
         let candidate = if i == 0 {
             name.clone()
         } else {
-            format!("{stem} ({i}){ext}")
+            collision_name(stem, ext, i, c.kindle_route())?
         };
-        book::safe_name(&candidate, c.kindle_route())?;
         let dest = inbox.join(candidate);
         if c.kindle {
             let mut options = OpenOptions::new();
@@ -452,6 +473,19 @@ pub(crate) fn publish(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn collisions_preserve_utf8_and_extensions_at_the_name_limit() {
+        let stem = "界".repeat(58) + "ab";
+        assert_eq!(stem.len() + 4, 180);
+        let candidate = collision_name(&stem, ".pdf", 1, true).unwrap();
+        assert_eq!(candidate, "界".repeat(57) + " (1).pdf");
+        let root = "界".repeat(60);
+        assert_eq!(
+            collision_name(&root, "", 1, false).unwrap(),
+            "界".repeat(58) + " (1)"
+        );
+    }
 
     #[derive(Default)]
     struct Calls {
@@ -525,6 +559,34 @@ mod tests {
                 self.calls.discard.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    #[test]
+    fn one_peer_cannot_reserve_the_whole_tree_index() {
+        let trees = Trees::default();
+        let mut offer = Offer {
+            name: "folder/x".into(),
+            kind: String::new(),
+            id: "ab".repeat(16),
+            size: 0,
+            sha256: "00".repeat(32),
+        };
+        for i in 0..128 {
+            offer.kind = format!("tree:{i:032x}");
+            trees
+                .resolve([1; 32], Path::new("inbox"), &offer, true)
+                .unwrap();
+        }
+        offer.kind = format!("tree:{}", "fe".repeat(16));
+        assert_eq!(
+            trees.resolve([1; 32], Path::new("inbox"), &offer, true),
+            Err("busy")
+        );
+        assert!(
+            trees
+                .resolve([2; 32], Path::new("inbox"), &offer, true)
+                .is_ok()
+        );
     }
 
     #[test]

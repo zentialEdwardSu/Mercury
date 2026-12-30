@@ -11,6 +11,7 @@ use std::{
 use unicode_normalization_alignments::UnicodeNormalization;
 
 pub const UNSUPPORTED: &str = "unsupported_file_type";
+pub(crate) const NAME_LIMIT: usize = 180;
 const UNSAFE: &str = "unsafe_name";
 pub(crate) const CHUNK: usize = 65536;
 
@@ -26,7 +27,7 @@ pub fn invisible(c: char) -> bool {
 fn safe(name: &str, kindle: bool) -> Result<()> {
     let unsafe_char = |c: char| invisible(c) || "\\/:*?\"<>|".contains(c);
     if name.is_empty()
-        || name.len() > 180
+        || name.len() > NAME_LIMIT
         || name.trim() != name
         || name.starts_with('.')
         || name.ends_with('.')
@@ -140,8 +141,9 @@ pub fn canonical(name: &str, kindle: bool) -> Result<String> {
         let k = kind(&out)?;
         out.truncate(out.len() - k.len());
         out.push_str(k);
+    } else {
+        safe_name(&out, false)?;
     }
-    safe_name(&out, kindle)?;
     Ok(out)
 }
 fn check(condition: bool) -> Result<()> {
@@ -216,6 +218,12 @@ fn be(b: &[u8], i: usize) -> usize {
 fn short(b: &[u8], i: usize) -> usize {
     u16::from_be_bytes([b[i], b[i + 1]]) as usize
 }
+fn read_eight(f: &mut File, offset: usize) -> Result<[u8; 8]> {
+    let mut buf = [0; 8];
+    f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "io")?;
+    f.read_exact(&mut buf).map_err(|_| UNSUPPORTED)?;
+    Ok(buf)
+}
 fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
     let count = short(&read(f, 76, 2)?, 0);
     check(count >= 2 && be(&read(f, 72, 4)?, 0) == 0)?;
@@ -228,6 +236,7 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
     }
     let start = be(&table, 0);
     let end = be(&table, 8);
+    check(end.saturating_sub(start) >= 132)?;
     let head = read(f, start as u64, 132)?;
     let length = be(&head, 20);
     check(
@@ -246,7 +255,7 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
             },
     )?;
     if length >= 164 {
-        check(read(f, (start + 172) as u64, 8)? == [0; 8])?;
+        check(read_eight(f, start + 172)? == [0; 8])?;
     }
     if be(&head, 128) & 0x40 != 0 {
         let at = start + 16 + length;
@@ -257,7 +266,7 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
         let mut pos = 12;
         for _ in 0..fields {
             check(len - pos >= 8)?;
-            let field = read(f, (at + pos) as u64, 8)?;
+            let field = read_eight(f, at + pos)?;
             let size = be(&field, 4);
             check(be(&field, 0) != 121 && (8..=len - pos).contains(&size))?;
             pos += size;
@@ -272,7 +281,7 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
             be(&table, i * 8 + 8)
         };
         if next - pos == 8 {
-            check(read(f, pos as u64, 8)? != b"BOUNDARY")?;
+            check(&read_eight(f, pos)? != b"BOUNDARY")?;
         }
     }
     Ok(())
