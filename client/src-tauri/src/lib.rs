@@ -7,16 +7,42 @@ use host::desktop;
 mod host;
 mod language;
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    let mut context = tauri::generate_context!();
+    // A TAURI_CONFIG windows array replaces the platform window list.
+    // Set only the Dev title after Tauri merges tauri.windows.conf.json.
+    if cfg!(all(windows, mercury_dev)) {
+        let main = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+            .expect("missing main window");
+        main.title = env!("MERCURY_PRODUCT_NAME").into();
+    }
+    context
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn context_matches_the_distribution_channel() {
-    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let context = app_context();
     let id = if cfg!(mercury_dev) {
         "io.peerconnection.mercury.dev"
     } else {
         "io.peerconnection.mercury"
     };
     assert_eq!(context.config().identifier, id);
+    let main = context
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .unwrap();
+    assert_eq!(main.title, env!("MERCURY_PRODUCT_NAME"));
+    assert!(!main.decorations, "Mercury draws its own Windows title bar");
     assert_eq!(context.package_info().name, env!("MERCURY_PRODUCT_NAME"));
     assert_eq!(
         context.package_info().version.to_string(),
@@ -118,6 +144,6 @@ pub fn run() {
             diagnostics,
             update
         ])
-        .run(tauri::generate_context!())
+        .run(app_context())
         .expect("Mercury failed to start");
 }

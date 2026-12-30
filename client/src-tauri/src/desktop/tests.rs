@@ -106,24 +106,23 @@ fn incoming_offer_restores_minimized_and_tray_windows() {
 
     let temp = tempfile::tempdir().unwrap();
     let state = Arc::new(state::State::open(Some(temp.path().join("state"))).unwrap());
-    let mut context = tauri::generate_context!();
-    context.config_mut().app.windows.clear();
+    let mut context = crate::app_context();
+    let mut main = context.config_mut().app.windows.remove(0);
+    assert_eq!(main.label, "main");
+    main.url = WebviewUrl::External("about:blank".parse().unwrap());
+    main.center = false;
     let app = tauri::Builder::default()
         .any_thread()
         .build(context)
         .unwrap();
-    let window = WebviewWindowBuilder::new(
-        &app,
-        "main",
-        WebviewUrl::External("about:blank".parse().unwrap()),
-    )
-    .data_directory(temp.path().join("webview"))
-    .title("Mercury window test")
-    .focused(false)
-    .skip_taskbar(true)
-    .position(-8000.0, -8000.0)
-    .build()
-    .unwrap();
+    let window = WebviewWindowBuilder::from_config(&app, &main)
+        .unwrap()
+        .data_directory(temp.path().join("webview"))
+        .focused(false)
+        .skip_taskbar(true)
+        .position(-8000.0, -8000.0)
+        .build()
+        .unwrap();
     let mut model = Model::load(state.root()).unwrap();
     model.attention = Some(app.handle().clone());
     let shared = Arc::new(Mutex::new(model));
@@ -135,6 +134,8 @@ fn incoming_offer_restores_minimized_and_tray_windows() {
     let handle = app.handle().clone();
     let worker = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(!window.is_decorated().unwrap());
+            assert_eq!(window.title().unwrap(), env!("MERCURY_PRODUCT_NAME"));
             for tray in [false, true] {
                 if tray {
                     window.hide().unwrap();
@@ -149,6 +150,7 @@ fn incoming_offer_restores_minimized_and_tray_windows() {
                     .unwrap()
                     .ask(json!({"kind":"receive","protocol":"lyra"}));
                 wait_until(|| window.is_visible().unwrap() && !window.is_minimized().unwrap());
+                assert!(!window.is_decorated().unwrap());
                 let mut model = shared.lock().unwrap();
                 assert!(!model.in_tray && model.response.is_none());
                 assert_eq!(model.prompt.take().unwrap()["protocol"], "lyra");

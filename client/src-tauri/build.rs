@@ -29,10 +29,6 @@ fn main() {
         patch["version"] = "0.0.1-dev".into();
         patch["productName"] = "Mercury Dev".into();
         if !android {
-            if patch["app"]["windows"].is_null() {
-                patch["app"]["windows"] = config["app"]["windows"].clone();
-            }
-            patch["app"]["windows"][0]["title"] = "Mercury Dev".into();
             // SAFETY: this build script is single threaded and has not started
             // Tauri or any other library workers. Align the Windows PE resource.
             unsafe { std::env::set_var("TAURI_CONFIG", patch.to_string()) };
