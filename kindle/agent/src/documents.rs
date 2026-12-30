@@ -236,7 +236,7 @@ impl Inbox {
                 id: row.id,
                 name: row.name.clone(),
                 size: row.stat.st_size as u64,
-                time: row.stat.st_mtime as i64,
+                time: row.stat.st_mtime,
             })
             .collect();
         Ok((selected, pages, entries))
@@ -252,33 +252,49 @@ impl Inbox {
         id: u64,
         prepare: impl FnOnce(&str, u64, &str) -> io::Result<()>,
     ) -> io::Result<(String, u64, String)> {
-        let mut browser = Browser::open(root)?;
-        browser.rows = std::mem::take(&mut self.visible);
-        let (name, file) = browser.book(id)?;
-        let expected = &browser
-            .rows
+        let visible = std::mem::take(&mut self.visible);
+        let row = visible
             .iter()
-            .find(|r| r.id == id)
-            .ok_or(io::ErrorKind::NotFound)?
-            .stat;
-        let parent = &browser.stack[0].fd;
-        let meta = file.metadata()?;
-        let stamp = format!("{:?}", meta.modified()?);
-        prepare(&name, meta.len(), &stamp)?;
-        let current = fs::statat(parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(current.st_mode) != FileType::RegularFile
-            || current.st_dev != expected.st_dev
-            || current.st_ino != expected.st_ino
-            || current.st_size != expected.st_size
-            || current.st_mtime != expected.st_mtime
-            || current.st_mtime_nsec != expected.st_mtime_nsec
-            || current.st_ctime != expected.st_ctime
-            || current.st_ctime_nsec != expected.st_ctime_nsec
+            .find(|row| row.id == id && !row.directory)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Self::remove_at(root, &row.name, Some(&row.stat), prepare)
+    }
+
+    pub fn remove_receipt(
+        root: &Path,
+        name: &str,
+        prepare: impl FnOnce(&str, u64, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Self::remove_at(root, name, None, prepare).map(drop)
+    }
+
+    fn remove_at(
+        root: &Path,
+        name: &str,
+        listed: Option<&Stat>,
+        prepare: impl FnOnce(&str, u64, &str) -> io::Result<()>,
+    ) -> io::Result<(String, u64, String)> {
+        if !visible_name(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let parent = fs::open(root, dir_flags(), Mode::empty())?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let file = File::from(fs::openat(&parent, name, flags, Mode::empty())?);
+        let opened = fs::fstat(&file)?;
+        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+            || listed.is_some_and(|expected| !same_file(expected, &opened))
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        fs::unlinkat(parent, name.as_str(), AtFlags::empty())?;
-        Ok((name, meta.len(), stamp))
+        let meta = file.metadata()?;
+        let stamp = format!("{:?}", meta.modified()?);
+        prepare(name, meta.len(), &stamp)?;
+        let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_file(&opened, &current) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        fs::unlinkat(&parent, name, AtFlags::empty())?;
+        Ok((name.to_owned(), meta.len(), stamp))
     }
 }
 
@@ -423,6 +439,17 @@ impl Browser {
     }
 }
 
+fn same_file(expected: &Stat, current: &Stat) -> bool {
+    FileType::from_raw_mode(current.st_mode) == FileType::RegularFile
+        && current.st_dev == expected.st_dev
+        && current.st_ino == expected.st_ino
+        && current.st_size == expected.st_size
+        && current.st_mtime == expected.st_mtime
+        && current.st_mtime_nsec == expected.st_mtime_nsec
+        && current.st_ctime == expected.st_ctime
+        && current.st_ctime_nsec == expected.st_ctime_nsec
+}
+
 fn visible_name(name: &str) -> bool {
     !name.starts_with('.')
         && !name.to_ascii_lowercase().ends_with(".sdr")
@@ -442,6 +469,21 @@ fn dir_flags() -> OFlags {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn receipt_deletion_rechecks_identity_after_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        std::fs::write(&path, "first").unwrap();
+        assert!(
+            Inbox::remove_receipt(dir.path(), "test.txt", |_, _, _| {
+                std::fs::rename(&path, dir.path().join("old.txt"))?;
+                std::fs::write(&path, "other")
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    }
 
     // Pair this with the standalone GTK action test (test-inbox.c).
     #[test]

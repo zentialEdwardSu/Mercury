@@ -84,7 +84,7 @@ pub(super) fn local_name(db: &SqliteStore) -> io::Result<String> {
     {
         return Ok(name);
     }
-    let output = std::process::Command::new("lipc-get-prop")
+    let output = std::process::Command::new("/usr/bin/lipc-get-prop")
         .args(["com.lab126.amazonRegistrationService", "GetDeviceName"])
         .output();
     let mut name = output

@@ -47,7 +47,6 @@ The [request parser](src/ipc.rs) validates the following fields.
 | `remove_selected` | `row` (usize), `revision` (u64) | Removes one item from the outbox draft only (requires matching `revision`). |
 | `send_selected` | `peer` (peer ID), `revision` (u64) | Sends the outbox batch over the active trusted session. |
 | `send_to` | `row` (u64), `peer` (peer ID), `revision` (u64) | Connects to a trusted discovery row and sends the outbox batch after identity verification. |
-| `send_book` | `row` (u64) | Sends a single file handle from the current browse page on the active session. |
 | `accept`, `reject` | `transfer` (string from `file_offer`) | Accepts or rejects a pending incoming transfer or batch offer. |
 | `cancel` | `operation` (from the active handoff, export, or file event) | Cancels the identified operation while it is active. |
 | `disconnect` | *(none)* | Closes the active session and returns to nearby discovery. |

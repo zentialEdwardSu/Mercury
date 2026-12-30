@@ -194,7 +194,7 @@ fn device_slow_export() {
     rt.block_on(async {
         let server = Server::start(Path::new(HOME)).unwrap();
         store::init().unwrap();
-        let mut app = App::open(server, rt.clone(), 0).unwrap();
+        let mut app = App::open(server, rt.clone()).unwrap();
         app.services.export = true;
         timeout(Duration::from_secs(65), run(&mut app))
             .await

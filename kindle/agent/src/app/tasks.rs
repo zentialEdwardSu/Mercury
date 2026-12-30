@@ -3,7 +3,6 @@ use mercury_core::Command;
 use peer_platform_kindle::KindleTransferGuard;
 use serde_json::json;
 use std::{
-    fs::File,
     io,
     path::Path,
     process::Stdio,
@@ -268,21 +267,6 @@ impl App {
         .await
     }
 
-    pub(super) fn send_file(&mut self, name: String, file: File) -> io::Result<()> {
-        if self.file_busy() || self.tasks.reserved() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let (_, peer) = self.identity()?;
-        let pending = store::Transfer {
-            size: file.metadata()?.len(),
-            name: name.clone(),
-            peer,
-            received: false,
-        };
-        self.file_command(Command::Handle(name, file))?;
-        self.tasks.active = Some(pending);
-        Ok(())
-    }
     pub(super) async fn show_inbox(&mut self, page: usize) -> io::Result<()> {
         let (page, pages, entries) =
             self.inbox

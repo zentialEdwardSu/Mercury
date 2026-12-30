@@ -26,7 +26,7 @@ pub(super) fn locate(path: &Path, book: bool) -> Result<Option<Notes>, &'static 
         "SELECT DISTINCT json_array(p_cdeKey,p_titles_0_nominal)
         FROM Entries WHERE p_location={name} AND p_cdeType='PDOC' LIMIT 2;"
     );
-    let rows = sqlite(Path::new("/var/local/cc.db"), &sql, true).map_err(|_| missing)?;
+    let rows = sqlite(Path::new("/var/local/cc.db"), &sql).map_err(|_| missing)?;
     let (key, title): (String, Option<String>) =
         serde_json::from_str(rows.trim()).map_err(|_| missing)?;
     if key.is_empty()
@@ -87,11 +87,11 @@ impl Notes {
                     AND json_extract(serialized_payload,'$.type') IS NOT NULL
                     ORDER BY json_extract(serialized_payload,'$.start_position.shortPosition'),annotation_id LIMIT 10001;
                     COMMIT;");
-                let data = sqlite(&file.path(), &sql, true)?;
-                if let Some(map) = parse(&data, book)? {
-                    if found.replace(map).is_some() {
-                        return Err(bad());
-                    }
+                let data = sqlite(&file.path(), &sql)?;
+                if let Some(map) = parse(&data, book)?
+                    && found.replace(map).is_some()
+                {
+                    return Err(bad());
                 }
             }
         }

@@ -30,8 +30,7 @@ pub struct Request {
     pub op: Op,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     Lan,
     P2p,
@@ -143,9 +142,6 @@ pub enum Op {
         row: u64,
         peer: String,
         revision: u64,
-    },
-    SendBook {
-        row: u64,
     },
     Accept {
         transfer: String,
@@ -412,7 +408,7 @@ mod tests {
             r#"{"v":1,"gen":0,"id":4,"op":"discover","network":"lan"}"#,
             r#"{"v":2,"gen":0,"id":1,"op":"hello"}"#,
             r#"{"v":1,"gen":0,"id":0,"op":"hello"}"#,
-            r#"{"v":1,"gen":0,"id":1,"op":"send_book","row":1,"path":"x"}"#,
+            r#"{"v":1,"gen":0,"id":1,"op":"select","row":1,"path":"x"}"#,
             r#"{"v":1,"gen":0,"id":1,"op":"hello","extra":1}"#,
             r#"{"v":1,"gen":0,"id":1,"op":"pin","code":123456}"#,
         ] {

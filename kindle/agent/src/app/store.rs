@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 use std::{
     fmt::Write as _,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -30,25 +30,65 @@ pub(super) fn literal(text: &str) -> String {
     out
 }
 
-pub(super) fn sqlite(path: &Path, sql: &str, readonly: bool) -> io::Result<String> {
-    let mut sqlite = Command::new("/usr/bin/sqlite3");
-    if readonly {
-        sqlite.arg("-readonly");
-    }
-    let mut cmd = sqlite
-        .args(["-batch", "-bail", "-noheader", "-init", "/dev/null"])
+pub(super) fn sqlite(path: &Path, sql: &str) -> io::Result<String> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cmd = Command::new("/usr/bin/sqlite3")
+        .args([
+            "-readonly",
+            "-batch",
+            "-bail",
+            "-noheader",
+            "-init",
+            "/dev/null",
+            "--",
+        ])
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let input = writeln!(cmd.stdin.take().unwrap(), ".timeout 2000\n{sql}");
-    let out = cmd.wait_with_output()?;
-    input?;
-    if !out.status.success() {
-        return Err(io::Error::other("history unavailable"));
-    }
-    String::from_utf8(out.stdout).map_err(io::Error::other)
+    let mut input = cmd.stdin.take().unwrap();
+    let output = cmd.stdout.take().unwrap();
+    // Drain both pipes independently of the deadline, including a blocked writer.
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || writeln!(input, ".timeout 2000\n{sql}"));
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            output.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            String::from_utf8(bytes).map_err(io::Error::other)
+        });
+        let status = loop {
+            match cmd.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                other => {
+                    let _ = cmd.kill();
+                    let _ = cmd.wait();
+                    return Err(other
+                        .err()
+                        .unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+                }
+            }
+        };
+        writer
+            .join()
+            .map_err(|_| io::Error::other("sqlite input"))??;
+        let text = reader
+            .join()
+            .map_err(|_| io::Error::other("sqlite output"))??;
+        if !status.success() {
+            return Err(io::Error::other("history unavailable"));
+        }
+        Ok(text)
+    })
 }
 
 static DB: OnceLock<SqliteStore> = OnceLock::new();
@@ -186,11 +226,12 @@ pub(super) fn delete_received(receipt: u64) -> io::Result<()> {
         "SELECT name,size,stamp FROM transfers WHERE receipt=? AND incoming=1 AND status='saved' AND stamp IS NOT NULL",
         [receipt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
     let dir = Path::new(super::INBOX);
-    prepare_delete(&name, size, &stamp)?;
-    if fingerprint(dir, &name, size)? != stamp {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    std::fs::remove_file(dir.join(&name))?;
+    crate::documents::Inbox::remove_receipt(dir, &name, |_, current_size, current_stamp| {
+        if current_size != size || current_stamp != stamp {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        prepare_delete(&name, size, &stamp)
+    })?;
     mark_deleted(&name, size, &stamp)
 }
 

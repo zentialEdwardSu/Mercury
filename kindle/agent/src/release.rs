@@ -101,6 +101,7 @@ impl Release {
                 break;
             }
         }
+        notes.retain(|c| !matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
         Ok(notes)
     }
 }
@@ -140,6 +141,12 @@ mod tests {
             .notes(b"## Mercury v1.10.1\n### Fixes\n- [Fix](https://github.com/test)\n")
             .unwrap();
         assert_eq!(notes, "Fixes\n- Fix\n");
+        assert_eq!(
+            release
+                .notes("## Mercury v1.10.1\n- \u{202e}Fix\u{2069}\n".as_bytes())
+                .unwrap(),
+            "- Fix\n"
+        );
         let large = format!("## Mercury v1.10.1\n- {}", "✓".repeat(5000));
         assert!(release.notes(large.as_bytes()).unwrap().len() <= NOTES_LIMIT);
     }

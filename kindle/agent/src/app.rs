@@ -99,7 +99,7 @@ pub fn run() -> io::Result<()> {
         let home = Path::new(HOME);
         let ipc = Server::start(home)?;
         store::init()?;
-        let mut app = App::open(ipc, executor.clone(), 0)?;
+        let mut app = App::open(ipc, executor.clone())?;
         let pid_path = home.join("service.pid");
         {
             use std::io::Write;
@@ -206,7 +206,7 @@ fn cancel_target(
 }
 
 impl App {
-    fn open(ipc: Server, executor: Arc<Runtime>, last_request: u64) -> io::Result<Self> {
+    fn open(ipc: Server, executor: Arc<Runtime>) -> io::Result<Self> {
         let aliases = Aliases::load(store::db())?;
         let runtime =
             PeerRuntime::open_compact(Path::new(HOME).join("runtime")).map_err(runtime_error)?;
@@ -227,7 +227,7 @@ impl App {
             power: Arc::new(KindlePowerManager::start()?),
             documents: Browser::open(Path::new(DOCUMENTS))?,
             inbox: Default::default(),
-            last_request,
+            last_request: 0,
             generation: 0,
             operation_serial: 0,
             radio: Radio::default(),
@@ -666,14 +666,6 @@ impl App {
                     return Err(io::ErrorKind::NotFound.into());
                 }
                 self.send_selected().await
-            }
-            Op::SendBook { row } => {
-                if self.offer_id().is_some() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                let (name, file) = self.documents.book(row)?;
-                self.send_file(name, file)?;
-                self.publish_file_preparing().await
             }
             Op::Accept { transfer } => {
                 self.reply_offer(transfer, true)?;
@@ -1202,10 +1194,6 @@ impl App {
         Ok(())
     }
 
-    fn offer_id(&self) -> Option<&str> {
-        self.radio.connected()?.file.offer_id()
-    }
-
     fn file_busy(&self) -> bool {
         self.radio
             .connected()
@@ -1653,7 +1641,7 @@ mod tests {
             store::init().unwrap();
             store::set_overlay(false).unwrap();
             assert!(!store::overlay_enabled().unwrap());
-            let mut app = App::open(server, rt.clone(), 0).unwrap();
+            let mut app = App::open(server, rt.clone()).unwrap();
             let ui = tokio::task::spawn_blocking(move || {
                 let addr = net::SocketAddrUnix::new(cwd.join("mercury.sock")).unwrap();
                 for lap in 0..2 {

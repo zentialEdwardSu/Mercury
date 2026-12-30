@@ -246,26 +246,35 @@ async fn run_tool(
     if *stop.borrow() {
         return Err("export_cancelled");
     }
+    async fn bounded_read(pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+        const MAX: u64 = 1024 * 1024;
+        let mut output = Vec::new();
+        pipe.take(MAX + 1).read_to_end(&mut output).await?;
+        if output.len() as u64 > MAX {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(output)
+    }
     let mut child = tokio::process::Command::from(tool)
+        .env_remove("MERCURY_JXR_DECODER")
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "export_tool")?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let (mut report, mut errors) = (Vec::new(), Vec::new());
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
     let result = tokio::select! {
         biased;
         _ = stop.wait_for(|cancelled| *cancelled) => Err("export_cancelled"),
         _ = tokio::time::sleep(budget) => Err("export_timeout"),
         result = async {
-            tokio::try_join!(child.wait(), stdout.read_to_end(&mut report), stderr.read_to_end(&mut errors))
-        } => result.map(|(status, _, _)| status).map_err(|_| "conversion"),
+            tokio::try_join!(child.wait(), bounded_read(stdout), bounded_read(stderr))
+        } => result.map_err(|_| "conversion"),
     };
     match result {
-        Ok(status) => Ok(Output {
+        Ok((status, report, errors)) => Ok(Output {
             status,
             stdout: report,
             stderr: errors,
@@ -497,6 +506,21 @@ mod tests {
         assert_eq!(output.stderr.len(), 256 * 1024);
     }
 
+    #[tokio::test]
+    async fn excessive_tool_output_stops_the_child() {
+        for stream in ["1", "2"] {
+            let mut tool = Command::new("/bin/sh");
+            tool.arg("-c")
+                .arg(format!("while :; do printf '%4096s' x >&{stream}; done"));
+            let (_cancel, stop) = watch::channel(false);
+            assert_eq!(
+                run_tool(tool, stop, Duration::from_secs(5))
+                    .await
+                    .unwrap_err(),
+                "conversion"
+            );
+        }
+    }
     #[tokio::test]
     async fn export_worker_observes_both_cancellation_and_timeout() {
         for cancel in [false, true] {
