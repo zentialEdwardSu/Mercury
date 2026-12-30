@@ -25,8 +25,23 @@ fn err(s: &str) -> Box<dyn std::error::Error> {
 fn req(v: &V, k: u64) -> Result<&V> {
     v.get(k).ok_or_else(|| err("MISSING_FIELD"))
 }
+fn read_input(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(err("INPUT_SIZE_LIMIT"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(err("INPUT_SIZE_LIMIT"));
+    }
+    Ok(bytes)
+}
 fn diagnose(path: &Path) -> Result<()> {
-    let db = sqlite::Database::open(fs::read(path)?)?;
+    let db = sqlite::Database::open(read_input(path)?)?;
     let actions = db.table("local_action_fragments")?.unwrap_or_default();
     let fragments = db.table("fragments")?.unwrap_or_default().len();
     let deltas = db.table("local_delta_fragments")?.unwrap_or_default().len();
@@ -100,7 +115,7 @@ fn check_nbk_sidecars(path: &Path) -> Result<()> {
 fn read_nbk(path: &Path, diagnostic_only: bool) -> Result<Notebook> {
     check_nbk_sidecars(path)?;
     let before = fs::metadata(path)?;
-    let bytes = fs::read(path)?;
+    let bytes = read_input(path)?;
     check_nbk_sidecars(path)?;
     let after = fs::metadata(path)?;
     if before.len() != after.len()
@@ -200,10 +215,8 @@ fn read_nbk(path: &Path, diagnostic_only: bool) -> Result<Notebook> {
             return Err(err("NBK_UNANNOTATED_FRAGMENT"));
         };
         let kind = *a.first().ok_or_else(|| err("NBK_FRAGMENT_TYPE"))?;
-        if kind == 538 {
-            if root.replace((*v).clone()).is_some() {
-                return Err(err("NBK_DUPLICATE_ROOT"));
-            }
+        if kind == 538 && root.replace((*v).clone()).is_some() {
+            return Err(err("NBK_DUPLICATE_ROOT"));
         }
         fragments.insert(id, (kind, *v));
     }
@@ -215,6 +228,12 @@ fn read_nbk(path: &Path, diagnostic_only: bool) -> Result<Notebook> {
         eids,
     })
 }
+#[derive(Default)]
+struct ContentBudget {
+    visits: usize,
+    active: BTreeSet<*const V>,
+}
+
 struct Notebook {
     eids: BTreeMap<i64, String>,
     symbols: BTreeMap<u64, String>,
@@ -330,7 +349,14 @@ impl Notebook {
         }
         let mut pdf = String::new();
         let mut damaged = false;
-        self.content(&contents[0], &mut pdf, &mut damaged, overlay, 0)?;
+        self.content(
+            &contents[0],
+            &mut pdf,
+            &mut damaged,
+            overlay,
+            0,
+            &mut ContentBudget::default(),
+        )?;
         Ok((w, h, pdf, damaged))
     }
     fn content(
@@ -340,17 +366,29 @@ impl Notebook {
         damaged: &mut bool,
         overlay: bool,
         depth: usize,
+        budget: &mut ContentBudget,
     ) -> Result<()> {
+        budget.visits += 1;
+        if budget.visits > 100_000 {
+            return Err(err("NBK_CONTENT_LIMIT"));
+        }
         if depth > 96 {
             return Err(err("NBK_CONTENT_DEPTH"));
         }
         if let V::Annot(ids, value) = v {
             if ids == &[608] {
-                return self.content(value, out, damaged, overlay, depth + 1);
+                return self.content(value, out, damaged, overlay, depth + 1, budget);
             }
         }
         if matches!(v, V::Sym(_) | V::Text(_) | V::Annot(_, _)) {
-            return self.content(self.fragment(v, 608)?, out, damaged, overlay, depth + 1);
+            let fragment = self.fragment(v, 608)?;
+            let key = std::ptr::from_ref(fragment);
+            if !budget.active.insert(key) {
+                return Err(err("NBK_CONTENT_CYCLE"));
+            }
+            let result = self.content(fragment, out, damaged, overlay, depth + 1, budget);
+            budget.active.remove(&key);
+            return result;
         }
         let V::Struct(_) = v else {
             return Err(err("NBK_CONTENT"));
@@ -379,14 +417,19 @@ impl Notebook {
         }
         if let Some(list) = v.get(146) {
             for c in list.list()? {
-                self.content(c, out, damaged, overlay, depth + 1)?
+                self.content(c, out, damaged, overlay, depth + 1, budget)?
             }
         }
         if let Some(story) = v.get(176) {
             let story = self.fragment(story, 259)?;
-            for c in req(story, 146)?.list()? {
-                self.content(c, out, damaged, overlay, depth + 1)?
+            let key = std::ptr::from_ref(story);
+            if !budget.active.insert(key) {
+                return Err(err("NBK_CONTENT_CYCLE"));
             }
+            for c in req(story, 146)?.list()? {
+                self.content(c, out, damaged, overlay, depth + 1, budget)?
+            }
+            budget.active.remove(&key);
         }
         if let Some(kind) = self.optional(v, "nmdl.type") {
             match self.reference(kind)?.as_str() {
@@ -454,13 +497,14 @@ impl Notebook {
             .map(|v| decode(v.blob()?, count))
             .transpose()?
             .unwrap_or_else(|| vec![100; count]);
-        let [left, top, right, bottom] = [
+        let bounds = [
             bounds[0].num()?,
             bounds[1].num()?,
             bounds[2].num()?,
             bounds[3].num()?,
         ];
-        if right < left || bottom < top {
+        let [left, top, right, bottom] = bounds;
+        if !bounds.iter().all(|v| v.is_finite()) || right < left || bottom < top {
             return Err(err("NBK_STROKE_BOUNDS"));
         }
         for i in 0..count {
@@ -549,7 +593,7 @@ fn decode(data: &[u8], count: usize) -> Result<Vec<i64>> {
         return Err(err("NBK_STROKE_ENCODING"));
     }
     let mut payload = &data[6..];
-    let nibs = ion::take(&mut payload, (count + 1) / 2)?;
+    let nibs = ion::take(&mut payload, count.div_ceil(2))?;
     if count % 2 != 0 && nibs.last().unwrap() & 15 != 0 {
         return Err(err("NBK_STROKE_PADDING"));
     }
@@ -647,7 +691,7 @@ fn fixed(
     if output.exists() {
         return Err(err("OUTPUT_EXISTS"));
     }
-    let source = fs::read(source)?;
+    let source = read_input(source)?;
     let original = original_pdf(&source)?;
     let mut ink = BTreeMap::<usize, Vec<pdf_overlay::Canvas>>::new();
     let mut damaged_pages = BTreeSet::new();
@@ -656,7 +700,7 @@ fn fixed(
     if let Some((nbk, mapping)) = notes {
         let notebook = read_nbk(nbk, false)?;
         let pages = notebook.page_entries()?;
-        let map = fs::read_to_string(mapping)?;
+        let map = String::from_utf8(read_input(mapping)?)?;
         let mut references = BTreeMap::<String, usize>::new();
         for line in map.lines() {
             if line.trim().is_empty() {
@@ -779,9 +823,9 @@ fn run() -> Result<()> {
         if args.len() != 6 {
             return Err(err("USAGE"));
         }
-        let source = fs::read(&input)?;
+        let source = read_input(&input)?;
         let notebook = read_nbk(Path::new(&args[3]), false)?;
-        let mapping = fs::read_to_string(&args[4])?;
+        let mapping = String::from_utf8(read_input(&args[4])?)?;
         let output = PathBuf::from(&args[5]);
         if output.exists() {
             return Err(err("OUTPUT_EXISTS"));
@@ -812,7 +856,7 @@ fn run() -> Result<()> {
         if args.len() != 3 {
             return Err(err("USAGE"));
         }
-        let bytes = fs::read(&input)?;
+        let bytes = read_input(&input)?;
         let count = pdf_overlay::page_count(original_pdf(&bytes)?)?;
         println!("{{\"pages\":{count}}}");
         return Ok(());
@@ -915,7 +959,7 @@ fn run() -> Result<()> {
         if args.len() != 3 {
             return Err(err("USAGE"));
         }
-        let bytes = fs::read(&input)?;
+        let bytes = read_input(&input)?;
         let ranges = kfx::page_ranges(&bytes)?;
         let contiguous = ranges.windows(2).all(|r| r[0].end == r[1].start);
         println!("{{\"pages\":{},\"contiguous\":{contiguous}}}", ranges.len());
@@ -925,7 +969,7 @@ fn run() -> Result<()> {
         if args.len() != 3 {
             return Err(err("USAGE"));
         }
-        let bytes = fs::read(&input)?;
+        let bytes = read_input(&input)?;
         let book = kfx::reflow_book(&bytes)?;
         let entities = kfx::entities(&bytes)?;
         let symbols = kfx::symbols(&bytes)?;
@@ -960,7 +1004,7 @@ fn run() -> Result<()> {
         if args.len() != 3 {
             return Err(err("USAGE"));
         }
-        let bytes = fs::read(&input)?;
+        let bytes = read_input(&input)?;
         let entities = kfx::entities(&bytes)?;
         let pdf_count = entities
             .iter()
@@ -976,7 +1020,7 @@ fn run() -> Result<()> {
         if args.len() != 4 {
             return Err(err("USAGE"));
         }
-        let bytes = fs::read(&input)?;
+        let bytes = read_input(&input)?;
         let pdf = kfx::original_pdf(&bytes)?;
         let output = PathBuf::from(&args[3]);
         let mut file = fs::OpenOptions::new()

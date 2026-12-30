@@ -174,7 +174,7 @@ fn value(data: &mut &[u8], depth: usize) -> Result<Value> {
             Ok(Value::Struct(map))
         }
         14 => {
-            let n = var(&mut b)? as usize;
+            let n = usize::try_from(var(&mut b)?).map_err(|_| err("ION_LENGTH"))?;
             let mut annotations = take(&mut b, n)?;
             let mut ids = Vec::new();
             while !annotations.is_empty() {

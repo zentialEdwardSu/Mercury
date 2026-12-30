@@ -127,7 +127,7 @@ fn bmp(path: &Path) -> Result<Image<'static>> {
         };
         file.seek(SeekFrom::Start((start + input_y * row) as u64))?;
         file.read_exact(&mut buffer)?;
-        for pixel in buffer.chunks_exact_mut(3) {
+        for pixel in buffer.as_chunks_mut::<3>().0 {
             pixel.swap(0, 2);
         }
         encoder.write_all(&buffer)?;
@@ -157,9 +157,13 @@ impl Decoder {
         if let Some(path) = &self.executable {
             return Ok(path.clone());
         }
-        let path = if let Some(path) = std::env::var_os("MERCURY_JXR_DECODER") {
-            PathBuf::from(path)
-        } else {
+        #[cfg(any(test, debug_assertions))]
+        if let Some(path) = std::env::var_os("MERCURY_JXR_DECODER") {
+            let path = PathBuf::from(path);
+            self.executable = Some(path.clone());
+            return Ok(path);
+        }
+        let path = {
             let mut local = std::env::current_exe()?;
             local.set_file_name(if cfg!(windows) {
                 "mercury-jxr.exe"
@@ -237,7 +241,9 @@ impl Decoder {
         })();
         let _ = fs::remove_file(&input);
         let _ = fs::remove_file(&output);
-        fs::remove_dir(&self.directory)?;
-        result
+        let cleanup = fs::remove_dir(&self.directory);
+        let image = result?;
+        cleanup?;
+        Ok(image)
     }
 }

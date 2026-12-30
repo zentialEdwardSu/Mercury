@@ -410,10 +410,14 @@ impl<'a> Document<'a> {
                 doc.trailer.entry(k).or_insert(v);
             }
         }
-        if doc.entries.len() > 2_000_000 {
+        Ok(doc)
+    }
+    fn insert_xref(&mut self, id: u32, entry: Entry) -> Result<()> {
+        if self.entries.len() >= 2_000_000 && !self.entries.contains_key(&id) {
             return Err(err("PDF_XREF_LIMIT"));
         }
-        Ok(doc)
+        self.entries.entry(id).or_insert(entry);
+        Ok(())
     }
     fn xref(&mut self, offset: usize) -> Result<BTreeMap<Vec<u8>, Value>> {
         let mut p = Parser::new(
@@ -447,7 +451,7 @@ impl<'a> Document<'a> {
                         b"f" => Entry::Free,
                         _ => return Err(err("PDF_XREF_ENTRY")),
                     };
-                    self.entries.entry(id).or_insert(entry);
+                    self.insert_xref(id, entry)?;
                 }
             }
             return Ok(p.value(0)?.dict()?.clone());
@@ -487,7 +491,7 @@ impl<'a> Document<'a> {
         if !records.remainder().is_empty() {
             return Err(err("PDF_XREF_RECORD"));
         }
-        for range in index.chunks_exact(2) {
+        for range in index.as_chunks::<2>().0 {
             let first = u32::try_from(range[0]).map_err(|_| err("PDF_OBJECT_ID"))?;
             let count = u32::try_from(range[1]).map_err(|_| err("PDF_XREF_LIMIT"))?;
             if count > 2_000_000 {
@@ -522,7 +526,7 @@ impl<'a> Document<'a> {
                     ),
                     _ => return Err(err("PDF_XREF_ENTRY")),
                 };
-                self.entries.entry(id).or_insert(entry);
+                self.insert_xref(id, entry)?;
             }
         }
         if records.next().is_some() {
@@ -634,10 +638,7 @@ impl<'a> Document<'a> {
         let mut pages = Vec::new();
         self.walk(
             get(root.dict()?, b"/Pages")?.reference()?,
-            None,
-            None,
-            None,
-            0,
+            PageAttributes::default(),
             &mut BTreeSet::new(),
             &mut pages,
             0,
@@ -650,10 +651,7 @@ impl<'a> Document<'a> {
     fn walk(
         &self,
         id: (u32, u16),
-        resources: Option<(u32, u16)>,
-        media: Option<[f64; 4]>,
-        crop: Option<[f64; 4]>,
-        rotation: i64,
+        inherited: PageAttributes,
         seen: &mut BTreeSet<(u32, u16)>,
         out: &mut Vec<Page>,
         depth: usize,
@@ -661,6 +659,12 @@ impl<'a> Document<'a> {
         if depth > 64 || !seen.insert(id) || out.len() > 100000 {
             return Err(err("PDF_PAGE_TREE"));
         }
+        let PageAttributes {
+            resources,
+            media,
+            crop,
+            rotation,
+        } = inherited;
         let object = self.object(id.0, id.1)?;
         let d = object.dict()?;
         let media = d
@@ -675,7 +679,7 @@ impl<'a> Document<'a> {
             .or(crop);
         let rotation = d
             .get(b"/Rotate".as_slice())
-            .map(|v| v.number().map(|v| v as i64))
+            .map(|v| self.resolve(v)?.number().map(|v| v as i64))
             .transpose()?
             .unwrap_or(rotation);
         let typ = get(d, b"/Type")?.bytes()?;
@@ -699,10 +703,12 @@ impl<'a> Document<'a> {
             for child in kids.arr()? {
                 self.walk(
                     child.reference()?,
-                    resources,
-                    media,
-                    crop,
-                    rotation,
+                    PageAttributes {
+                        resources,
+                        media,
+                        crop,
+                        rotation,
+                    },
                     seen,
                     out,
                     depth + 1,
@@ -731,6 +737,13 @@ impl<'a> Document<'a> {
         Ok(coords)
     }
 }
+#[derive(Clone, Copy, Default)]
+struct PageAttributes {
+    resources: Option<(u32, u16)>,
+    media: Option<[f64; 4]>,
+    crop: Option<[f64; 4]>,
+    rotation: i64,
+}
 struct Page {
     id: (u32, u16),
     media: [f64; 4],
@@ -758,6 +771,9 @@ impl Canvas {
         let mut bounds = None::<[f64; 4]>;
         for token in self.operators.split_whitespace() {
             if let Ok(n) = token.parse::<f64>() {
+                if !n.is_finite() {
+                    return Err(err("PDF_INK_OPERATORS"));
+                }
                 operands.push(n);
                 continue;
             }
@@ -958,11 +974,23 @@ fn object(
 ) -> Result<()> {
     let offset = usize::try_from(output.stream_position()?).map_err(|_| err("PDF_TOO_LARGE"))?;
     offsets.insert(id.0, (offset, id.1));
-    write!(output, "{} {} obj\n", id.0, id.1)?;
+    writeln!(output, "{} {} obj", id.0, id.1)?;
     output.write_all(data)?;
     output.write_all(b"\nendobj\n")?;
     if output.stream_position()? > 1 << 30 {
         return Err(err("PDF_TOO_LARGE"));
     }
     Ok(())
+}
+
+#[test]
+fn ink_requires_finite_operands() {
+    for value in ["NaN", "inf", "-inf", "1e999"] {
+        let canvas = Canvas {
+            width: 10.,
+            height: 10.,
+            operators: format!("{value} 2 m"),
+        };
+        assert!(canvas.ink_bounds().is_err());
+    }
 }

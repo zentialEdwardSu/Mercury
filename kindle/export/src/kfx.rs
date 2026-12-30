@@ -39,7 +39,7 @@ fn plain(info: &ion::Value) -> Result<()> {
     Ok(())
 }
 
-pub fn entities(data: &[u8]) -> Result<Vec<Entity<'_>>> {
+fn container_header(data: &[u8]) -> Result<(&[u8], ion::Value)> {
     if data.starts_with(b"\xeaDRMION\xee") {
         return Err(err("PROTECTED_CONTENT"));
     }
@@ -50,9 +50,18 @@ pub fn entities(data: &[u8]) -> Result<Vec<Entity<'_>>> {
         return Err(err("KFX_VERSION"));
     }
     let header_len = le(&data[6..10]);
+    if header_len < 18 {
+        return Err(err("KFX_HEADER"));
+    }
     let header = span(data, 0, header_len)?;
     let info = ion::parse(span(header, le(&data[10..14]), le(&data[14..18]))?)?;
     plain(&info)?;
+    Ok((header, info))
+}
+
+pub fn entities(data: &[u8]) -> Result<Vec<Entity<'_>>> {
+    let (header, info) = container_header(data)?;
+    let header_len = header.len() as u64;
     let index = span(
         header,
         parameter(&info, 413, None)?,
@@ -62,7 +71,7 @@ pub fn entities(data: &[u8]) -> Result<Vec<Entity<'_>>> {
         return Err(err("KFX_INDEX"));
     }
     let mut result = Vec::new();
-    for entry in index.chunks_exact(24) {
+    for entry in index.as_chunks::<24>().0 {
         let id = le(&entry[..4]) as u32;
         let kind = le(&entry[4..8]) as u32;
         let start = header_len
@@ -295,12 +304,30 @@ fn section_spans(value: &ion::Value, start: u64, length: u64) -> Result<Vec<Elem
     Ok(spans)
 }
 
+#[derive(Default)]
+struct TextBudget {
+    bytes: usize,
+    visits: usize,
+    active: BTreeSet<(u32, usize)>,
+}
+
+impl TextBudget {
+    fn append(&mut self, out: &mut String, s: &str) -> Result<()> {
+        if s.len() > 32 * 1024 * 1024 - self.bytes {
+            return Err(err("KFX_TEXT_LIMIT"));
+        }
+        self.bytes += s.len();
+        out.push_str(s);
+        Ok(())
+    }
+}
+
 struct TextReader {
     fragments: BTreeMap<(u32, u32), ion::Value>,
     used: BTreeSet<(u32, u32)>,
     texts: BTreeMap<u64, String>,
     image_count: usize,
-    image_kinds: BTreeMap<u64, usize>,
+    budget: TextBudget,
     image_refs: BTreeMap<u64, u32>,
 }
 impl TextReader {
@@ -315,31 +342,47 @@ impl TextReader {
             .clone();
         self.walk(&value, None, depth + 1)
     }
-    fn text_value(&self, value: &ion::Value) -> Result<String> {
+    fn text_value(
+        fragments: &BTreeMap<(u32, u32), ion::Value>,
+        value: &ion::Value,
+        out: &mut String,
+        budget: &mut TextBudget,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 64 {
+            return Err(err("KFX_TEXT_DEPTH"));
+        }
+        // Empty fragments can also be referenced repeatedly.
+        budget.visits += 1;
+        if budget.visits > 2_000_000 {
+            return Err(err("KFX_TEXT_LIMIT"));
+        }
         match value {
-            ion::Value::Text(s) => Ok(s.clone()),
+            ion::Value::Text(s) => budget.append(out, s),
             ion::Value::List(items) => {
-                let mut text = String::new();
                 for item in items {
-                    text.push_str(&self.text_value(item)?);
+                    Self::text_value(fragments, item, out, budget, depth + 1)?;
                 }
-                Ok(text)
+                Ok(())
             }
             ion::Value::Struct(_) => {
                 let id = u32::try_from(symbol_number(field(value, 4)?)?)
                     .map_err(|_| err("KFX_TEXT_REFERENCE"))?;
                 let index = usize::try_from(field(value, 403)?.int()?)
                     .map_err(|_| err("KFX_TEXT_REFERENCE"))?;
-                let fragment = self
-                    .fragments
+                let fragment = fragments
                     .get(&(145, id))
                     .ok_or_else(|| err("KFX_TEXT_FRAGMENT_MISSING"))?;
                 let entries = field(fragment, 146)?.list()?;
-                self.text_value(
-                    entries
-                        .get(index)
-                        .ok_or_else(|| err("KFX_TEXT_REFERENCE"))?,
-                )
+                let entry = entries
+                    .get(index)
+                    .ok_or_else(|| err("KFX_TEXT_REFERENCE"))?;
+                if !budget.active.insert((id, index)) {
+                    return Err(err("KFX_TEXT_CYCLE"));
+                }
+                let result = Self::text_value(fragments, entry, out, budget, depth + 1);
+                budget.active.remove(&(id, index));
+                result
             }
             _ => Err(err("KFX_TEXT_CONTENT")),
         }
@@ -370,7 +413,6 @@ impl TextReader {
                     .or(element);
                 if let Some(ion::Value::Sym(kind @ (271 | 272 | 274))) = value.get(159) {
                     self.image_count += 1;
-                    *self.image_kinds.entry(*kind).or_default() += 1;
                     if *kind != 271 {
                         return Err(err("KFX_REFLOW_IMAGE_TYPE_UNSUPPORTED"));
                     }
@@ -383,7 +425,9 @@ impl TextReader {
                 }
                 if let Some(text) = value.get(145) {
                     let eid = eid.ok_or_else(|| err("KFX_TEXT_WITHOUT_ELEMENT"))?;
-                    let text = self.text_value(text)?;
+                    let mut output = String::new();
+                    Self::text_value(&self.fragments, text, &mut output, &mut self.budget, 0)?;
+                    let text = output;
                     if !text.is_empty() && self.texts.insert(eid, text).is_some() {
                         return Err(err("KFX_DUPLICATE_TEXT_ELEMENT"));
                     }
@@ -415,8 +459,7 @@ impl TextReader {
             }
             ion::Value::Text(text) => {
                 let eid = element.ok_or_else(|| err("KFX_TEXT_WITHOUT_ELEMENT"))?;
-                self.texts.entry(eid).or_default().push_str(text);
-                Ok(())
+                self.budget.append(self.texts.entry(eid).or_default(), text)
             }
             ion::Value::Null => Ok(()),
             ion::Value::Int(_) => Err(err("KFX_TEXT_LAYOUT_INT")),
@@ -446,18 +489,17 @@ pub fn reflow_book(data: &[u8]) -> Result<ReflowBook> {
         used: BTreeSet::new(),
         texts: BTreeMap::new(),
         image_count: 0,
-        image_kinds: BTreeMap::new(),
+        budget: TextBudget::default(),
         image_refs: BTreeMap::new(),
     };
     for entity in &entities {
-        if [538, 260, 259, 608, 145, 265, 609].contains(&entity.kind) {
-            if reader
+        if [538, 260, 259, 608, 145, 265, 609].contains(&entity.kind)
+            && reader
                 .fragments
                 .insert((entity.kind, entity.id), value_of(entity)?)
                 .is_some()
-            {
-                return Err(err("KFX_DUPLICATE_FRAGMENT"));
-            }
+        {
+            return Err(err("KFX_DUPLICATE_FRAGMENT"));
         }
     }
     let root = reader
@@ -596,13 +638,7 @@ pub fn reflow_book(data: &[u8]) -> Result<ReflowBook> {
 }
 
 pub fn symbols(data: &[u8]) -> Result<BTreeMap<String, u32>> {
-    let head_len = le(data.get(6..10).ok_or_else(|| err("KFX_HEADER"))?);
-    let head = span(data, 0, head_len)?;
-    let info = ion::parse(span(
-        head,
-        le(head.get(10..14).ok_or_else(|| err("KFX_HEADER"))?),
-        le(head.get(14..18).ok_or_else(|| err("KFX_HEADER"))?),
-    )?)?;
+    let (head, info) = container_header(data)?;
     let len = parameter(&info, 416, Some(0))?;
     if len == 0 {
         return Ok(BTreeMap::new());
@@ -667,4 +703,29 @@ pub fn raw_image<'a>(
         .find(|e| e.kind == 417 && e.id == location)
         .ok_or_else(|| err("KFX_IMAGE_DATA_MISSING"))?;
     Ok(media.payload)
+}
+
+#[test]
+fn text_references_allow_reuse_but_bound_expansion() {
+    use ion::Value::{Int, List, Struct, Sym, Text};
+    let reference = Struct(BTreeMap::from([(4, Sym(7)), (403, Int(0))]));
+    let container =
+        |entry| BTreeMap::from([((145, 7), Struct(BTreeMap::from([(146, List(vec![entry]))])))]);
+    let mut budget = TextBudget::default();
+    let mut out = String::new();
+    assert!(TextReader::text_value(
+        &container(reference.clone()),
+        &reference,
+        &mut out,
+        &mut budget,
+        0
+    )
+    .is_err());
+    let repeated = List(vec![reference.clone(), reference]);
+    let fragments = container(Text("ok".into()));
+    TextReader::text_value(&fragments, &repeated, &mut out, &mut budget, 0).unwrap();
+    assert_eq!(out, "okok");
+    budget.bytes = 32 * 1024 * 1024 - 1;
+    assert!(TextReader::text_value(&fragments, &repeated, &mut out, &mut budget, 0).is_err());
+    assert_eq!(out, "okok");
 }

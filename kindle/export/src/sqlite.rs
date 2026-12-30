@@ -58,7 +58,7 @@ fn be32(x: &[u8]) -> usize {
 }
 fn row(data: &[u8]) -> Result<Vec<Cell>> {
     let mut header = data;
-    let len = var(&mut header)? as usize;
+    let len = usize::try_from(var(&mut header)?).map_err(|_| err("SQLITE_RECORD_SIZE"))?;
     if len > data.len() || len < data.len() - header.len() {
         return Err(err("SQLITE_RECORD"));
     }
@@ -80,7 +80,10 @@ fn row(data: &[u8]) -> Result<Vec<Cell>> {
             }
             8 | 9 => Cell::Int(t as i64 - 8),
             12.. => {
-                let b = take(&mut payload, ((t - 12) / 2) as usize)?;
+                let b = take(
+                    &mut payload,
+                    usize::try_from((t - 12) / 2).map_err(|_| err("SQLITE_RECORD_SIZE"))?,
+                )?;
                 if t % 2 == 0 {
                     Cell::Blob(b.to_vec())
                 } else {
@@ -131,7 +134,7 @@ impl Database {
         let page = if raw == 1 { 65536 } else { raw };
         if page < 512
             || !page.is_power_of_two()
-            || data.len() % page != 0
+            || !data.len().is_multiple_of(page)
             || be32(&data[56..60]) != 1
         {
             return Err(err("SQLITE_LAYOUT"));
@@ -149,17 +152,25 @@ impl Database {
         Ok(&self.data[(n - 1) * self.page..(n - 1) * self.page + self.usable])
     }
     pub fn table(&self, name: &str) -> Result<Option<Vec<Vec<Cell>>>> {
-        let schema = self.rows(1)?;
+        // An overflow page belongs to exactly one cell. Count b-tree and overflow
+        // pages together across the schema and table, bounded by the database size.
+        let mut seen = HashSet::new();
+        let schema = self.rows(1, &mut seen)?;
         for r in schema {
             if r.len() == 5 && r[0].text()? == "table" && r[1].text()? == name {
-                return self.rows(r[3].int()? as usize).map(Some);
+                return self
+                    .rows(
+                        usize::try_from(r[3].int()?).map_err(|_| err("SQLITE_RECORD_SIZE"))?,
+                        &mut seen,
+                    )
+                    .map(Some);
             }
         }
         Ok(None)
     }
-    fn rows(&self, n: usize) -> Result<Vec<Vec<Cell>>> {
+    fn rows(&self, n: usize, seen: &mut HashSet<usize>) -> Result<Vec<Vec<Cell>>> {
         let mut rows = Vec::new();
-        self.walk(n, &mut HashSet::new(), &mut rows, 0)?;
+        self.walk(n, seen, &mut rows, 0)?;
         Ok(rows)
     }
     fn walk(
@@ -188,7 +199,7 @@ impl Database {
         let ptrs = page
             .get(start..start + count * 2)
             .ok_or_else(|| err("SQLITE_BTREE"))?;
-        for p in ptrs.chunks_exact(2) {
+        for p in ptrs.as_chunks::<2>().0 {
             let mut cell = page.get(be16(p)..).ok_or_else(|| err("SQLITE_BTREE"))?;
             if interior {
                 let child = be32(take(&mut cell, 4)?);
@@ -228,9 +239,8 @@ impl Database {
             let mut payload = inline.to_vec();
             if local < len {
                 let mut next = be32(take(&mut cell, 4)?);
-                let mut overflow = HashSet::new();
                 while payload.len() < len {
-                    if !overflow.insert(next) {
+                    if !seen.insert(next) {
                         return Err(err("SQLITE_OVERFLOW_CYCLE"));
                     }
                     let p = self.page(next)?;

@@ -7,7 +7,7 @@ use std::{fs, io::Write, path::Path};
 // Render the exact subset just converted, including the printable ink
 // appearances. Slot numbers are local to the current screen.
 pub fn render(path: &Path, expected: usize) -> Result<()> {
-    let pdf = Pdf::new(fs::read(path)?).map_err(|_| err("PREVIEW_PDF"))?;
+    let pdf = Pdf::new(crate::read_input(path)?).map_err(|_| err("PREVIEW_PDF"))?;
     if pdf.pages().len() != expected || !(1..=TILES).contains(&expected) {
         return Err(err("PREVIEW_COUNT"));
     }

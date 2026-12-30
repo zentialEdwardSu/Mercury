@@ -294,11 +294,38 @@ struct Canvas {
     content: String,
     damaged: bool,
 }
-fn has_position(spans: &[kfx::TextSpan], position: u64) -> bool {
+fn span_at(spans: &[kfx::TextSpan], position: u64) -> Option<&kfx::TextSpan> {
     spans
-        .iter()
-        .any(|s| s.start <= position && position < s.end)
+        .get(spans.partition_point(|s| s.end <= position))
+        .filter(|s| s.start <= position)
 }
+
+// Text positions are monotone. Unpositioned text at p is selected only by
+// ranges beginning strictly before p, so defer consuming starts at p.
+struct Ranges {
+    pending: std::vec::IntoIter<(u64, u64)>,
+    end: u64,
+}
+impl Ranges {
+    fn new(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.sort_unstable();
+        Self {
+            pending: ranges.into_iter(),
+            end: 0,
+        }
+    }
+    fn contains(&mut self, p: u64, positioned: bool) -> bool {
+        while let Some(&(start, end)) = self.pending.as_slice().first() {
+            if start > p || (!positioned && start == p) {
+                break;
+            }
+            self.end = self.end.max(end);
+            self.pending.next();
+        }
+        p < self.end
+    }
+}
+
 pub fn export(
     source: &[u8],
     notebook: &Notebook,
@@ -337,8 +364,8 @@ pub fn export(
     }
     let mut note_ids = BTreeSet::new();
     for mark in &mut annotations {
-        mark.located = has_position(&book.spans, mark.start)
-            && (mark.kind == Kind::Canvas || has_position(&book.spans, mark.end - 1));
+        mark.located = span_at(&book.spans, mark.start).is_some()
+            && (mark.kind == Kind::Canvas || span_at(&book.spans, mark.end - 1).is_some());
         if let Some(note) = &mark.note {
             if !note_ids.insert(note.clone()) {
                 return Err(err("BOOK_DUPLICATE_CANVAS"));
@@ -352,17 +379,31 @@ pub fn export(
     if summary {
         for mark in annotations.iter().filter(|m| m.located) {
             if mark.kind == Kind::Canvas {
-                let span = book
-                    .spans
-                    .iter()
-                    .find(|s| s.start <= mark.start && mark.start < s.end)
-                    .unwrap();
+                let span = span_at(&book.spans, mark.start).unwrap();
                 selected.push((span.start, span.end));
             } else {
                 selected.push((mark.start, mark.end));
             }
         }
     }
+    let mut selected = Ranges::new(selected);
+    let styles = |kind| {
+        Ranges::new(
+            annotations
+                .iter()
+                .filter(|m| m.located && m.kind == kind)
+                .map(|m| (m.start, m.end))
+                .collect(),
+        )
+    };
+    let mut highlight = styles(Kind::Highlight);
+    let mut underline = styles(Kind::Underline);
+    let mut circle = styles(Kind::Circle);
+    // marks() validates ascending starts. Preserve input order for ties.
+    let mut notes = annotations
+        .iter()
+        .filter(|m| m.located && m.kind == Kind::Canvas)
+        .peekable();
     let mut layout = Layout::new(path)?;
     let mut last_section = None;
     let mut previously_selected = false;
@@ -390,15 +431,7 @@ pub fn export(
             } else {
                 None
             };
-            let chosen = !summary
-                || pid.map_or_else(
-                    || {
-                        selected
-                            .iter()
-                            .any(|(start, end)| *start < span.start && span.start < *end)
-                    },
-                    |p| selected.iter().any(|(start, end)| *start <= p && p < *end),
-                );
+            let chosen = !summary || selected.contains(pid.unwrap_or(span.start), pid.is_some());
             if !chosen {
                 previously_selected = false;
                 continue;
@@ -408,28 +441,18 @@ pub fn export(
             }
             previously_selected = true;
             if let Some(pid) = pid {
-                for annotation in annotations
-                    .iter()
-                    .filter(|m| m.located && m.kind == Kind::Canvas && m.start == pid)
-                {
+                while let Some(annotation) = notes.next_if(|m| m.start == pid) {
                     let canvas = canvases
                         .remove(annotation.note.as_ref().unwrap())
                         .ok_or_else(|| err("BOOK_DUPLICATE_CANVAS"))?;
                     layout.canvas(&canvas)?;
                 }
             }
-            let style = |kind: Kind| {
-                pid.is_some_and(|p| {
-                    annotations
-                        .iter()
-                        .any(|m| m.located && m.kind == kind && m.start <= p && p < m.end)
-                })
-            };
             layout.glyph(
                 ch,
-                style(Kind::Highlight),
-                style(Kind::Underline),
-                style(Kind::Circle),
+                pid.is_some_and(|p| highlight.contains(p, true)),
+                pid.is_some_and(|p| underline.contains(p, true)),
+                pid.is_some_and(|p| circle.contains(p, true)),
             )?;
         }
     }
@@ -440,4 +463,22 @@ pub fn export(
         }
     }
     layout.complete(unlocated)
+}
+
+#[test]
+fn cursor_matches_half_open_and_unpositioned_selection() {
+    let input = vec![(10, 14), (4, 7), (1, 4), (5, 6), (10, 16), (17, 18)];
+    let mut cursor = Ranges::new(input.clone());
+    for p in 0..20 {
+        for positioned in [false, false, true] {
+            let expected = input
+                .iter()
+                .any(|&(start, end)| (start < p || (positioned && start == p)) && p < end);
+            assert_eq!(
+                cursor.contains(p, positioned),
+                expected,
+                "{p}, {positioned}"
+            );
+        }
+    }
 }

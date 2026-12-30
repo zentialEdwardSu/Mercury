@@ -31,7 +31,7 @@ impl Pdf {
             self.offsets.resize(id + 1, 0)
         }
         self.offsets[id] = self.out.stream_position()?;
-        write!(self.out, "{id} 0 obj\n")?;
+        writeln!(self.out, "{id} 0 obj")?;
         self.out.write_all(data)?;
         self.out.write_all(b"\nendobj\n")?;
         if self.out.stream_position()? > (1 << 30) {
