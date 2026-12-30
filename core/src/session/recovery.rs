@@ -2,6 +2,7 @@
 use super::*;
 use tempfile::NamedTempFile;
 
+const PER_PEER: usize = 64;
 const TTL: Duration = Duration::from_secs(300);
 
 /// Unconfirmed manifest, created only after an accepted transfer loses its link.
@@ -52,8 +53,16 @@ impl Recovery {
         cache.retain(|v| {
             v.until > Instant::now() && (v.peer != entry.peer || v.offer.id != entry.offer.id)
         });
-        if cache.len() >= 256 {
-            let remove = cache.iter().position(|v| v.partial.is_none()).unwrap_or(0);
+        let full = cache.iter().filter(|v| v.peer == entry.peer).count() >= PER_PEER;
+        if full || cache.len() >= 256 {
+            // Prefer evicting receipts, but a peer at its limit must evict its own entries.
+            let remove = cache
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !full || v.peer == entry.peer)
+                .min_by_key(|(_, v)| v.partial.is_some())
+                .unwrap()
+                .0;
             cache.remove(remove);
         }
         cache.push_back(entry);
@@ -167,4 +176,23 @@ fn late_publication_does_not_replace_a_newer_recovery_record() {
     assert_eq!(retained.peer, [1; 32]);
     assert_eq!(retained.offer, offer);
     assert!(retained.external && retained.partial.is_none());
+}
+
+#[test]
+fn peer_churn_keeps_other_receipts() {
+    let cache = Recovery::default();
+    for i in 0..=PER_PEER + 2 {
+        let peer = if i == 0 { [1; 32] } else { [2; 32] };
+        let offer = Offer {
+            id: format!("{i:032x}"),
+            name: "a".into(),
+            size: 0,
+            kind: "file".into(),
+            sha256: "00".repeat(32),
+        };
+        cache.remember_late_saved(peer, PathBuf::new(), false, offer, Instant::now());
+    }
+    let entries = cache.0.lock().unwrap();
+    assert_eq!(entries.len(), PER_PEER + 1);
+    assert_eq!(entries.front().unwrap().peer, [1; 32]);
 }

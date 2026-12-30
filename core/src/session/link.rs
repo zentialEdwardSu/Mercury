@@ -1,15 +1,19 @@
 //! One authenticated peer owns at most one exchange, including the gaps between
 //! approved files. The host owns discovery and dialing before this machine.
 use statig::prelude::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 pub(super) struct Link {
-    violations: u8,
+    violations: Arc<AtomicU8>,
 }
 
 pub(super) type Machine = StateMachine<Link>;
 
-pub(super) fn new() -> Machine {
-    Link { violations: 0 }.state_machine()
+pub(super) fn new(violations: Arc<AtomicU8>) -> Machine {
+    Link { violations }.state_machine()
 }
 
 pub(super) enum Event {
@@ -42,8 +46,7 @@ impl Link {
     fn online(&mut self, event: &Event) -> Outcome<State> {
         match event {
             Event::Violation => {
-                self.violations += 1;
-                if self.violations >= 3 {
+                if self.violations.fetch_add(1, Ordering::Relaxed) >= 2 {
                     Transition(State::closing())
                 } else {
                     Handled

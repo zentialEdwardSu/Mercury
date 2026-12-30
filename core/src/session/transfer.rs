@@ -165,18 +165,21 @@ impl App {
         limit: u32,
         io: impl Future<Output = std::result::Result<T, E>>,
     ) -> Result<T> {
-        let mut state = self.paused.subscribe();
-        tokio::pin!(io);
-        loop {
-            state
-                .wait_for(|bits| !bits[0] && !bits[1])
-                .await
-                .map_err(|_| "io")?;
-            tokio::select! {
-                biased;
-                _=state.changed()=>continue,
-                result=self.network(limit,&mut io)=>return result,
-            }
+        active_io(
+            Some(&self.peer),
+            self.paused.subscribe(),
+            limit * SECOND,
+            io,
+        )
+        .await
+        .map_err(|e| self.network_error(e))
+    }
+
+    fn network_error(&self, reason: &'static str) -> &'static str {
+        if self.recovery.is_some() {
+            "interrupted"
+        } else {
+            reason
         }
     }
 
@@ -185,13 +188,12 @@ impl App {
         limit: u32,
         f: impl Future<Output = std::result::Result<T, E>>,
     ) -> Result<T> {
-        step(limit, f).await.map_err(|e| {
-            if self.recovery.is_some() {
-                "interrupted"
-            } else {
-                e
-            }
-        })
+        self.peer
+            .with_default_timeout(limit * SECOND, f)
+            .await
+            .map_err(|_| "expired")
+            .and_then(|res| res.map_err(|_| "io"))
+            .map_err(|e| self.network_error(e))
     }
 
     pub(super) async fn stage(
@@ -364,19 +366,21 @@ impl App {
     }
 
     pub(super) async fn send_receipt(&self, mut pipe: Pipe, status: Value) {
-        let sent = timeout(RECEIPT_IO * SECOND, async {
-            pipe.write_all(&status.to_string().into_bytes()).await?;
-            pipe.finish().await?;
-            // A rejected or cancelled stream can still have bytes in flight.
-            // Dropping on the first byte resets TCP and can erase the reverse
-            // receipt. Drain to FIN or abandonment under the original deadline.
-            if status["state"] != "saved" {
-                let mut discard = [0; 8192];
-                while let Ok(1..) = pipe.read_into(&mut discard).await {}
-            }
-            Ok::<_, peer_runtime::Error>(())
-        })
-        .await;
+        let sent = self
+            .peer
+            .with_default_timeout(RECEIPT_IO * SECOND, async {
+                pipe.write_all(&status.to_string().into_bytes()).await?;
+                pipe.finish().await?;
+                // A rejected or cancelled stream can still have bytes in flight.
+                // Dropping on the first byte resets TCP and can erase the reverse
+                // receipt. Drain to FIN or abandonment under the original deadline.
+                if status["state"] != "saved" {
+                    let mut discard = [0; 8192];
+                    while let Ok(1..) = pipe.read_into(&mut discard).await {}
+                }
+                Ok::<_, peer_runtime::Error>(())
+            })
+            .await;
         if status["state"] == "saved" && !matches!(sent, Ok(Ok(()))) {
             self.peer.close();
         }
@@ -400,4 +404,59 @@ fn verification_timeout(size: u64) -> u32 {
 
 pub(super) fn saved(v: &Value, o: &Offer) -> bool {
     v["state"] == "saved" && v["size"] == o.size && v["sha256"] == o.sha256
+}
+
+async fn active_io<T, E>(
+    peer: Option<&ConnectedPeer>,
+    mut state: watch::Receiver<[bool; 2]>,
+    mut remaining: Duration,
+    io: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    tokio::pin!(io);
+    loop {
+        state
+            .wait_for(|bits| !bits[0] && !bits[1])
+            .await
+            .map_err(|_| "io")?;
+        let since = Instant::now();
+        let timed = async {
+            match peer {
+                Some(peer) => peer.with_default_timeout(remaining, &mut io).await,
+                None => timeout(remaining, &mut io).await,
+            }
+        };
+        tokio::select! {
+            biased;
+            changed = state.changed() => {
+                changed.map_err(|_| "io")?;
+                remaining = remaining.saturating_sub(since.elapsed());
+                if remaining.is_zero() {
+                    return Err("expired");
+                }
+            }
+            result = timed => {
+                return result.map_err(|_| "expired")?.map_err(|_| "io");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pauses_freeze_but_do_not_renew_the_idle_budget() {
+    let (tx, rx) = watch::channel([false; 2]);
+    let start = Instant::now();
+    let task = tokio::spawn(active_io(
+        None,
+        rx,
+        60 * SECOND,
+        std::future::pending::<Result<()>>(),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(40 * SECOND).await;
+    tx.send_replace([false, true]);
+    tokio::task::yield_now().await;
+    tokio::time::advance(100 * SECOND).await;
+    tx.send_replace([false; 2]);
+    assert_eq!(task.await.unwrap(), Err("expired"));
+    assert_eq!(start.elapsed(), 160 * SECOND);
 }

@@ -13,6 +13,7 @@ pub(crate) const MAX_CONTROL: usize = 32_768;
 pub(crate) const MAX_RECEIPT: usize = 512;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Offer {
     pub id: String,
     pub name: String,
@@ -33,7 +34,7 @@ pub(crate) fn is_hex(s: &str, n: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-struct Flat;
+pub(crate) struct Flat;
 impl<'de> Visitor<'de> for Flat {
     type Value = Value;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -58,7 +59,7 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Value> {
     let mut reader = serde_json::Deserializer::from_slice(raw);
     let obj = serde::Deserializer::deserialize_map(&mut reader, Flat).map_err(|_| BAD)?;
     reader.end().map_err(|_| BAD)?;
-    if obj["v"] != 3 {
+    if obj["v"].as_u64().ok_or(BAD)? != 3 {
         return Err("version");
     }
     Ok(obj)
@@ -99,6 +100,9 @@ pub(crate) fn request(v: &Value) -> Result<()> {
         "mercury.forget.commit" => shape(v, &["v", "op", "id"])?,
         "mercury.hello" | "mercury.invite" => {
             platform(v)?;
+            if op == "mercury.invite" && v["network"] != "auto" {
+                return Err(BAD);
+            }
             if v["network"] == "auto" {
                 shape(v, &["v", "op", "platform", "network"])?;
             } else {
@@ -111,7 +115,7 @@ pub(crate) fn request(v: &Value) -> Result<()> {
         "idle" => shape(v, &["v", "op"])?,
         "batch.part" => {
             shape(v, &["v", "op", "id", "part", "offset"])?;
-            if field(v, "part")?.is_empty() || !v["offset"].is_u64() {
+            if field(v, "part")?.is_empty() || v["offset"].as_u64().is_none_or(|n| n > MAX) {
                 return Err(BAD);
             }
         }
@@ -229,11 +233,17 @@ pub(crate) fn response(raw: &[u8], req: &Value) -> Result<Value> {
         "mercury.forget" => {
             shape(&v, &["v", "ok", "id", "network", "platform"])?;
             platform(&v)?;
+            if v["network"] != "auto" {
+                return Err(BAD);
+            }
         }
         "mercury.forget.commit" => shape(&v, &["v", "ok", "id"])?,
         "mercury.hello" | "mercury.invite" => {
             shape(&v, &["v", "ok", "network", "platform"])?;
             platform(&v)?;
+            if req["op"] == "mercury.invite" && v["network"] != "auto" {
+                return Err(BAD);
+            }
         }
         "file.offer" | "batch.offer" | "batch.part" => shape(&v, &["v", "ok", "id"])?,
         "file.resume" if v["state"] == "ready" => {
@@ -350,4 +360,24 @@ fn protocol_messages() {
     }
     assert!(parse(&[0xff]).is_err());
     assert!(parse(&[b' '; 32769]).is_err());
+}
+
+#[test]
+fn control_bounds_and_auto_only_operations() {
+    let id = "01".repeat(16);
+    assert_eq!(
+        request(&json!({"v":3,"op":"batch.part","id":id,"offset":MAX+1,"part":"x"})),
+        Err(BAD)
+    );
+    for network in ["auto", "lan"] {
+        assert_eq!(
+            request(
+                &json!({"v":3,"op":"mercury.invite","network":network,"platform":"android","seen":"01234567"})
+            ),
+            Err(BAD)
+        );
+    }
+    let req = json!({"op":"mercury.forget","id":id});
+    let reply = json!({"v":3,"ok":true,"id":id,"network":"lan","platform":"android"});
+    assert_eq!(response(&bytes(&reply).unwrap(), &req), Err(BAD));
 }

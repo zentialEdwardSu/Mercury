@@ -5,7 +5,7 @@ use link::{Event as L, State as Link};
 
 #[test]
 fn only_one_exchange_is_admitted_and_recovery_never_reopens_the_lost_link() {
-    let mut m = link::new();
+    let mut m = link::new(Arc::default());
     m.handle(&L::Begin);
     assert_eq!(m.state(), &Link::Authenticating {});
     m.handle(&L::Authenticated);
@@ -28,7 +28,7 @@ fn only_one_exchange_is_admitted_and_recovery_never_reopens_the_lost_link() {
 
 #[test]
 fn violation_limit_is_shared_across_online_states() {
-    let mut m = link::new();
+    let mut m = link::new(Arc::default());
     for e in [L::Authenticated, L::Violation, L::Begin, L::Violation] {
         m.handle(&e);
     }
@@ -232,4 +232,18 @@ async fn storage_preparation_shares_the_offer_deadline() {
         prepare_until::<()>(until, || panic!("started after deadline")).await,
         Err("expired")
     );
+}
+
+#[test]
+fn violations_are_counted_across_both_actors() {
+    let strikes = Arc::default();
+    let mut tx = link::new(Arc::clone(&strikes));
+    let mut rx = link::new(strikes);
+    for actor in [&mut tx, &mut rx] {
+        actor.handle(&L::Authenticated);
+        actor.handle(&L::Violation);
+        assert_eq!(actor.state(), &Link::Ready {});
+    }
+    tx.handle(&L::Violation);
+    assert_eq!(tx.state(), &Link::Closing {});
 }

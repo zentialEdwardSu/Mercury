@@ -478,7 +478,9 @@ impl Exchange {
             Done::PayloadWritten(_) => F::DataFinished,
             Done::Sent(_) => F::FinSent,
             Done::Received(data) => {
-                if let Err(reason) = data.2 {
+                self.stop_read = None;
+                self.link_lost = None;
+                if let Err(reason) = received_result(*self.file.state(), data.2) {
                     let Done::Received(data) = done else {
                         unreachable!()
                     };
@@ -561,8 +563,6 @@ impl Exchange {
             (FileState::Verifying {}, Done::Received(data)) => {
                 app.update(Update::Verifying { id: o.id.clone() });
                 let (part, pipe, _) = *data;
-                self.stop_read = None;
-                self.link_lost = None;
                 self.receipt_pipe = Some(pipe);
                 let commit = self.commit.clone();
                 self.schedule(
@@ -654,6 +654,7 @@ impl Exchange {
                 FileState::Interrupted {} => {
                     if let Some(cache) = &x.app.recovery
                         && let Some(part) = self.part.take()
+                        && part.bytes != 0
                     {
                         cache.remember(&x.app, o, Some(part));
                     }
@@ -676,4 +677,22 @@ impl Exchange {
 
 fn cancelled(id: &str) -> Value {
     json!({"v":3,"ok":true,"id":id,"state":"cancelled"})
+}
+
+// A read can complete successfully just before the actor handles cancellation.
+fn received_result(state: FileState, result: Result<()>) -> Result<()> {
+    if matches!(state, FileState::Cancelling {}) {
+        Err("cancelled")
+    } else {
+        result
+    }
+}
+
+#[test]
+fn cancellation_wins_over_a_queued_successful_read() {
+    assert_eq!(
+        received_result(FileState::Cancelling {}, Ok(())),
+        Err("cancelled")
+    );
+    assert_eq!(received_result(FileState::Receiving {}, Ok(())), Ok(()));
 }

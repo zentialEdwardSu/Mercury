@@ -1,7 +1,8 @@
 use mercury_core::{
     ClientMode, Command, Config, ForgetQueue, PreparingBatch, Recovery, Session, Update,
 };
-use peer_runtime::PeerRuntime;
+use peer_runtime::{ConnectedPeer, Event, PeerRuntime};
+use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 use tokio::time::timeout;
 fn config(root: &Path, pc: bool) -> Config {
@@ -16,7 +17,7 @@ fn config(root: &Path, pc: bool) -> Config {
         disrupted: false,
     }
 }
-async fn sessions(root: &Path, temporary: bool) -> (Session, Session, Session, Session) {
+async fn pair(root: &Path) -> (PeerRuntime, PeerRuntime, ConnectedPeer, ConnectedPeer) {
     let pc = PeerRuntime::open(root.join("a")).unwrap();
     let mobile = PeerRuntime::open(root.join("b")).unwrap();
     let mut host = mobile
@@ -30,11 +31,33 @@ async fn sessions(root: &Path, temporary: bool) -> (Session, Session, Session, S
         .await
         .unwrap();
     let remote = host.accept().await.unwrap();
+    (pc, mobile, local, remote)
+}
+async fn sessions(root: &Path, temporary: bool) -> (Session, Session, Session, Session) {
+    let (pc, mobile, local, remote) = pair(root).await;
+    // Both clients retire the pairing connection. The first transfer (or
+    // invitation) must work over a fresh link using the saved identities.
+    tokio::try_join!(
+        finish_pairing(root, local.clone(), true),
+        finish_pairing(root, remote.clone(), false)
+    )
+    .unwrap();
+    tokio::join!(local.wait_closed(), remote.wait_closed());
+    let mut host = mobile
+        .host_quic("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let local = pc
+        .client()
+        .connect(host.local_addr(), mobile.peer_id())
+        .await
+        .unwrap();
+    let remote = host.accept().await.unwrap();
     let q1 = ForgetQueue::open(&root.join("a")).unwrap();
     let q2 = ForgetQueue::open(&root.join("b")).unwrap();
     let mode = |invite| ClientMode {
         invite,
-        ephemeral: false,
+        pairing: false,
         confirm: Box::new(move || temporary),
     };
     let (a, b) = tokio::join!(
@@ -73,6 +96,97 @@ async fn next(s: &mut Session) -> Update {
     })
     .await
     .unwrap()
+}
+
+async fn finish_pairing(root: &Path, local: ConnectedPeer, pc: bool) -> std::io::Result<()> {
+    let queue = ForgetQueue::open(&root.join(if pc { "a" } else { "b" }))?;
+    let mode = ClientMode {
+        invite: false,
+        pairing: true,
+        confirm: Box::new(|| panic!("unexpected invitation")),
+    };
+    let mut session = Session::start_client(
+        local,
+        config(root, pc),
+        None,
+        Recovery::default(),
+        &queue,
+        mode,
+    )
+    .await?
+    .expect("no pending removal");
+    assert_eq!(session.remote(), if pc { "android" } else { "windows" });
+    session.take_receiver().unwrap().shutdown().await;
+    session.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_device_distinguishes_disconnect_from_incompatible_or_malformed_reply() {
+    use std::io::ErrorKind;
+    for (reply, expected) in [
+        (None, ErrorKind::ConnectionAborted),
+        (
+            Some(json!({"v":2,"ok":true,"platform":"android","network":"auto"})),
+            ErrorKind::Unsupported,
+        ),
+        (Some(json!({"ok":true})), ErrorKind::InvalidData),
+        (
+            Some(json!({"v":3,"ok":false,"error":"rejected"})),
+            ErrorKind::ConnectionRefused,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (pc, phone, local, remote) = pair(root).await;
+        let (result, ()) = tokio::join!(finish_pairing(root, local, true), async {
+            let Some(Event::Call(call)) = remote.next_event().await else {
+                panic!("missing hello");
+            };
+            match reply {
+                Some(v) => call.reply(v.to_string().into_bytes()).await.unwrap(),
+                None => remote.close(),
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), expected);
+        assert!(pc.is_pinned(phone.peer_id()) && phone.is_pinned(pc.peer_id()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_close_delivers_the_last_hello_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (pc, phone, local, remote) = pair(root).await;
+    let delayed_peer = async {
+        let Some(Event::Call(call)) = remote.next_event().await else {
+            panic!("missing hello");
+        };
+        // Answer first so the PC has nothing left to wait for when it replies.
+        let reply = json!({"v":3,"ok":true,"platform":"android","network":"auto"});
+        call.reply(reply.to_string().into_bytes()).await.unwrap();
+        let hello = json!({"v":3,"op":"mercury.hello","platform":"android","network":"auto"});
+        let response = remote.call(hello.to_string().into_bytes()).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap(),
+            json!({"v":3,"ok":true,"platform":"windows","network":"auto"})
+        );
+        let Some(Event::Notification(raw)) = remote.next_event().await else {
+            panic!("pairing socket closed before the peer could confirm the reply");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap(),
+            json!({"v":3,"op":"idle"})
+        );
+        remote.notify(raw).await.unwrap();
+    };
+    timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(finish_pairing(root, local, true), delayed_peer);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(pc.is_pinned(phone.peer_id()) && phone.is_pinned(pc.peer_id()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -202,4 +316,64 @@ async fn paused_sender_does_not_stall_other_direction_or_survive_cancellation() 
     br.command(Command::Accept(offer.id)).unwrap();
     assert!(matches!(next(&mut br).await, Update::Saved(_)));
     assert!(matches!(next(&mut a).await, Update::Sent(_)));
+}
+
+#[tokio::test]
+async fn malformed_notices_share_strikes_and_parts_cannot_replace_an_active_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (_pc, _phone, local, remote) = pair(root).await;
+    let queue = ForgetQueue::open(&root.join("a")).unwrap();
+    let mode = ClientMode {
+        pairing: false,
+        invite: false,
+        confirm: Box::new(|| false),
+    };
+    let (session, ()) = tokio::join!(
+        Session::start_client(
+            local,
+            config(root, true),
+            None,
+            Recovery::default(),
+            &queue,
+            mode
+        ),
+        async {
+            let Some(Event::Call(call)) = remote.next_event().await else {
+                panic!("missing hello")
+            };
+            let response = json!({"v":3,"ok":true,"platform":"android","network":"auto"});
+            call.reply(response.to_string().into_bytes()).await.unwrap();
+            let hello = json!({"v":3,"op":"mercury.hello","platform":"android","network":"auto"});
+            remote.call(hello.to_string().into_bytes()).await.unwrap();
+        }
+    );
+    let session = session.unwrap().unwrap();
+    let part = |id: String, offset: u64| {
+        let raw = json!({"v":3,"op":"batch.part","id":id,"offset":offset,"part":"x"});
+        let remote = &remote;
+        async move {
+            let reply = timeout(
+                Duration::from_secs(3),
+                remote.call(raw.to_string().into_bytes()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            serde_json::from_slice::<Value>(&reply).unwrap()
+        }
+    };
+    let id = "12".repeat(16);
+    remote.notify(b"{".to_vec()).await.unwrap();
+    assert_eq!(part(id.clone(), 0).await["ok"], true);
+    assert_eq!(part("ab".repeat(16), 0).await["error"], "conflict");
+    // Invalid sender-side notice followed by a third receiver-side violation.
+    let pause = json!({"v":3,"op":"file.pause","id":id,"sender":false,"paused":"invalid"});
+    remote.notify(pause.to_string().into_bytes()).await.unwrap();
+    assert_eq!(part(id, 1).await["ok"], true);
+    remote.notify(b"{".to_vec()).await.unwrap();
+    timeout(Duration::from_secs(3), remote.wait_closed())
+        .await
+        .unwrap();
+    session.shutdown().await;
 }

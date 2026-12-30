@@ -25,6 +25,8 @@ All requests include `"v": 3` and `"op"`. Every operation except `mercury.hello`
 | Call | `file.cancel` | `id` | Cancels the named incoming offer or transfer. If publication has already completed, `saved` wins the race and the file remains published. |
 | Notify | `idle` | *(none)* | Keepalive sent every 10 seconds (both peers in `"auto"` mode; initiator in explicit mode). Does not reset the user-activity idle timer. |
 
+After a new permanent pairing between Windows or Android devices, the initial connection closes without a file transfer. Each side sends an `idle` notification after validating both hello messages and waits up to one second for the peer before closing. This lets queued replies reach the peer. The notification grants no permissions. Kindle, temporary sessions and resumed connections remain available for transfers.
+
 ### Temporary sessions
 
 An unpaired invitation uses a fresh in-memory SDK identity and the responder’s explicit consent. An already paired peer can request temporary mode during the authenticated hello. The invitation response has the hello response shape. The receiver can decline. Device names are discovery hints. The one-click first encounter does not independently verify the nearby person’s identity. No code is entered or compared.

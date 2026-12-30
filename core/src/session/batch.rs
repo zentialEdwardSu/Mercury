@@ -1,6 +1,17 @@
 //! One decision covers only the ordered offers in this authenticated session.
 use super::*;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, SeqAccess, Visitor},
+};
 use std::collections::HashSet;
+
+enum Input {
+    File(PathBuf),
+    TreeEntry(PathBuf, String, String),
+    Handle(String, File),
+    PreparedKindle(book::PreparedKindle),
+}
 
 pub(super) const MAX_ITEMS: usize = 10000;
 pub(super) const MAX_MANIFEST: usize = 8 * 1024 * 1024;
@@ -32,7 +43,7 @@ pub struct PreparingBatch {
 
 impl PreparingBatch {
     pub fn start(paths: Vec<PathBuf>, kindle: bool) -> Self {
-        Self::new(paths.into_iter().map(Command::File).collect(), kindle)
+        Self::new(paths.into_iter().map(Input::File).collect(), kindle)
     }
 
     /// Tree entries carry checked, slash-separated relative paths. A trailing
@@ -45,9 +56,9 @@ impl PreparingBatch {
                 .map(|(path, name)| {
                     if let Some((root, _)) = name.split_once('/') {
                         let tree = trees.entry(root.to_owned()).or_insert_with(wire::hex_id);
-                        Command::TreeEntry(path, name, format!("tree:{tree}"))
+                        Input::TreeEntry(path, name, format!("tree:{tree}"))
                     } else {
-                        Command::File(path)
+                        Input::File(path)
                     }
                 })
                 .collect(),
@@ -55,7 +66,7 @@ impl PreparingBatch {
         )
     }
 
-    fn new(sources: Vec<Command>, kindle: bool) -> Self {
+    fn new(sources: Vec<Input>, kindle: bool) -> Self {
         let (lifetime, stop) = watch::channel(());
         let count = sources.len();
         let job = tokio::spawn(ordered(
@@ -67,7 +78,7 @@ impl PreparingBatch {
                     return Err("cancelled");
                 }
                 let (name, mut file) = match source {
-                    Command::TreeEntry(path, name, kind) if !kindle => {
+                    Input::TreeEntry(path, name, kind) if !kindle => {
                         book::check_offer(&name, &kind, 0, false)?;
                         let leaf = name
                             .trim_end_matches('/')
@@ -75,7 +86,10 @@ impl PreparingBatch {
                             .next()
                             .ok_or("unsafe_name")?;
                         let mut offer = if name.ends_with('/') {
-                            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                            if !path
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_dir() && !storage::is_link(&m))
+                            {
                                 return Err("unsafe_name");
                             }
                             Offer {
@@ -98,14 +112,13 @@ impl PreparingBatch {
                         offer.name = name;
                         return Ok((source, offer));
                     }
-                    Command::TreeEntry(..) => return Err("unsupported_file_type"),
-                    Command::File(path) => storage::source(&path)?,
-                    Command::Handle(name, file) => (name, file),
-                    Command::PreparedKindle(pdf) if kindle => {
+                    Input::TreeEntry(..) => return Err("unsupported_file_type"),
+                    Input::File(path) => storage::source(&path)?,
+                    Input::Handle(name, file) => (name, file),
+                    Input::PreparedKindle(pdf) if kindle => {
                         return pdf.into_parts().map(|(f, o)| (Source::Open(f), o));
                     }
-                    Command::PreparedKindle(_) => return Err("unsupported_file_type"),
-                    _ => unreachable!(),
+                    Input::PreparedKindle(_) => return Err("unsupported_file_type"),
                 };
                 let offer = book::validate_cancellable(&name, &mut file, kindle, cancelled)?;
                 Ok((Source::Open(file), offer))
@@ -153,11 +166,47 @@ where
     results.into_iter().map(|v| v.ok_or("io")).collect()
 }
 
-pub(super) fn manifest(text: &str, id: &str, kindle: bool) -> Result<(VecDeque<Offer>, u64)> {
-    let files: VecDeque<Offer> = serde_json::from_str(text).map_err(|_| wire::BAD)?;
-    if files.is_empty() || files.len() > MAX_ITEMS {
-        return Err(wire::BAD);
+// Require an object even though derived struct deserializers also accept tuples.
+// Flat rejects duplicate keys before a JSON map could collapse them.
+struct ManifestItem(Offer);
+impl<'de> Deserialize<'de> for ManifestItem {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = d.deserialize_map(wire::Flat)?;
+        serde_json::from_value(value)
+            .map(Self)
+            .map_err(D::Error::custom)
     }
+}
+struct Manifest;
+impl<'de> Visitor<'de> for Manifest {
+    type Value = VecDeque<Offer>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a nonempty Mercury manifest")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut files = VecDeque::new();
+        while let Some(ManifestItem(item)) = seq.next_element()? {
+            if files.len() == MAX_ITEMS {
+                return Err(A::Error::custom(wire::BAD));
+            }
+            files.push_back(item);
+        }
+        if files.is_empty() {
+            return Err(A::Error::custom(wire::BAD));
+        }
+        Ok(files)
+    }
+}
+
+pub(super) fn manifest(text: &str, id: &str, kindle: bool) -> Result<(VecDeque<Offer>, u64)> {
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let files = (&mut reader)
+        .deserialize_seq(Manifest)
+        .map_err(|_| wire::BAD)?;
+    reader.end().map_err(|_| wire::BAD)?;
     let mut seen = HashSet::new();
     let mut total = 0u64;
     for o in &files {
@@ -188,15 +237,21 @@ impl App {
                 PreparingBatch::new(
                     items
                         .into_iter()
-                        .map(|(name, file)| Command::Handle(name, file))
+                        .map(|(name, file)| Input::Handle(name, file))
                         .collect(),
                     kindle,
                 ),
                 None,
             ),
-            source @ (Command::Handle(..) | Command::PreparedKindle(_) | Command::File(_)) => {
-                (PreparingBatch::new(vec![source], kindle), None)
-            }
+            Command::File(path) => (PreparingBatch::start(vec![path], kindle), None),
+            Command::Handle(name, file) => (
+                PreparingBatch::new(vec![Input::Handle(name, file)], kindle),
+                None,
+            ),
+            Command::PreparedKindle(pdf) => (
+                PreparingBatch::new(vec![Input::PreparedKindle(pdf)], kindle),
+                None,
+            ),
             _ => return Err(wire::BAD),
         };
         if preparation.count == 0 || preparation.count > MAX_ITEMS {
@@ -264,6 +319,28 @@ mod tests {
             kind: "pdf".into(),
             sha256: "ff".repeat(32),
         };
+        let single = serde_json::to_string(&[&a]).unwrap();
+        for invalid in [
+            r#""size":2,"size":2"#,
+            r#""extra":true,"size":2"#,
+            r#""size":"2""#,
+            r#""size":2.0"#,
+            r#""size":false"#,
+            r#""size":-1"#,
+        ] {
+            assert_eq!(
+                manifest(&single.replace(r#""size":2"#, invalid), "", true),
+                Err(wire::BAD)
+            );
+        }
+        assert_eq!(
+            manifest(
+                &json!([[a.id, a.name, a.kind, a.size, a.sha256]]).to_string(),
+                "",
+                true
+            ),
+            Err(wire::BAD)
+        );
         let b = Offer {
             id: "bb".repeat(16),
             name: "b.pdf".into(),

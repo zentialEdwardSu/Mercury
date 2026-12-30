@@ -28,10 +28,16 @@ impl PeerSilence {
         }
     }
 
-    async fn expired(&self) {
-        match self.0 {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
+    async fn expired(&self, peer: Option<&ConnectedPeer>) {
+        match (self.0, peer) {
+            (Some(at), Some(peer)) => {
+                let remaining = at.saturating_duration_since(Instant::now());
+                let _ = peer
+                    .with_default_timeout(remaining, std::future::pending::<()>())
+                    .await;
+            }
+            (Some(at), None) => tokio::time::sleep_until(at).await,
+            (None, _) => std::future::pending().await,
         }
     }
 }
@@ -57,7 +63,7 @@ pub(super) async fn authenticate(
     let result = timeout(budget * SECOND, handshake)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
-        .and_then(|value| value.map_err(io::Error::other));
+        .and_then(|value| value.map_err(handshake_error));
     link.handle(if result.is_ok() {
         &L::Authenticated
     } else {
@@ -68,6 +74,19 @@ pub(super) async fn authenticate(
         link.handle(&L::Drained);
     }
     result
+}
+
+fn handshake_error(reason: &'static str) -> io::Error {
+    use io::ErrorKind;
+    let kind = match reason {
+        "version" => ErrorKind::Unsupported,
+        "rejected" => ErrorKind::ConnectionRefused,
+        "expired" => ErrorKind::TimedOut,
+        "bad_request" | "mismatch" => ErrorKind::InvalidData,
+        "io" => ErrorKind::ConnectionAborted,
+        _ => ErrorKind::Other,
+    };
+    io::Error::new(kind, reason)
 }
 
 pub(super) struct Driver {
@@ -224,7 +243,7 @@ impl Driver {
             tokio::select! {
                 _ = stop.changed() => self.link.handle(&L::Stop),
                 _ = inbound.changed(), if monitor => silence.received(),
-                _ = silence.expired() => {
+                _ = silence.expired(Some(&app.peer)) => {
                     app.silence_expired.store(true, Ordering::Relaxed);
                     self.disconnected();
                 },
@@ -248,7 +267,7 @@ impl Driver {
                     let p = app.peer.clone();
                     self.jobs.spawn(async move {
                         let idle = br#"{"v":3,"op":"idle"}"#.to_vec();
-                        let _ = timeout(5 * SECOND, p.notify(idle)).await;
+                        let _ = p.with_default_timeout(5 * SECOND, p.notify(idle)).await;
                     });
                 }
                 cmd = rx.recv() => {
@@ -260,17 +279,17 @@ impl Driver {
                 }
                 event = duplex::next(&mut events,&app.peer) => {
                     silence.received();
+                    let Some(event) = event else { self.disconnected(); continue; };
                     if self.jobs.len() > 32 { self.link.handle(&L::Stop); continue; }
                     match event {
-                        Some(Event::Call(call)) => {
+                        Event::Call(call) => {
                             idle_deadline = None;
                             self.dispatch(call);
                         }
-                        Some(Event::Pipe(pipe)) => self.pipe(pipe),
-                        Some(Event::Notification(b)) => {
+                        Event::Pipe(pipe) => self.pipe(pipe),
+                        Event::Notification(b) => {
                             if self.notice(&b).is_err() { self.link.handle(&L::Violation); }
                         }
-                        None => self.disconnected(),
                     }
                 }
             }
@@ -415,25 +434,14 @@ impl Driver {
                 }
                 "file.cancel" | "file.withdraw" => self.terminal_status(&id),
                 "file.status" => self.status(&id),
-                "batch.part" => {
-                    let offset = v["offset"].as_u64().unwrap();
-                    let part = v["part"].as_str().unwrap();
-                    if offset == 0 && self.ready() && !self.app.c.kindle_route() {
-                        self.parts = Some((id.clone(), String::new(), Instant::now()));
-                    }
-                    if self.ready()
-                        && let Some((token, buf, start)) = &mut self.parts
-                        && *token == id
-                        && offset == buf.len() as u64
-                        && buf.len() + part.len() <= batch::MAX_MANIFEST
-                        && start.elapsed() < 120 * SECOND
-                    {
-                        buf.push_str(part);
-                        wire::ok(&id)
-                    } else {
-                        wire::fail(&id, "conflict")
-                    }
-                }
+                "batch.part" => match self.append_part(
+                    &id,
+                    v["offset"].as_u64().unwrap(),
+                    v["part"].as_str().unwrap(),
+                ) {
+                    Ok(()) => wire::ok(&id),
+                    Err(e) => wire::fail(&id, e),
+                },
                 "batch.offer" => match self.manifest(&v, &id) {
                     Ok(summary) => {
                         self.advance(|s, x| s.manifest(x, call, summary));
@@ -443,7 +451,13 @@ impl Driver {
                 },
                 "file.offer" | "file.resume" => {
                     let resume = v["op"] == "file.resume";
-                    let o = serde_json::from_value::<Offer>(v).expect("validated offer");
+                    let o = Offer {
+                        id: id.clone(),
+                        name: v["name"].as_str().unwrap().into(),
+                        kind: v["kind"].as_str().unwrap().into(),
+                        size: v["size"].as_u64().unwrap(),
+                        sha256: v["sha256"].as_str().unwrap().into(),
+                    };
                     match self.admit(&o, resume) {
                         Ok(Admission::Receive(part)) => {
                             self.advance(|s, x| s.offer(x, call, o, part));
@@ -466,13 +480,39 @@ impl Driver {
         self.reply(call, response);
     }
 
+    fn append_part(&mut self, id: &str, offset: u64, part: &str) -> Result<()> {
+        if self.app.c.kindle_route() {
+            return Err(book::UNSUPPORTED);
+        }
+        if self
+            .parts
+            .as_ref()
+            .is_some_and(|(_, _, start)| start.elapsed() >= 120 * SECOND)
+        {
+            self.parts = None;
+        }
+        if !self.ready() || self.history.find(id).is_some() {
+            return Err("conflict");
+        }
+        if offset == 0 && self.parts.is_none() {
+            self.parts = Some((id.into(), String::new(), Instant::now()));
+        }
+        let (token, buf, _) = self.parts.as_mut().ok_or("conflict")?;
+        if token != id || offset != buf.len() as u64 || buf.len() + part.len() > batch::MAX_MANIFEST
+        {
+            return Err("conflict");
+        }
+        buf.push_str(part);
+        Ok(())
+    }
+
     fn manifest(&mut self, request: &Value, id: &str) -> Result<Offer> {
         if !self.ready() {
             return Err("busy");
         }
         let mut text = String::new();
-        if let Some((prior, chunks, started)) = self.parts.take()
-            && prior == id
+        if self.parts.as_ref().is_some_and(|(prior, _, _)| prior == id)
+            && let Some((_, chunks, started)) = self.parts.take()
         {
             if started.elapsed() >= 120 * SECOND {
                 return Err("expired");
@@ -630,14 +670,14 @@ mod tests {
         tokio::time::advance(KEEPALIVE).await;
         // A local write or another select iteration cannot renew the deadline.
         timer.monitor(true);
-        timer.expired().await;
+        timer.expired(None).await;
         assert_eq!(Instant::now() - last, KEEPALIVE * 3);
         timer.monitor(false);
         timer.received();
-        assert!(timeout(KEEPALIVE * 4, timer.expired()).await.is_err());
+        assert!(timeout(KEEPALIVE * 4, timer.expired(None)).await.is_err());
         let resumed = Instant::now();
         timer.monitor(true);
-        timer.expired().await;
+        timer.expired(None).await;
         assert_eq!(Instant::now() - resumed, KEEPALIVE * 3);
     }
 }

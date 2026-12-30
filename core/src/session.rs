@@ -59,7 +59,6 @@ pub struct Config {
 }
 pub enum Command {
     Batch(Vec<PathBuf>),
-    TreeEntry(PathBuf, String, String),
     Resume(Vec<PathBuf>, Retry),
     Preparing(PreparingBatch, Option<Retry>),
     BatchHandles(Vec<(String, File)>),
@@ -232,7 +231,8 @@ impl Session {
         if config.network != "auto" || config.kindle_route() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let queue = (!mode.ephemeral).then_some(queue);
+        let ephemeral = mode.pairing && mode.invite;
+        let queue = (!ephemeral).then_some(queue);
         Self::open(peer, config, destination, Some(recovery), queue, Some(mode)).await
     }
     pub fn closed(&self) -> bool {
@@ -253,7 +253,8 @@ impl Session {
         queue: Option<&ForgetQueue>,
         mode: Option<ClientMode>,
     ) -> io::Result<Option<Self>> {
-        let mut link = link::new();
+        let violations = Arc::default();
+        let mut link = link::new(Arc::clone(&violations));
         let duplex = mode.is_some();
         let Some((remote, temporary)) =
             driver::authenticate(&mut link, &peer, &config, queue, mode).await?
@@ -262,11 +263,11 @@ impl Session {
         };
         let mut config = config;
         config.remote = Some(remote.clone());
-        let recovery =
-            recovery.filter(|_| !temporary && !config.kindle_route() && config.network == "auto");
-        if duplex && !config.kindle_route() {
+        let general = !config.kindle_route();
+        let recovery = recovery.filter(|_| !temporary && general && config.network == "auto");
+        if duplex && general {
             let (tx, rx) = duplex::route(peer.clone());
-            let mut incoming = link::new();
+            let mut incoming = link::new(violations);
             incoming.handle(&link::Event::Authenticated);
             let mut session = Self::actor(
                 peer.clone(),
@@ -397,7 +398,8 @@ impl Drop for Session {
 
 async fn rpc(peer: &ConnectedPeer, req: Value, seconds: u32) -> Result<Value> {
     let data = wire::bytes(&req)?;
-    let raw = timeout(seconds * SECOND, peer.call(data))
+    let raw = peer
+        .with_default_timeout(seconds * SECOND, peer.call(data))
         .await
         .map_err(|_| "expired")?
         .map_err(|_| "io")?;
@@ -435,6 +437,23 @@ fn roles(c: &Config, remote: &str) -> bool {
             | ("windows", "android", "p2p")
     )
 }
+// A reply is only queued when the SDK returns. Before closing a control-only
+// connection, let the peer signal that it has read our reply. Both sides send
+// idle after validation, so either can close once the other's idle arrives.
+// This best-effort drain never authorizes a transfer or changes a decision.
+async fn drain_replies(peer: &ConnectedPeer) {
+    let _ = timeout(SECOND, async {
+        if peer
+            .notify(br#"{"v":3,"op":"idle"}"#.to_vec())
+            .await
+            .is_ok()
+        {
+            let _ = peer.next_event().await;
+        }
+    })
+    .await;
+}
+
 // SDK nearby authenticates the discovery-round binding before this exchange.
 // Both peers issue a call and service the reciprocal call concurrently. Neither
 // app needs the transport role, the initial carrier or a fabricated BLE nonce.
@@ -462,6 +481,7 @@ async fn nearby_hello(
     let local = queue.filter(|q| q.pending(pin)).map(|_| wire::hex_id());
     let mut request = json!({"v":3,"op":"mercury.hello","platform":c.platform,"network":"auto"});
     let invite = mode.as_ref().is_some_and(|m| m.invite);
+    let pairing = mode.as_ref().is_some_and(|m| m.pairing);
     if invite {
         request["op"] = "mercury.invite".into();
     }
@@ -470,17 +490,24 @@ async fn nearby_hello(
         request["id"] = id.as_str().into();
     }
     let incoming = async {
-        let Some(Event::Call(call)) = peer.next_event().await else {
+        let Event::Call(call) = peer.next_event().await.ok_or("io")? else {
             return Err("bad_request");
         };
-        let advertised = wire::parse(call.payload()).and_then(|v| {
-            wire::request(&v)?;
-            let platform = claims(&v)?;
-            let removal = match wire::field(&v, "op")? {
+        let parsed = wire::parse(call.payload());
+        let reply_id = parsed
+            .as_ref()
+            .ok()
+            .filter(|v| v["op"] == "mercury.forget")
+            .and_then(|v| v["id"].as_str())
+            .unwrap_or_default();
+        let advertised = parsed.as_ref().map_err(|e| *e).and_then(|v| {
+            wire::request(v)?;
+            let platform = claims(v)?;
+            let removal = match wire::field(v, "op")? {
                 "mercury.hello" | "mercury.invite" => None,
                 "mercury.forget" => {
-                    let id = wire::field(&v, "id")?.to_owned();
-                    queue.ok_or("version")?.prepare(pin).map_err(|_| "io")?;
+                    let id = wire::field(v, "id")?.to_owned();
+                    queue.ok_or("mismatch")?.prepare(pin).map_err(|_| "io")?;
                     Some(id)
                 }
                 _ => return Err("mismatch"),
@@ -489,8 +516,7 @@ async fn nearby_hello(
         });
         let advertised = match (advertised, mode) {
             (Ok((platform, _, true)), Some(m)) if local.is_none() && platform != "kindle" => {
-                if m.ephemeral
-                    || m.invite
+                if m.invite
                     || tokio::task::spawn_blocking(m.confirm)
                         .await
                         .unwrap_or_default()
@@ -508,7 +534,7 @@ async fn nearby_hello(
                 json!({"v":3,"ok":true,"platform":c.platform,"network":"auto","id":id})
             }
             Ok((_, None, _)) => json!({"v":3,"ok":true,"platform":c.platform,"network":"auto"}),
-            Err(reason) => wire::fail("", reason),
+            Err(reason) => wire::fail(reply_id, reason),
         };
         call.reply(wire::bytes(&reply_data)?)
             .await
@@ -523,39 +549,45 @@ async fn nearby_hello(
     // Simultaneous requests pick the same nonce on both endpoints. Neither
     // proceeds on an old client's generic hello, a stale ACK or a lost request.
     if let Some(id) = local.into_iter().chain(received).min() {
-        let queue = queue.ok_or("version")?;
+        let queue = queue.ok_or("mismatch")?;
         let commit = json!({"v":3,"op":"mercury.forget.commit","id":id});
         let receive = async {
             let Some(Event::Call(call)) = peer.next_event().await else {
                 return Err("bad_request");
             };
-            let v = wire::parse(call.payload())?;
-            wire::request(&v)?;
-            if v != commit {
-                return Err("mismatch");
-            }
-            call.reply(wire::bytes(&json!({"v":3,"ok":true,"id":id}))?)
+            let parsed = wire::parse(call.payload());
+            let result = parsed.as_ref().map_err(|e| *e).and_then(|v| {
+                wire::request(v)?;
+                (v == &commit).then_some(()).ok_or("mismatch")
+            });
+            let response = match result {
+                Ok(()) => wire::ok(&id),
+                Err(reason) => wire::fail(
+                    parsed
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v["id"].as_str())
+                        .unwrap_or_default(),
+                    reason,
+                ),
+            };
+            call.reply(wire::bytes(&response)?)
                 .await
                 .map_err(|_| "io")?;
-            Ok(())
+            result
         };
         tokio::try_join!(rpc(peer, commit.clone(), 5), receive)?;
         queue.confirm(pin).map_err(|_| "io")?;
-        // SDK replies are queued. Give the other side time to consume ours
-        // before revocation closes the link. Idle carries no authorization.
-        let _ = timeout(SECOND, async {
-            if peer
-                .notify(br#"{"v":3,"op":"idle"}"#.to_vec())
-                .await
-                .is_ok()
-            {
-                let _ = peer.next_event().await;
-            }
-        })
-        .await;
+        drain_replies(peer).await;
         return Ok(None);
     }
-    Ok(Some((remote, invite || invited)))
+    let temporary = invite || invited;
+    // Kindle keeps the initial session open for transfers, as do invitations.
+    // Never consume an early file offer on a session that will stay open.
+    if pairing && !temporary && remote != "kindle" {
+        drain_replies(peer).await;
+    }
+    Ok(Some((remote, temporary)))
 }
 
 async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
