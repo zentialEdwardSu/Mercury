@@ -662,6 +662,12 @@ test('neutral, success and error notices use distinct semantics and colours', as
   })
   await expect(page.locator('.notice.success')).toHaveCSS('background-color', 'rgb(227, 243, 232)')
   await page.evaluate(() => {
+    window.driver.snapshot.error = 'paired_disconnected'
+    window.driver.notify()
+  })
+  await expect(page.getByRole('status')).toContainText('已配对，连接中断')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await page.evaluate(() => {
     window.driver.snapshot.error = 'history_failed'
     window.driver.notify()
   })

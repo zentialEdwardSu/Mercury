@@ -323,3 +323,41 @@ test('pasted images outside the pixel budget never reach the preview or draft', 
   await expect(page.locator('dialog img')).toHaveCount(0)
   expect(await page.evaluate(() => window.driver.requests.some(r => r.action === 'addContent'))).toBe(false)
 })
+
+test('Bluetooth fallback task reflects automatic LAN recovery and supports manual retry', async ({ page }) => {
+  await launch(page, {
+    android: false,
+    tasks: [{
+      id: 'bt-task',
+      peerId: 'abc025-01',
+      stage: 'sending',
+      canCancel: true,
+      canPause: true,
+      route: 'bluetooth',
+      carrier: 'rfcomm',
+      upgradeCandidates: [{ path: 'lan' }],
+      active: {
+        name: '阅读笔记.pdf',
+        peer: '书房电脑',
+        bytes: 1200000,
+        size: 4800000,
+        incoming: false,
+        index: 1,
+        count: 1,
+        phase: 'sending',
+      },
+    }],
+  })
+  await page.locator('.task-line').click()
+  await expect(page.locator('.task-route')).toHaveText('蓝牙')
+  const upgrade = page.getByRole('button', { name: '切换至局域网' })
+  await expect(upgrade).toBeVisible()
+  await upgrade.click()
+  await expect(page.locator('.task-route')).toHaveText('局域网')
+  await expect(upgrade).toHaveCount(0)
+  expect(await page.evaluate(() => window.driver.requests)).toContainEqual({
+    action: 'upgradeRoute',
+    id: 'abc025-01',
+    path: 'lan',
+  })
+})

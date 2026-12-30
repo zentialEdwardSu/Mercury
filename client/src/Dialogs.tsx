@@ -208,10 +208,27 @@ export function PeerDialog({ peer, dispatch, close, ...layer }: EditProps & { pe
     }
   }
   const cancel = confirm ? () => setConfirm(false) : close
+  const route = peer.route === 'lan' ? t('route_lan') : peer.route === 'direct' ? t('route_direct') : peer.route === 'bluetooth' ? t('route_bluetooth') : ''
+  const upgrade = peer.upgradeCandidates?.[0]
+  async function switchRoute(path: 'lan' | 'direct') {
+    if (busy) return
+    setBusy(true)
+    try {
+      await dispatch({ action: 'upgradeRoute', id: peer.id, path })
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <Modal busy={busy} title={confirm ? t('forget_confirm') : peer.name} close={cancel} {...layer}>
       {confirm && <bdi className="wrap">{peer.name}</bdi>}
       {peer.shortId && <span className="measure">{peer.shortId}</span>}
+      {route && !confirm && <span className="subtle">{route}</span>}
+      {upgrade && !confirm && (
+        <button className="subtle" disabled={busy} onClick={() => void switchRoute(upgrade.path)}>
+          {upgrade.path === 'lan' ? t('switch_to_lan') : t('switch_to_direct')}
+        </button>
+      )}
       {peer.temporary ? (
         <>
           <p>{t('session_info')}</p>

@@ -230,6 +230,22 @@ export async function launch(page: Page, override: Partial<Snapshot> = {}, failS
             case 'endSession':
               state.peers.find(peer => peer.id === request.id)!.temporary = false
               break
+            case 'upgradeRoute': {
+              const peer = state.peers.find(p => p.id === request.id)
+              if (peer) {
+                peer.route = request.path
+                peer.carrier = 'quic'
+                peer.upgradeCandidates = []
+              }
+              for (const task of state.tasks) {
+                if (task.peerId === request.id) {
+                  task.route = request.path
+                  task.carrier = 'quic'
+                  task.upgradeCandidates = []
+                }
+              }
+              break
+            }
             case 'pair':
               if (log.enabled) {
                 log.entries.unshift({ seq: 1, time: Date.now(), level: 'info', message: 'Pairing started' })

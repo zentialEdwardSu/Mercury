@@ -78,8 +78,10 @@
 .task-rows [data-signal=waiting] { --signal: #bd8c26; }
 .task-rows [data-signal=confirm] { --signal: #46688a; }
 .task-detail, .task-detail .measure { display: flex; align-items: center; gap: 8px; }
-.task-detail { padding: 0 5px 6px 9px; }
+.task-detail { flex-wrap: wrap; padding: 0 5px 6px 9px; }
 .task-detail .measure { margin-right: auto; }
+.task-route { font-size: 12px; }
+.task-upgrade { min-height: 28px; padding: 0 10px; font-size: 12px; }
 .task-detail svg { width: 18px; height: 18px; }
 .task-detail .round { padding: 0; }
 .task-detail .task-stop { color: var(--accent); background: var(--tint); }

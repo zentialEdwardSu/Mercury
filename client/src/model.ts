@@ -1,4 +1,9 @@
-export interface Peer {
+export type RoutePath = 'lan' | 'direct' | 'bluetooth' | 'usb' | 'other'
+export interface RouteCandidate {
+  path: 'lan' | 'direct'
+}
+
+interface Peer {
   protocol?: 'lyra'
   id: string
   name: string
@@ -8,6 +13,9 @@ export interface Peer {
   kindle?: boolean
   forgetPending?: boolean
   auto: boolean
+  route?: RoutePath
+  carrier?: string
+  upgradeCandidates?: RouteCandidate[]
 }
 
 export interface DraftFile {
@@ -54,6 +62,7 @@ export interface Completion {
 
 export interface RunningTransfer {
   id: string
+  peerId?: string
   stage: string
   active: ActiveTransfer | null
   canCancel: boolean
@@ -61,6 +70,9 @@ export interface RunningTransfer {
   canResume?: boolean
   canRetry?: boolean
   error?: string | null
+  route?: RoutePath
+  carrier?: string
+  upgradeCandidates?: RouteCandidate[]
 }
 
 export interface RequestPrompt {
@@ -100,6 +112,7 @@ export type Action =
   | { action: 'rename'; name: string }
   | { action: 'remove' | 'pair' | 'send' | 'forget' | 'share' | 'openFolder' | 'deleteReceived'; id: string }
   | { action: 'auto'; id: string; value: boolean }
+  | { action: 'upgradeRoute'; id: string; path: 'lan' | 'direct' }
   | { action: 'respond'; id: string; value: string }
 
 export type Dispatch = (request: Action) => Promise<boolean>

@@ -51,7 +51,8 @@ export function useMercury(onUpdate: Update) {
     // prevent responding to a different one that arrived in the meantime.
     const taskAction = action === 'cancel' || action === 'pause' || action === 'resume' || action === 'retry'
     const scoped = taskAction || action === 'respond' || action === 'dismissCompletion' ||
-      action === 'openReceived' || action === 'copyReceived' || action === 'openFolder'
+      action === 'openReceived' || action === 'copyReceived' || action === 'openFolder' ||
+      action === 'upgradeRoute'
     const locked = scoped ? pendingResponses.current : pending.current
     const id = 'id' in data ? data.id : ''
     const key = scoped ? action + '/' + id : action

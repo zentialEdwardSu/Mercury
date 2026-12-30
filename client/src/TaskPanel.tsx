@@ -2,7 +2,8 @@ import { useLayoutEffect, useState } from 'react'
 import { useFeatheredList } from './useFeatheredList'
 import { Icon } from './Icons'
 import { useLanguage } from './i18n'
-import type { ActiveTransfer, Dispatch, RunningTransfer } from './model'
+import type { ActiveTransfer, Dispatch, RoutePath, RunningTransfer } from './model'
+import { batchCount } from './messages'
 import './tasks.css'
 
 function signal({ phase, incoming }: ActiveTransfer) {
@@ -33,16 +34,26 @@ function TaskRow({ task, active, mini, expanded, toggle, dispatch }: {
   const operation = task.canRetry ? 'retry' : task.canResume ? 'resume' : task.canPause ? 'pause' : null
   const label = [fileLabel(name), incoming ? t('from') : t('to'), peer, phase, percent + '%'].join(' · ')
   const [pending, setPending] = useState(false)
+  const routeLabel = (route?: RoutePath) =>
+    route === 'lan' ? t('route_lan') : route === 'direct' ? t('route_direct') : route === 'bluetooth' ? t('route_bluetooth') : ''
+  const route = routeLabel(task.route)
+  const upgrade = task.peerId ? task.upgradeCandidates?.[0] : undefined
   async function run(action: 'retry' | 'resume' | 'pause' | 'cancel') {
     if (pending) return
     setPending(true)
     await dispatch({ action, id: task.id })
     setPending(false)
   }
+  async function switchRoute(path: 'lan' | 'direct') {
+    if (pending || !task.peerId) return
+    setPending(true)
+    await dispatch({ action: 'upgradeRoute', id: task.peerId, path })
+    setPending(false)
+  }
   return (
     <li data-signal={signal(active)}>
       <button className="task-line" aria-label={label} aria-expanded={expanded} onClick={toggle}>
-        <bdi className="task-name truncate" title={fileLabel(name)}>{/^\/batch\/\d+$/.test(name) ? <Icon name="files" /> : name}</bdi>
+        <bdi className="task-name truncate" title={fileLabel(name)}>{batchCount(name) !== undefined ? <Icon name="files" /> : name}</bdi>
         <Icon name={incoming ? 'in' : 'out'} />
         {mini ? <span className="task-percent">{percent}%</span> :
           <><span className="task-light" /><progress max={100} value={percent} aria-label={t('progress')} /></>}
@@ -50,7 +61,12 @@ function TaskRow({ task, active, mini, expanded, toggle, dispatch }: {
       {expanded && <div className="task-detail">
         <span className="measure" aria-label={t('file_count', count)}>
           <Icon name="files" />{index ?? 0} / {count}
+          {route && <span className="task-route subtle">{route}</span>}
         </span>
+        {upgrade && <button className="subtle task-upgrade" disabled={pending}
+          onClick={() => void switchRoute(upgrade.path)}>
+          {upgrade.path === 'lan' ? t('switch_to_lan') : t('switch_to_direct')}
+        </button>}
         {operation && <button className="round secondary" aria-label={t(operation)}
           disabled={pending} onClick={() => void run(operation)}>
           <Icon name={operation === 'retry' ? 'refresh' : operation} />
