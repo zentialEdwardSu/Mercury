@@ -1,12 +1,12 @@
 use super::{
-    Config, D1Authentication, Device, DiscoveryEvent, DiscoveryOptions, Duration, Error, Inbox,
-    Instant, Intent, PeerSdk, Preflight, Result, Round, Session, cancelled, err, exchange, json,
-    key, question, remember_name, rows, wait_until,
+    Config, D1Authentication, Device, DiscoveryEvent, DiscoverySources, Duration, Error, Inbox,
+    Instant, Intent, LinkSelection, PeerSdk, Preflight, Result, Round, Session, cancelled, err,
+    exchange, json, key, question, remember_name, rows, wait_until,
 };
 use crate::host::Code;
-use peer_runtime::{Connection, Discovery, PathKind};
+use peer_runtime::{Carrier, Connection, Discovery, PathKind};
 use statig::prelude::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 enum Event {
     DiscoveryOpened,
@@ -122,7 +122,33 @@ impl SessionFlow {
 
 struct Selected {
     device: Device,
+    link: LinkSelection,
     sending: bool,
+}
+
+/// Prefer faster IP media first and fall back to Classic Bluetooth RFCOMM
+/// only when neither LAN nor Wi-Fi Direct is available.
+fn select_link(device: &Device, incoming: bool, temporary: bool) -> Option<LinkSelection> {
+    let links = if incoming {
+        device.incoming_links()
+    } else {
+        device.links()
+    };
+    let pick = |path: PathKind| {
+        links.iter().find(|l| l.path == path).map(|l| {
+            if path == PathKind::Bluetooth {
+                LinkSelection::exact(PathKind::Bluetooth, Carrier::Rfcomm)
+            } else {
+                LinkSelection::new(l.path)
+            }
+        })
+    };
+    if temporary {
+        return pick(PathKind::Lan).or_else(|| pick(PathKind::DirectWifi));
+    }
+    pick(PathKind::Lan)
+        .or_else(|| pick(PathKind::DirectWifi))
+        .or_else(|| pick(PathKind::Bluetooth))
 }
 
 struct Ready {
@@ -134,7 +160,7 @@ struct Ready {
 pub(super) async fn serve(
     round: &mut Round<'_>,
     mut sdk: PeerSdk,
-    options: DiscoveryOptions,
+    mut sources: DiscoverySources,
     inbox: impl FnOnce() -> Result<Inbox>,
 ) -> Result<()> {
     let mut machine = SessionFlow.state_machine();
@@ -153,7 +179,7 @@ pub(super) async fn serve(
     let mut inbox = Some(inbox);
     loop {
         let event = match machine.state() {
-            State::OpeningDiscovery {} => match sdk.discover_with_options(options).await {
+            State::OpeningDiscovery {} => match sdk.discover_with_sources(sources).await {
                 Ok(discovery) => {
                     picker = Some(discovery);
                     Event::DiscoveryOpened
@@ -161,6 +187,15 @@ pub(super) async fn serve(
                 Err(error) => discovery_failed(round, error),
             },
             State::Discovering {} => {
+                if round.has_rfcomm
+                    && !sources.classic
+                    && round.ble_unavailable.load(Ordering::Acquire)
+                {
+                    sources.classic = true;
+                    if let Some(discovery) = picker.as_mut() {
+                        let _ = discovery.set_sources(sources).await;
+                    }
+                }
                 observed
                     .step(
                         round,
@@ -245,6 +280,7 @@ pub(super) async fn serve(
                         incoming,
                         intent,
                         monitors: std::mem::take(&mut monitors),
+                        base_paths: round.session_paths.clone(),
                     });
                     machine.handle(&Event::Finished(Ok(())));
                     continue;
@@ -315,7 +351,7 @@ pub(super) async fn serve(
 #[derive(Default)]
 struct Observed {
     started: Option<Instant>,
-    seen: std::collections::BTreeSet<((u64, u64), bool)>,
+    seen: std::collections::BTreeSet<((u64, u64), u8)>,
     devices: BTreeMap<(u64, u64), Device>,
     aliases: BTreeMap<String, (u64, u64)>,
     request_until: Option<Instant>,
@@ -361,14 +397,17 @@ impl Observed {
                     .find(|d| key(d) == *id)
                     .or_else(|| self.aliases.get(id).and_then(|row| self.devices.get(row)))
                     .copied()
+                    && let Some(chosen) = select_link(&device, false, m.invite)
                 {
-                    if !device.has_lan() && m.conflicts() {
+                    if chosen.path == PathKind::DirectWifi && m.conflicts() {
                         m.defer_direct();
                         self.request_until = None;
                         return Event::DiscoveryChanged;
                     }
                     let original_route = m.reconnect.as_ref().is_none_or(|retry| {
-                        *sending && retry.id == *id && (device.has_lan() || retry.manual)
+                        *sending
+                            && retry.id == *id
+                            && (chosen.path == PathKind::Lan || retry.manual)
                     });
                     if (!m.invite
                         && *sending
@@ -380,6 +419,7 @@ impl Observed {
                     }
                     *selected = Some(Selected {
                         device,
+                        link: chosen,
                         sending: *sending,
                     });
                     m.initiated = true;
@@ -399,19 +439,22 @@ impl Observed {
                     return Event::Finished(Err("device_offline".into()));
                 }
             } else if m.reconnect.is_none()
-                && let Some(device) = self
-                    .devices
-                    .values()
-                    .find(|device| {
-                        device.incoming()
-                            && !m.live.contains_key(&key(device))
-                            && (device.has_lan() || !m.conflicts())
-                            && matches!(
-                                device.authentication(),
-                                D1Authentication::Resume(_) | D1Authentication::Pair
-                            )
-                    })
-                    .copied()
+                && let Some((device, chosen)) = self.devices.values().find_map(|device| {
+                    if !device.incoming()
+                        || m.live.contains_key(&key(device))
+                        || !matches!(
+                            device.authentication(),
+                            D1Authentication::Resume(_) | D1Authentication::Pair
+                        )
+                    {
+                        return None;
+                    }
+                    let chosen = select_link(device, true, device.temporary_invitation())?;
+                    if chosen.path == PathKind::DirectWifi && m.conflicts() {
+                        return None;
+                    }
+                    Some((*device, chosen))
+                })
             {
                 let confirm_pairing = !device.temporary_invitation()
                     && matches!(device.authentication(), D1Authentication::Pair);
@@ -420,6 +463,7 @@ impl Observed {
                 }
                 *selected = Some(Selected {
                     device,
+                    link: chosen,
                     sending: false,
                 });
                 m.begin_operation();
@@ -437,17 +481,20 @@ impl Observed {
             } else if m.reconnect.is_none()
                 && round.foreground
                 && m.foreground
-                && let Some(device) = self
-                    .devices
-                    .values()
-                    .find(|device| {
-                        matches!(device.authentication(), D1Authentication::Resume(pin)
-                        if round.runtime.is_pinned(pin) && m.forget.claim(pin))
-                    })
-                    .copied()
+                && let Some((device, chosen)) = self.devices.values().find_map(|device| {
+                    let D1Authentication::Resume(pin) = device.authentication() else {
+                        return None;
+                    };
+                    if !round.runtime.is_pinned(pin) || !m.forget.claim(pin) {
+                        return None;
+                    }
+                    let chosen = select_link(device, false, false)?;
+                    Some((*device, chosen))
+                })
             {
                 *selected = Some(Selected {
                     device,
+                    link: chosen,
                     sending: false,
                 });
                 m.begin_operation();
@@ -473,11 +520,12 @@ impl Observed {
         };
         match event {
             DiscoveryEvent::Upsert(device) => {
-                for (enabled, ble, code) in [
-                    (device.has_lan(), false, Code::LanCandidate),
-                    (device.has_ble(), true, Code::BleCandidate),
+                for (enabled, kind, code) in [
+                    (device.has_lan(), 0u8, Code::LanCandidate),
+                    (device.has_ble(), 1u8, Code::BleCandidate),
+                    (device.has_classic(), 2u8, Code::ClassicCandidate),
                 ] {
-                    if enabled && self.seen.insert((device.id(), ble)) {
+                    if enabled && self.seen.insert((device.id(), kind)) {
                         let elapsed = self.started.map_or(0, |start| start.elapsed().as_millis());
                         let paired = matches!(device.authentication(), D1Authentication::Resume(_));
                         round.ui.lock().unwrap().journal.detail(code,format!(
@@ -525,10 +573,13 @@ fn discovery_failed(round: &Round<'_>, error: Error) -> Event {
 }
 
 async fn confirm_pairing(round: &Round<'_>, device: &Device) -> Event {
-    let message = device.display_name().map_or_else(
-        || "pair_nearby".to_owned(),
-        |name| format!("pair_with:{name}"),
-    );
+    let message = device
+        .display_name()
+        .filter(|name| crate::host::valid(name))
+        .map_or_else(
+            || "pair_nearby".to_owned(),
+            |name| format!("pair_with:{name}"),
+        );
     let prompt = json!({"kind":"confirm","message":message});
     let model = round.ui.clone();
     let answer = tokio::task::spawn_blocking(move || {
@@ -558,7 +609,11 @@ async fn connect(
     selected: &Selected,
     preflight: &mut Option<Preflight>,
 ) -> Result<Option<Connection>> {
-    let Selected { device, sending } = *selected;
+    let Selected {
+        device,
+        link: target,
+        sending,
+    } = *selected;
     {
         let mut m = round.ui.lock().unwrap();
         if m.cancel || m.stopping || m.installing {
@@ -604,12 +659,21 @@ async fn connect(
         _ = cancelled(round.ui, pairing) => Ok(None),
         link = async {
             let ephemeral=pairing && round.ui.lock().unwrap().invite;
-            if ephemeral {picker.connect_temporary(device).await}else{picker.connect(device).await}
+            if ephemeral {
+                picker.connect_temporary_via(device, target).await
+            } else {
+                picker.connect_via(device, target).await
+            }
         } => link.map(Some).map_err(|error| {
             #[cfg(windows)]
-            let issue = round.paths.direct_adapter.get().and_then(|a| a.connection_issue(&error));
+            let issue = (target.path == PathKind::DirectWifi)
+                .then(|| round.paths.direct_adapter.get().and_then(|a| a.connection_issue(&error)))
+                .flatten();
             let mut m = round.ui.lock().unwrap();
-            m.journal.capture(Code::SdkFailure, "Discovery::connect", &error);
+            m.journal.capture(Code::SdkFailure, "Discovery::connect_via", &error);
+            if error.is_store_in_use() {
+                return "store_in_use".into();
+            }
             #[cfg(windows)]
             if let Some(issue) = issue {
                 m.journal.detail(Code::DirectCheckFailed, issue.into());
@@ -631,6 +695,7 @@ fn verify_identity(round: &Round<'_>, device: &Device, link: &Connection) -> Eve
     match link.info().path {
         PathKind::Lan => m.journal.note(Code::Lan),
         PathKind::DirectWifi => m.journal.note(Code::Direct),
+        PathKind::Bluetooth => m.journal.note(Code::Bluetooth),
         _ => {}
     }
     m.set_stage("verifying_device");
@@ -688,16 +753,20 @@ async fn open_session(
         disrupted: inbox.disrupted,
     };
     let peer = link.peer().clone();
-    let (queue, recovery) = {
+    let (queue, recovery, invite) = {
         let m = round.ui.lock().unwrap();
-        (m.forget.clone(), m.recovery.clone())
+        (m.forget.clone(), m.recovery.clone(), m.invite)
     };
-    let invite = round.ui.lock().unwrap().invite;
+    let pairing = matches!(device.authentication(), D1Authentication::Pair);
     let ui = round.ui.clone();
-    let name = device.display_name().unwrap_or_default().to_string();
+    let name = device
+        .display_name()
+        .filter(|name| crate::host::valid(name))
+        .unwrap_or_default()
+        .to_string();
     let mode = mercury_core::ClientMode {
         invite,
-        ephemeral: invite && matches!(device.authentication(), D1Authentication::Pair),
+        pairing,
         confirm: Box::new(move || {
             question(
                 &ui,
@@ -710,19 +779,54 @@ async fn open_session(
         }),
     };
     let opening = Session::start_client(peer, config, inbox.destination, recovery, &queue, mode);
-    let pairing = matches!(device.authentication(), D1Authentication::Pair);
     tokio::select! {
         biased;
         _ = cancelled(round.ui, pairing) => Ok(None),
         session = opening => session.map_err(|error| {
-            round.ui.lock().unwrap().journal.capture(Code::HandshakeFailed, "Session::start", &error);
-            if queue.pending(link.info().peer_id) {
-                "unpair_unconfirmed".into()
-            } else {
-                "check_version".into()
-            }
+            round.ui.lock().unwrap().journal.capture(Code::HandshakeFailed, "Session::start_client", &error);
+            handshake_message(error.kind(), pairing && !invite, queue.pending(link.info().peer_id)).into()
         }),
     }
+}
+
+fn handshake_message(
+    kind: std::io::ErrorKind,
+    newly_paired: bool,
+    unpairing: bool,
+) -> &'static str {
+    use std::io::ErrorKind;
+    if unpairing {
+        return "unpair_unconfirmed";
+    }
+    match kind {
+        ErrorKind::Unsupported => "check_version",
+        ErrorKind::ConnectionRefused => "rejected",
+        ErrorKind::ConnectionAborted | ErrorKind::TimedOut if newly_paired => "paired_disconnected",
+        ErrorKind::ConnectionAborted | ErrorKind::TimedOut => "check_network",
+        _ => "connect_failed",
+    }
+}
+
+#[test]
+fn only_a_protocol_version_failure_suggests_checking_versions() {
+    use std::io::ErrorKind::*;
+    for kind in [ConnectionAborted, TimedOut] {
+        assert_eq!(handshake_message(kind, true, false), "paired_disconnected");
+        assert_eq!(handshake_message(kind, false, false), "check_network");
+    }
+    assert_eq!(handshake_message(Unsupported, true, false), "check_version");
+    assert_eq!(
+        handshake_message(Unsupported, false, true),
+        "unpair_unconfirmed"
+    );
+    assert_eq!(
+        handshake_message(ConnectionRefused, false, false),
+        "rejected"
+    );
+    assert_eq!(
+        handshake_message(InvalidData, true, false),
+        "connect_failed"
+    );
 }
 
 fn ready_session(
@@ -743,7 +847,11 @@ fn ready_session(
         }
         return Ok(Ready {
             id,
-            peer: device.display_name().unwrap_or(session.remote()).to_owned(),
+            peer: device
+                .display_name()
+                .filter(|name| crate::host::valid(name))
+                .unwrap_or(session.remote())
+                .to_owned(),
             intent: Intent::Idle,
         });
     }

@@ -11,9 +11,9 @@ serde_json = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 mercury-core = { path = "../../core" }
 libc = "0.2"
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
-peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "fd8729d8508d47618451519f22c15317050199b7" }
+peer-platform-kindle = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "fd8729d8508d47618451519f22c15317050199b7" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "fd8729d8508d47618451519f22c15317050199b7" }
 rustix = { version = "1", features = ["fs", "net"] }
 statig = "0.4.1"
 tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }

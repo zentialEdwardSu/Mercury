@@ -13,8 +13,8 @@ use std::{sync::Arc, time::Instant};
 
 mod lan_watch;
 mod radio;
-pub(in crate::host) use lan_watch::direct_lost;
 pub(super) use lan_watch::watch_lan;
+pub(in crate::host) use lan_watch::{direct_lost, next_lan};
 
 pub struct SelectedLan {
     pub lease: Arc<dyn LocalInterfaceLease>,

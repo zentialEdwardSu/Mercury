@@ -7,7 +7,8 @@ mod tests;
 use peer_platform::{BleDriver, BleRole, D1Authentication};
 use peer_platform_kindle::{KindleGroupDriver, KindleWlanAddress, SupervisedKindleGroupDriver};
 use peer_runtime::{
-    Device, Discovery, DiscoveryEvent, DiscoveryOptions, LocalInterfaceLease, PeerRuntime, PeerSdk,
+    Device, Discovery, DiscoveryEvent, DiscoveryOptions, LinkSelection, LocalInterfaceLease,
+    PathKind, PeerRuntime, PeerSdk,
     bootstrap::{ConnectionRoute, SpakeInvitation, WifiDirectOptions},
 };
 use std::{
@@ -168,6 +169,8 @@ impl Scan {
                         && previous.has_lan() == dev.has_lan()
                         && previous.has_ble() == dev.has_ble()
                         && previous.is_wifi_direct() == dev.is_wifi_direct()
+                        && previous.links() == dev.links()
+                        && previous.incoming_links() == dev.incoming_links()
                         && previous.short_code() == dev.short_code()
                         && previous.possible_peer() == dev.possible_peer()
                         && previous.display_name() == dev.display_name()
@@ -188,15 +191,34 @@ impl Scan {
             }
         }
     }
-    pub fn select(&self, id: u64) -> io::Result<Device> {
-        self.rows
+    pub fn select_link(&self, d: Device) -> Option<LinkSelection> {
+        let links = if d.incoming() {
+            d.incoming_links()
+        } else {
+            d.links()
+        };
+        if self.lan.is_some() && links.iter().any(|l| l.path == PathKind::Lan) {
+            return Some(LinkSelection::new(PathKind::Lan));
+        }
+        if links.iter().any(|l| l.path == PathKind::DirectWifi) {
+            return Some(LinkSelection::new(PathKind::DirectWifi));
+        }
+        None
+    }
+    pub fn select(&self, id: u64) -> io::Result<(Device, LinkSelection)> {
+        let device = self
+            .rows
             .iter()
             .copied()
             .find(|d| d.id().1 == id && self.enabled(*d))
-            .ok_or(io::ErrorKind::NotFound.into())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let link = self
+            .select_link(device)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok((device, link))
     }
     pub fn enabled(&self, d: Device) -> bool {
-        (self.lan.is_some() || (d.has_ble() && d.is_wifi_direct()))
+        self.select_link(d).is_some()
             && matches!(
                 d.authentication(),
                 D1Authentication::Pair | D1Authentication::Resume(_)

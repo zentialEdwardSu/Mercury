@@ -57,6 +57,28 @@ impl WirelessDriver for Tracked {
         })
     }
 
+    fn preflight_attempt(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<WirelessImpact> {
+        let mut m = self.ui.lock().unwrap();
+        m.journal.note(match plan.role {
+            WifiRole::P2pGo | WifiRole::SoftAp => Code::DirectOwner,
+            WifiRole::P2pClient | WifiRole::LegacySta => Code::DirectClient,
+        });
+        drop(m);
+        self.inner
+            .preflight_attempt(attempt, plan)
+            .inspect_err(|e| {
+                self.ui.lock().unwrap().journal.capture(
+                    Code::DirectCheckFailed,
+                    "WirelessDriver::preflight_attempt",
+                    e,
+                );
+            })
+    }
+
     fn prepare(
         &self,
         attempt: &WirelessAttempt,
@@ -159,7 +181,8 @@ impl Round<'_> {
                 }
             };
             // A route can be replaced in the same SDK session. Never close
-            // a promoted path or dispatch a user cancellation on link loss.
+            // a promoted path or interrupt a mobile session that has fallback
+            // routes to recover on.
             if peer.control_route() == route {
                 let mut m = ui.lock().unwrap();
                 if m.busy && !m.closing {
@@ -167,7 +190,12 @@ impl Round<'_> {
                     m.journal.record(code, metrics);
                 }
                 drop(m);
-                peer.request_close();
+                let has_mobile_recovery = peer
+                    .subscribe_candidates()
+                    .is_some_and(|rx| rx.borrow().iter().any(|c| c.path != peer.path_kind()));
+                if !has_mobile_recovery {
+                    peer.request_close();
+                }
             }
         });
     }

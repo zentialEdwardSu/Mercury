@@ -165,7 +165,7 @@ async fn preparation_projects_the_batch_before_any_core_update() {
     let dir = tempfile::tempdir().unwrap();
     let Loopback {
         pc,
-        mut windows,
+        windows,
         android,
         ..
     } = loopback(dir.path()).await;
@@ -176,7 +176,7 @@ async fn preparation_projects_the_batch_before_any_core_update() {
             fs::write(&path, data).unwrap();
             model.draft.files.push(Item::new(path).unwrap());
         }
-        start(&mut model, &mut windows, "phone", None).unwrap();
+        start(&mut model, &windows, "phone", None).unwrap();
         let active = model.active.as_ref().unwrap();
         assert_eq!(active["name"], "left.txt");
         assert_eq!(active["size"], 9);

@@ -14,7 +14,7 @@ use mercury_core::{Config, Session};
 use peer_platform::{BleRole, D1Authentication, LocalInterfaceLease};
 use peer_platform_kindle::KindlePowerManager;
 use peer_runtime::{
-    Device, Error, PathKind,
+    Device, Error, LinkSelection, PathKind,
     bootstrap::{HandoffSession, SpakeInvitation},
 };
 use tokio::{
@@ -102,7 +102,7 @@ impl Connecting {
     pub fn start(
         context: Context,
         scan: Scan,
-        row: Device,
+        row: (Device, LinkSelection),
     ) -> Result<Self, (io::Error, Box<Scan>)> {
         let cancelled = scan.cancelled.clone();
         let worker_flag = cancelled.clone();
@@ -206,12 +206,13 @@ impl Connecting {
 fn connect(
     context: &Context,
     mut scan: Scan,
-    row: Device,
+    row: (Device, LinkSelection),
     cancelled: Arc<AtomicBool>,
     wake: Arc<Notify>,
     events: channel::Sender<ConnectEvent>,
     code: mpsc::Receiver<PinInput>,
 ) -> Result<Link, HandoffError> {
+    let (row, link) = row;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let _guard = match context.power.acquire_transfer(CONNECT_BUDGET) {
         Ok(guard) => guard,
@@ -286,7 +287,7 @@ fn connect(
         let result = tokio::select! {
             biased;
             error = &mut stopped => Err(error),
-            result = scan.sdk.connect(row) => result,
+            result = scan.sdk.connect_via(row, link) => result,
         };
         if result.is_err() {
             scan.sdk
@@ -295,6 +296,10 @@ fn connect(
                 .map_err(HandoffError::Cleanup)?;
         }
         let live = result?;
+        if live.info().path != link.path {
+            live.shutdown().await.map_err(HandoffError::Cleanup)?;
+            return Err(Error::Protocol("active medium differs from selected path").into());
+        }
         if expected.is_some_and(|peer| peer != live.info().peer_id) {
             live.shutdown().await.map_err(HandoffError::Cleanup)?;
             return Err(Error::UntrustedPeer.into());

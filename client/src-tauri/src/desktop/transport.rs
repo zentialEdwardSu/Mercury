@@ -2,10 +2,11 @@ use super::{
     Result, Shared, err, network, state,
     worker::{self, Inbox, Round, question},
 };
-use peer_platform::BleDriver;
-use peer_platform_windows::WindowsPlatform;
+use peer_platform::{BleDriver, bluetooth::RfcommProvider};
+use peer_platform_windows::{WindowsPlatform, WindowsRfcomm};
 use peer_runtime::{
-    DirectRole, DiscoveryOptions, Error, PeerRuntime, PeerSdk, bootstrap::WifiDirectOptions,
+    BluetoothPairingMode, DirectRole, DiscoverySources, Error, PeerRuntime, PeerSdk,
+    bootstrap::WifiDirectOptions,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -14,24 +15,27 @@ use tokio::sync::oneshot;
 fn discovery<B: BleDriver + 'static>(
     round: &mut Round<'_>,
     lan: Option<&network::SelectedLan>,
+    direct: Option<WifiDirectOptions>,
+    rfcomm: Option<Arc<dyn RfcommProvider>>,
     open: impl Fn() -> std::io::Result<Arc<B>> + Send + Sync + 'static,
     authorize: impl Fn(DirectRole, std::time::Instant) -> std::result::Result<WifiDirectOptions, Error>
     + Send
     + Sync
     + 'static,
-) -> Result<(PeerSdk, DiscoveryOptions)> {
+) -> Result<(PeerSdk, DiscoverySources)> {
     // Keep the factory on the SDK so it can reopen BLE after a radio transition.
-    let (mut sdk, options) = round.sdk(
+    let (mut sdk, sources) = round.sdk(
         lan.map(|l| (l.lease.clone(), l.prefix)),
-        lan.is_none().then(network::discovery_only),
+        direct,
         Some(open),
+        rfcomm,
     )?;
-    if options.ble {
+    if sources.ble {
         sdk = sdk.with_wifi_direct_role_authorizer(move |_, role, until| {
             std::future::ready(authorize(role, until))
         });
     }
-    Ok((sdk, options))
+    Ok((sdk, sources))
 }
 
 pub(in crate::host) struct Transport {
@@ -60,13 +64,29 @@ impl Transport {
         #[cfg(not(test))]
         let allow_lan = true;
         let lan = allow_lan.then(network::automatic_lan).flatten();
+        let bt = WindowsRfcomm::default().with_pairing_mode(BluetoothPairingMode::Application);
+        let rfcomm: Option<Arc<dyn RfcommProvider>> = bt
+            .radio_address()
+            .ok()
+            .map(|_| Arc::new(bt) as Arc<dyn RfcommProvider>);
         let radio = platform.clone();
         let station = Arc::new(Mutex::new(None));
         let paths = round.paths.clone();
+        let direct = if lan.is_some() {
+            None
+        } else {
+            let ready = matches!(
+                paths.direct_adapter.get_or_init(network::automatic_adapter),
+                network::DirectAdapter::Ready(_)
+            );
+            (ready || rfcomm.is_none()).then(network::discovery_only)
+        };
         let (p, s, u, slot) = (platform.clone(), state.clone(), ui.clone(), station.clone());
-        let (sdk, options) = discovery(
+        let (sdk, sources) = discovery(
             round,
             lan.as_ref(),
+            direct,
+            rfcomm,
             move || radio.ble(),
             move |role, until| {
                 // The physical-device test can observe both discovery media
@@ -126,7 +146,7 @@ impl Transport {
             ))
         });
         let result = round
-            .serve(sdk, options, || {
+            .serve(sdk, sources, || {
                 Ok(Inbox {
                     staging: state.inbox().map_err(err)?,
                     disrupted: station

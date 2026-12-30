@@ -5,7 +5,7 @@ use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 mod network;
 mod received;
-pub(super) use network::{DirectAdapter, direct_lost};
+pub(super) use network::{DirectAdapter, direct_lost, next_lan};
 pub(super) mod state;
 pub(super) mod transport;
 pub(crate) mod tray;

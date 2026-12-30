@@ -44,6 +44,24 @@ pub(in crate::host) async fn direct_lost(route: crate::host::worker::route::Dire
     }
 }
 
+pub(in crate::host) async fn next_lan(
+    stop: &mut oneshot::Receiver<()>,
+) -> Option<super::SelectedLan> {
+    let changed = Arc::new(Notify::new());
+    let subscription = LanChanges::subscribe(changed.clone());
+    let notifications = subscription.is_ok().then_some(changed.as_ref());
+    loop {
+        if let Ok(Some(lan)) = tokio::task::spawn_blocking(super::automatic_lan).await {
+            return Some(lan);
+        }
+        tokio::select! {
+            biased;
+            _ = &mut *stop => return None,
+            _ = wait_for_change(notifications) => {}
+        }
+    }
+}
+
 pub(in crate::host) async fn watch_lan(
     lease: Option<Arc<dyn LocalInterfaceLease>>,
     ui: crate::host::Shared,

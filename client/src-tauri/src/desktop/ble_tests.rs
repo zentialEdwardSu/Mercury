@@ -117,11 +117,16 @@ async fn discover_without_wifi(fail_first: bool) {
         established: false,
         cleanup_ok: true,
         handoff: None,
+        has_rfcomm: false,
+        ble_unavailable: Arc::default(),
+        session_paths: None,
     };
     let radio = Arc::new(Radio::default());
     let opens = Arc::new(AtomicUsize::new(0));
-    let (mut sdk, options) = discovery(
+    let (mut sdk, sources) = discovery(
         &mut round,
+        None,
+        Some(network::discovery_only()),
         None,
         {
             let radio = radio.clone();
@@ -139,9 +144,9 @@ async fn discover_without_wifi(fail_first: bool) {
         },
     )
     .unwrap();
-    assert!(options.ble && !options.udp);
+    assert!(sources.ble && !sources.udp && !sources.classic);
     assert_eq!(opens.load(Ordering::Relaxed), 0);
-    let mut picker = sdk.discover_with_options(options).await.unwrap();
+    let mut picker = sdk.discover_with_sources(sources).await.unwrap();
     if fail_first {
         assert!(matches!(picker.next().await, Err(Error::Io(_))));
     }
@@ -163,7 +168,15 @@ async fn discover_without_wifi(fail_first: bool) {
     assert_eq!(name, "PC");
     assert_eq!(opens.load(Ordering::Relaxed), 1 + usize::from(fail_first));
     // Only selection needs an operational Wi-Fi adapter.
-    let error = picker.connect(device).await.err().expect("Wi-Fi is off");
+    let Err(error) = picker
+        .connect_via(
+            device,
+            peer_runtime::LinkSelection::new(peer_runtime::PathKind::DirectWifi),
+        )
+        .await
+    else {
+        panic!("Wi-Fi is off")
+    };
     assert!(matches!(error.root_cause(), Error::Io(e) if e.kind() == io::ErrorKind::NetworkDown));
     sdk.stop_discovery().await.unwrap();
     assert_eq!(radio.stops.load(Ordering::Relaxed), 2);
@@ -210,21 +223,22 @@ async fn paired_phone_name_survives_discovery_loss_and_restart_without_a_transfe
     )
     .unwrap();
     let route = || peer_runtime::bootstrap::ConnectionRoute::WifiDirect(network::discovery_only());
-    let options = DiscoveryOptions {
+    let sources = DiscoverySources {
         ble: true,
         udp: false,
+        classic: false,
     };
     let radio = Arc::new(Radio::default());
     let mut advertiser = PeerSdk::new(phone.clone(), radio.clone(), route())
         .with_device_name("Phone")
         .unwrap();
-    let _advertising = advertiser.discover_with_options(options).await.unwrap();
+    let _advertising = advertiser.discover_with_sources(sources).await.unwrap();
     let receiver = Arc::new(Radio {
         phone: Some(radio),
         ..Radio::default()
     });
     let mut sdk = PeerSdk::new(pc.clone(), receiver, route());
-    let mut picker = sdk.discover_with_options(options).await.unwrap();
+    let mut picker = sdk.discover_with_sources(sources).await.unwrap();
     let device = tokio::time::timeout(Duration::from_secs(6), picker.next())
         .await
         .unwrap()

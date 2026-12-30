@@ -200,6 +200,9 @@ fn run_round(
         established: false,
         cleanup_ok: true,
         handoff: None,
+        has_rfcomm: false,
+        ble_unavailable: std::sync::Arc::default(),
+        session_paths: None,
     };
     let result = executor.block_on(async {
         finish_forgets(ui, runtime).await?;

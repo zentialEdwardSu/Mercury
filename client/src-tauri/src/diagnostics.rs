@@ -69,6 +69,7 @@ events! {
     SessionReady => "info", "Temporary session established";
     LanCandidate => "info", "Discovered peer over LAN";
     BleCandidate => "info", "Discovered peer over Bluetooth LE";
+    ClassicCandidate => "info", "Discovered peer over Classic Bluetooth";
     Handoff => "info", "Negotiating Wi-Fi Direct";
     DirectOwner => "info", "Creating a Wi-Fi Direct group";
     DirectClient => "info", "Joining a Wi-Fi Direct group";
@@ -93,6 +94,10 @@ events! {
     WifiStatusFailed => "warning", "Could not read Android wireless state";
     Lan => "info", "LAN connected";
     Direct => "info", "Wi-Fi Direct connected";
+    Bluetooth => "info", "Classic Bluetooth connected";
+    RouteUpgraded => "success", "Switched active transfer route";
+    RouteFallback => "warning", "Active transfer route changed during recovery";
+    RouteUpgradeFailed => "warning", "Could not switch transfer route";
     Verified => "info", "Peer identity verified";
     Ready => "info", "Protocol handshake complete";
     Preparing => "info", "Preparing files";

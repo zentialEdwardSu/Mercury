@@ -47,7 +47,7 @@ Mercury chooses a local connection automatically and asks before temporarily swi
 
 ## Build from source
 
-Install Python 3.11.4 or newer and Rust nightly, then follow the [client](client/README.md#build-from-source) or [Kindle](kindle/README.md#building-for-kindle) prerequisites. Run [build.py](build.py) from the repository root. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3) used by CMake, Gradle and Zig.
+Install Python 3.11.4 or newer and Rust nightly, then follow the [client](client/README.md#build-from-source) or [Kindle](kindle/README.md#building-for-kindle) prerequisites. Run [build.py](build.py) from the repository root. Cargo resolves the pinned [peer-connection SDK](https://github.com/zentialEdwardSu/peer-connection/tree/fd8729d8508d47618451519f22c15317050199b7) used by CMake, Gradle and Zig.
 
 ```powershell
 python build.py windows

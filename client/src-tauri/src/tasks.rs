@@ -102,11 +102,22 @@ impl Operation {
     }
 }
 
+pub(super) type LanUpdate = (
+    Arc<dyn peer_platform::LocalInterfaceLease>,
+    u8,
+    Option<Box<dyn std::any::Any + Send>>,
+);
+
 pub(super) struct Live {
     pub name: String,
     pub temporary: bool,
     pub direct: bool,
     pub end: bool,
+    pub route: peer_runtime::PathKind,
+    pub carrier: peer_runtime::Carrier,
+    pub upgrade_candidates: Vec<peer_runtime::LinkSelection>,
+    pub upgrade_tx: Option<tokio::sync::mpsc::Sender<peer_runtime::LinkSelection>>,
+    pub lan_tx: Option<tokio::sync::mpsc::Sender<LanUpdate>>,
 }
 
 impl std::ops::Deref for Model {

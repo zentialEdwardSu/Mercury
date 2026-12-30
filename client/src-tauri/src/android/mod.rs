@@ -129,7 +129,7 @@ pub(super) fn host(app: &AppHandle) -> Result<&'static Host> {
     model.history = persistence::history(&model.db).map_err(err)?;
     model.foreground = transport::visible();
     let shared = Arc::new(Mutex::new(model));
-    let sdk = transport::open(app, shared.clone())?;
+    let (sdk, rfcomm) = transport::open(app, shared.clone())?;
     let host = Host {
         shared,
         runtime: sdk.runtime().clone(),
@@ -141,6 +141,7 @@ pub(super) fn host(app: &AppHandle) -> Result<&'static Host> {
     };
     let transport = Transport {
         sdk,
+        rfcomm,
         app: app.clone(),
         staging,
     };

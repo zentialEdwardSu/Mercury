@@ -4,18 +4,22 @@ use super::android::Transport;
 use super::desktop::transport::Transport;
 use super::{Item, Model, Result, Shared, err};
 use mercury_core::{Command, Config, Session, Update};
-use peer_platform::{BleDriver, LocalInterfaceLease};
-use peer_platform::{BleRole, D1Authentication};
+use peer_platform::bluetooth::RfcommProvider;
+use peer_platform::{BleDriver, BleRole, D1Authentication, LocalInterfaceLease};
 use peer_runtime::bootstrap::WifiDirectOptions;
 use peer_runtime::{
-    Device, DiscoveryEvent, DiscoveryOptions, Error, PeerRuntime, PeerSdk,
+    Carrier, Device, DiscoveryEvent, DiscoverySources, Error, LinkSelection, PathKind, PeerRuntime,
+    PeerSdk, SessionPaths,
     bootstrap::{ConnectionRoute, SpakeInvitation},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -237,6 +241,12 @@ pub(super) fn rows(
             row["auto"] = false.into();
         }
         row["online"] = true.into();
+        row["route"] = super::route_label(live.route).into();
+        row["carrier"] = super::carrier_label(live.carrier).into();
+        let upgrades = super::upgrade_views(live);
+        if !upgrades.is_empty() {
+            row["upgradeCandidates"] = upgrades.into();
+        }
     }
     let peers: Vec<_> = peers.into_values().collect();
     if recovered || m.peers != peers {
@@ -305,6 +315,9 @@ pub(super) struct Round<'a> {
     pub established: bool,
     pub cleanup_ok: bool,
     pub handoff: Option<parallel::Handoff>,
+    pub has_rfcomm: bool,
+    pub ble_unavailable: Arc<AtomicBool>,
+    pub session_paths: Option<SessionPaths>,
 }
 impl Round<'_> {
     pub fn sdk<B: BleDriver + 'static>(
@@ -312,7 +325,8 @@ impl Round<'_> {
         lan: Option<(Arc<dyn LocalInterfaceLease>, u8)>,
         direct: Option<WifiDirectOptions>,
         ble: Option<impl Fn() -> io::Result<Arc<B>> + Send + Sync + 'static>,
-    ) -> Result<(PeerSdk, DiscoveryOptions)> {
+        rfcomm: Option<Arc<dyn RfcommProvider>>,
+    ) -> Result<(PeerSdk, DiscoverySources)> {
         let runtime = self.runtime;
         let retrying = self
             .ui
@@ -321,28 +335,64 @@ impl Round<'_> {
             .reconnect
             .as_ref()
             .is_some_and(|r| !r.manual);
-        let (direct, ble) = if retrying {
-            (None, None)
+        let (direct, ble, rfcomm) = if retrying {
+            (None, None, None)
         } else {
-            (direct, ble)
+            (direct, ble, rfcomm)
         };
-        let options = DiscoveryOptions {
+        let has_rfcomm = rfcomm.is_some();
+        self.has_rfcomm = has_rfcomm;
+        self.ble_unavailable.store(false, Ordering::Release);
+        let sources = DiscoverySources {
             udp: lan.is_some(),
             ble: ble.is_some(),
+            // Enable Classic Inquiry/SDP only when no BLE adapter is available.
+            classic: ble.is_none() && has_rfcomm,
         };
         self.paths.lan = lan.as_ref().map(|(lease, _)| lease.loss().clone());
         let direct = direct.map(|options| self.paths.track(options, self.ui));
-        let mut sdk = match (lan, direct) {
-            (Some((lease, prefix)), direct) => {
-                let sdk = PeerSdk::lan(runtime.clone(), lease, prefix);
-                match direct {
-                    Some(d) if options.ble => sdk.with_wifi_direct(d),
-                    _ => sdk,
+        let mut base_paths = SessionPaths::default();
+        if let Some(provider) = &rfcomm {
+            base_paths = base_paths.with_bluetooth(
+                provider.clone(),
+                provider.pairing_mode().default_service(),
+                None,
+            );
+        }
+        let mut fallbacks = vec![LinkSelection::new(PathKind::Lan)];
+        if has_rfcomm {
+            fallbacks.push(LinkSelection::exact(PathKind::Bluetooth, Carrier::Rfcomm));
+        }
+        base_paths = base_paths.with_fallbacks(fallbacks);
+        self.session_paths = Some(base_paths.clone());
+        let initial_paths = if let Some((lease, prefix)) = &lan {
+            base_paths.with_picker_lan(lease.clone(), *prefix)
+        } else {
+            base_paths
+        };
+        let session_runtime = runtime.clone().with_session_paths(initial_paths);
+        let mut sdk = match (lan, direct, rfcomm) {
+            (Some((lease, prefix)), direct, rfcomm) => {
+                let mut sdk = PeerSdk::lan(session_runtime, lease, prefix);
+                if let Some(d) = direct
+                    && sources.ble
+                {
+                    sdk = sdk.with_wifi_direct(d);
                 }
+                if let Some(provider) = rfcomm {
+                    sdk = sdk.with_rfcomm(provider);
+                }
+                sdk
             }
-            (None, Some(d)) if options.ble => {
-                PeerSdk::with_optional_ble(runtime.clone(), ConnectionRoute::WifiDirect(d))
+            (None, Some(d), rfcomm) if sources.ble => {
+                let mut sdk =
+                    PeerSdk::with_optional_ble(session_runtime, ConnectionRoute::WifiDirect(d));
+                if let Some(provider) = rfcomm {
+                    sdk = sdk.with_rfcomm(provider);
+                }
+                sdk
             }
+            (None, _, Some(provider)) => PeerSdk::bluetooth_first(session_runtime, provider),
             _ => return Err("no_network".into()),
         }
         .with_device_name(&self.name)
@@ -353,6 +403,7 @@ impl Round<'_> {
             sdk = sdk.with_ble_factory(move || Ok(open()?));
         }
         let status_ui = self.ui.clone();
+        let ble_unavailable = self.ble_unavailable.clone();
         let sdk = sdk.with_discovery_status(move |source, available, reason| {
             let mut m = status_ui.lock().unwrap();
             let code = if available {
@@ -365,6 +416,10 @@ impl Round<'_> {
                 code,
                 format!("transport={source} foreground={foreground} {reason}"),
             );
+            if source == "ble" && !available && has_rfcomm {
+                ble_unavailable.store(true, Ordering::Release);
+                m.wake();
+            }
         });
         let pairing_ui = self.ui.clone();
         let temporary_ui = self.ui.clone();
@@ -395,16 +450,16 @@ impl Round<'_> {
         });
         Ok((
             sdk.with_pairing(move |role, until, stop| pairing(&pairing_ui, role, until, stop)),
-            options,
+            sources,
         ))
     }
     pub async fn serve(
         &mut self,
         sdk: PeerSdk,
-        options: DiscoveryOptions,
+        sources: DiscoverySources,
         inbox: impl FnOnce() -> Result<Inbox>,
     ) -> Result<()> {
-        connection::serve(self, sdk, options, inbox).await
+        connection::serve(self, sdk, sources, inbox).await
     }
 }
 

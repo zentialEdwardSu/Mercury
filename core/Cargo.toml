@@ -5,8 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
-peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3" }
+peer-runtime = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "fd8729d8508d47618451519f22c15317050199b7" }
+peer-platform = { git = "https://github.com/zentialEdwardSu/peer-connection.git", rev = "fd8729d8508d47618451519f22c15317050199b7" }
 getrandom = "0.3"
 hex = "0.4"
 # Runtime ARM64 SHA-2 detection keeps large Android preflight reads fast.

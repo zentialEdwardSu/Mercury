@@ -625,7 +625,7 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 [[package]]
 name = "peer-core"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "peer-proto",
  "sha2 0.10.9",
@@ -634,7 +634,7 @@ dependencies = [
 [[package]]
 name = "peer-platform"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "socket2",
  "tokio",
@@ -644,7 +644,7 @@ dependencies = [
 [[package]]
 name = "peer-platform-kindle"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "peer-platform",
  "peer-platform-linux",
@@ -656,7 +656,7 @@ dependencies = [
 [[package]]
 name = "peer-platform-linux"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -668,12 +668,12 @@ dependencies = [
 [[package]]
 name = "peer-proto"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 
 [[package]]
 name = "peer-quic"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "bytes",
  "peer-proto",
@@ -689,7 +689,7 @@ dependencies = [
 [[package]]
 name = "peer-runtime"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
  "getrandom 0.3.4",
  "peer-core",
@@ -708,12 +708,14 @@ dependencies = [
 [[package]]
 name = "peer-security"
 version = "0.1.0"
-source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3#bb87a46261d7870071f1ec8dbe091b5b7bdf9fd3"
+source = "git+https://github.com/zentialEdwardSu/peer-connection.git?rev=fd8729d8508d47618451519f22c15317050199b7#fd8729d8508d47618451519f22c15317050199b7"
 dependencies = [
+ "libc",
  "pakery-core",
  "pakery-crypto",
  "pakery-spake2",
  "peer-platform",
+ "peer-proto",
  "rand",
  "ring",
  "rustls",

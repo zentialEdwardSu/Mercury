@@ -169,6 +169,48 @@ struct Draft {
 fn valid(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 48 && !name.chars().any(mercury_core::book::invisible)
 }
+fn route_label(path: peer_runtime::PathKind) -> &'static str {
+    match path {
+        peer_runtime::PathKind::Lan => "lan",
+        peer_runtime::PathKind::DirectWifi | peer_runtime::PathKind::Hotspot => "direct",
+        peer_runtime::PathKind::Bluetooth => "bluetooth",
+        peer_runtime::PathKind::Usb => "usb",
+    }
+}
+
+fn carrier_label(carrier: peer_runtime::Carrier) -> &'static str {
+    match carrier {
+        peer_runtime::Carrier::Quic => "quic",
+        peer_runtime::Carrier::Tcp => "tcp",
+        peer_runtime::Carrier::Rfcomm => "rfcomm",
+        _ => "other",
+    }
+}
+
+fn route_rank(path: peer_runtime::PathKind) -> u8 {
+    match path {
+        peer_runtime::PathKind::Lan => 3,
+        peer_runtime::PathKind::DirectWifi | peer_runtime::PathKind::Hotspot => 2,
+        peer_runtime::PathKind::Bluetooth => 1,
+        peer_runtime::PathKind::Usb => 0,
+    }
+}
+
+fn upgrade_views(live: &Live) -> Vec<Value> {
+    let mut paths: Vec<peer_runtime::PathKind> = live
+        .upgrade_candidates
+        .iter()
+        .map(|c| c.path)
+        .filter(|&p| route_rank(p) > route_rank(live.route))
+        .collect();
+    paths.sort_by_key(|&p| std::cmp::Reverse(route_rank(p)));
+    paths.dedup();
+    paths
+        .into_iter()
+        .map(|path| json!({"path": route_label(path)}))
+        .collect()
+}
+
 fn copyable(v: &Value) -> bool {
     v["directory"] != true
         && v["incoming"] == true
@@ -473,7 +515,23 @@ impl Model {
         let tasks: Vec<_> = self
             .operations()
             .filter(|o| o.busy && !o.closing)
-            .map(Operation::task)
+            .map(|op| {
+                let mut row = op.task();
+                #[cfg(windows)]
+                if op.target.starts_with("mi:") {
+                    row["route"] = "lan".into();
+                }
+                if let Some(live) = self.live.get(&op.target) {
+                    row["peerId"] = op.target.clone().into();
+                    row["route"] = route_label(live.route).into();
+                    row["carrier"] = carrier_label(live.carrier).into();
+                    let upgrades = upgrade_views(live);
+                    if !upgrades.is_empty() {
+                        row["upgradeCandidates"] = upgrades.into();
+                    }
+                }
+                row
+            })
             .chain(self.failures.iter().cloned())
             .collect();
         let snapshot = json!({"revision":self.view_revision,"tasks":tasks,"completions":self.completions,"android":cfg!(target_os="android"),
@@ -674,6 +732,26 @@ impl Model {
                     .ok_or("request_invalid")?;
                 live.end = true;
                 self.wake();
+            }
+            "upgradeRoute" => {
+                let path = match data["path"].as_str() {
+                    Some("lan") => peer_runtime::PathKind::Lan,
+                    Some("direct") => peer_runtime::PathKind::DirectWifi,
+                    _ => return Err("request_invalid".into()),
+                };
+                let live = self
+                    .live
+                    .get(target)
+                    .filter(|l| !l.end)
+                    .ok_or("request_invalid")?;
+                if route_rank(path) <= route_rank(live.route)
+                    || !live.upgrade_candidates.iter().any(|c| c.path == path)
+                {
+                    return Err("request_invalid".into());
+                }
+                let tx = live.upgrade_tx.as_ref().ok_or("request_invalid")?;
+                tx.try_send(peer_runtime::LinkSelection::new(path))
+                    .map_err(|_| "busy")?;
             }
             "respond" => {
                 if let Some(job) = self
@@ -887,5 +965,88 @@ mod view_tests {
             assert!(m.error.is_none());
             assert!(m.view_revision > rev_after_err);
         }
+    }
+
+    #[test]
+    fn route_upgrade_only_allows_higher_priority_authorized_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = PeerRuntime::open(dir.path().join("peer")).unwrap();
+        let mut model = Model::load(dir.path()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        model.live.insert(
+            "peer-1".into(),
+            Live {
+                name: "Phone".into(),
+                temporary: false,
+                direct: false,
+                end: false,
+                route: peer_runtime::PathKind::Bluetooth,
+                carrier: peer_runtime::Carrier::Rfcomm,
+                upgrade_candidates: vec![
+                    peer_runtime::LinkSelection::exact(
+                        peer_runtime::PathKind::Bluetooth,
+                        peer_runtime::Carrier::Rfcomm,
+                    ),
+                    peer_runtime::LinkSelection::exact(
+                        peer_runtime::PathKind::Lan,
+                        peer_runtime::Carrier::Quic,
+                    ),
+                    peer_runtime::LinkSelection::exact(
+                        peer_runtime::PathKind::Lan,
+                        peer_runtime::Carrier::Tcp,
+                    ),
+                ],
+                upgrade_tx: Some(tx),
+                lan_tx: None,
+            },
+        );
+        model.jobs.insert(
+            "out/peer-1".into(),
+            Operation {
+                target: "peer-1".into(),
+                busy: true,
+                active: Some(json!({"name":"a.pdf","peer":"Phone","bytes":1,"size":10,"incoming":false,"phase":"sending","index":1,"count":1})),
+                ..Operation::idle()
+            },
+        );
+        let snap = model.snapshot();
+        assert_eq!(snap["tasks"][0]["route"], "bluetooth");
+        assert_eq!(snap["tasks"][0]["carrier"], "rfcomm");
+        assert_eq!(
+            snap["tasks"][0]["upgradeCandidates"],
+            json!([{"path": "lan"}])
+        );
+
+        // Reject unauthorized Direct Wi-Fi and invalid downgrade targets.
+        assert!(
+            model
+                .act(
+                    "upgradeRoute",
+                    json!({"id": "peer-1", "path": "direct"}),
+                    &runtime
+                )
+                .is_err()
+        );
+        assert!(
+            model
+                .act(
+                    "upgradeRoute",
+                    json!({"id": "peer-1", "path": "bluetooth"}),
+                    &runtime
+                )
+                .is_err()
+        );
+        // Accept authorized LAN upgrade from Bluetooth fallback.
+        model
+            .act(
+                "upgradeRoute",
+                json!({"id": "peer-1", "path": "lan"}),
+                &runtime,
+            )
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            peer_runtime::LinkSelection::new(peer_runtime::PathKind::Lan)
+        );
     }
 }

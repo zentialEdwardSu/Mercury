@@ -527,7 +527,7 @@ impl App {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 if self.tasks.choosing_recipient() {
-                    let device = self
+                    let (device, _) = self
                         .radio
                         .scan()
                         .ok_or(io::ErrorKind::NotConnected)?
@@ -645,7 +645,7 @@ impl App {
             } => {
                 self.can_edit()?;
                 let id = aliases::parse(&peer).ok_or(io::ErrorKind::InvalidInput)?;
-                let device = self
+                let (device, _) = self
                     .radio
                     .scan()
                     .ok_or(io::ErrorKind::NotConnected)?
@@ -820,7 +820,7 @@ impl App {
     }
 
     fn select(&mut self, id: u64) -> io::Result<()> {
-        let row = self
+        let (row, link) = self
             .radio
             .scan()
             .ok_or(io::ErrorKind::NotConnected)?
@@ -833,7 +833,7 @@ impl App {
         };
         let operation = self.new_operation()?;
         let scan = self.radio.select()?;
-        match Connecting::start(context, scan, row) {
+        match Connecting::start(context, scan, (row, link)) {
             Ok(worker) => {
                 self.radio.send_handoff(Handoff {
                     worker,
