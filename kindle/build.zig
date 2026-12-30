@@ -98,7 +98,10 @@ fn share(b: *Build, official: bool) !void {
         .{ "g_signal_", "libgobject-2.0.so.0" }, .{ "g_object_", "libgobject-2.0.so.0" },
         .{ "g_", "libglib-2.0.so.0" },           .{ "", "libc.so.6" },
     };
-    const declarations = "extern int __libc_start_main();\n" ++ @embedFile("share/floating.c") ++ "\n" ++
+    // Clang can emit memset for zero-initialized XEvent values even with -fno-builtin.
+    const declarations = "extern int __libc_start_main();\n" ++
+        "extern void *memset(void *, int, unsigned int);\n" ++
+        @embedFile("share/floating.c") ++ "\n" ++
         @embedFile("share/watch.h") ++ "\n" ++ @embedFile("share/source.h") ++ "\n" ++ @embedFile("share/handoff.h");
     var stubs = std.StringArrayHashMap(std.ArrayList(u8)).init(b.allocator);
     var lines = std.mem.tokenizeScalar(u8, declarations, '\n');
