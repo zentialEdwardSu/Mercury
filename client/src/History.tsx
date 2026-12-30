@@ -1,5 +1,5 @@
 import { useLanguage } from './i18n'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, HistoryEntry } from './model'
 import { fileSize } from './model'
 import { Icon } from './Icons'
@@ -10,10 +10,12 @@ export function History({ entries, android, dispatch, onClear }: {
   entries: HistoryEntry[]; android: boolean; dispatch: Dispatch; onClear: () => void
 }) {
   const { t, message, fileLabel, language } = useLanguage()
-  const longDate = new Intl.DateTimeFormat(language, {
+  const longDate = useMemo(() => new Intl.DateTimeFormat(language, {
     year: 'numeric', month: 'long', day: 'numeric',
-  })
-  const time = new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', hour12: false })
+  }), [language])
+  const time = useMemo(() => new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', hour12: false }), [language])
+  const validTime = (entry: HistoryEntry) => Number.isFinite(entry.time) && Math.abs(entry.time) <= 8.64e15
+  const dayOf = (entry: HistoryEntry) => validTime(entry) ? longDate.format(entry.time) : undefined
   const [remove, setRemove] = useState<string>()
   const [menu, setMenu] = useState<string>()
   const action = useRef<HTMLButtonElement>(null)
@@ -67,8 +69,8 @@ export function History({ entries, android, dispatch, onClear }: {
       </div>
       <ol>
         {entries.slice(0, limit).map((entry, i) => {
-          const day = longDate.format(entry.time)
-          const showDay = i === 0 || day !== longDate.format(entries[i - 1].time)
+          const day = dayOf(entry)
+          const showDay = day && (i === 0 || day !== dayOf(entries[i - 1]))
           const copyable = entry.incoming && entry.copyable
           const showCopy = () => { setRemove(undefined); setMenu(entry.id) }
           return (
@@ -105,7 +107,7 @@ export function History({ entries, android, dispatch, onClear }: {
                 </div>
                 <div className="entry-status">
                   <span>{message(entry.status)}</span>
-                  <time dateTime={new Date(entry.time).toISOString()}>{time.format(entry.time)}</time>
+                  {day && <time dateTime={new Date(entry.time).toISOString()}>{time.format(entry.time)}</time>}
                 </div>
                 {!android && entry.folder && entry.status === 'received' && (
                   <button className="round" aria-label={t('open_folder') + ' ' + entry.name}

@@ -194,7 +194,6 @@ export const messages = {
   receipt_missing: ["The received file is no longer in history.", "收件记录不存在"],
   filename_invalid: ["Invalid file name.", "文件名无效"],
   receipt_lost: ["File sent. The receipt could not be saved. Do not resend.", "文件已发送，回执未保存，请勿重复发送"],
-  sent_cleanup: ["File sent. Local cleanup is pending.", "文件已发送，待清理本地副本"],
   sent_queue_error: ["File sent. Could not update the send queue.", "文件已发送，无法更新待发清单"],
   history_failed: ["Could not save transfer history.", "无法保存记录"],
   closing: ["Closing connection", "正在关闭连接"],
@@ -322,8 +321,14 @@ export const messages = {
   system_failed: ["System operation failed.", "系统操作失败"],
 } as const
 
-export type Message = keyof typeof messages
+type Message = keyof typeof messages
 export type Language = 'en' | 'zh-CN'
+
+// A slash is forbidden in a leaf filename, so this label is unambiguous.
+export function batchCount(name: string) {
+  const batch = /^\/batch\/(\d+)$/.exec(name)
+  return batch ? Number(batch[1]) : undefined
+}
 
 export function translator(language: Language) {
   const index = language === 'zh-CN' ? 1 : 0
@@ -344,9 +349,8 @@ export function translator(language: Language) {
     return template.includes('{}') ? t(key as Message, detail) : template + '\n' + detail
   }
   const fileLabel = (name: string) => {
-    // Synthetic batch labels use a slash, which is forbidden in a leaf filename.
-    const batch = /^\/batch\/(\d+)$/.exec(name)
-    return batch ? t('file_count', Number(batch[1])) : name
+    const count = batchCount(name)
+    return count === undefined ? name : t('file_count', count)
   }
   return { t, message, fileLabel }
 }

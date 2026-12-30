@@ -480,6 +480,7 @@ input:focus { border-bottom-color: var(--accent); }
 .pref-row.inbox > span { overflow-wrap: anywhere; }
 .pref-row.inbox svg { flex: none; }
 .preferences .reset-inbox { display: block; margin: 0 0 6px auto; }
+.preferences #mi-info { margin: 0 0 10px; line-height: 1.45; }
 .pref-row[aria-expanded=true] svg { transform: rotate(180deg); }
 .preferences .option[aria-checked=true] span { background: var(--ok-ink); }
 .pref-detail { color: var(--soft); padding-bottom: 14px; font-size: .91rem; }
@@ -611,7 +612,7 @@ input:focus { border-bottom-color: var(--accent); }
 
 /* On Windows the app header also serves as the draggable window caption. */
 .surface.windows {
-  --caption-height: 58px;
+  --caption-height: 64px;
   --caption-button: clamp(38px, 11.5vw, 46px);
   padding-top: 0;
 }
@@ -620,14 +621,13 @@ input:focus { border-bottom-color: var(--accent); }
 .windows [data-tauri-drag-region] button { app-region: no-drag; }
 .windows header {
   min-height: var(--caption-height);
-  padding-inline: var(--dock-gap) calc(3 * var(--caption-button) + 10px);
+  padding-inline: var(--gap) calc(3 * var(--caption-button) + 10px);
   gap: 0 10px;
   user-select: none;
 }
 .windows .word {
   flex: none;
-  position: relative;
-  bottom: .13em;
+  align-self: end;
   pointer-events: none;
   padding-top: 0;
   font-size: clamp(37.5px, 6.6vmin, 45px);

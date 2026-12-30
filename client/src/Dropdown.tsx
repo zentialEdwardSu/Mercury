@@ -47,7 +47,7 @@ export function Dropdown<T extends string>({ children, className, label, options
   return (
     <div className={'dropdown ' + className}>
       {children}
-      <button ref={trigger} className="dropdown-toggle" title={label} disabled={disabled}
+      <button ref={trigger} className="dropdown-toggle" title={label} disabled={disabled || !options.length}
         aria-label={selected ? label + ' · ' + selected.label : label}
         popoverTarget={id} aria-controls={id} aria-haspopup="menu"
         onKeyDown={event => {
@@ -71,12 +71,13 @@ export function Dropdown<T extends string>({ children, className, label, options
             !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.hidePopover()
         }}
         onKeyDown={event => {
+          if (!options.length) return
           const last = options.length - 1
           const index = Array.from(event.currentTarget.children).indexOf(event.target as Element)
           let next
           switch (event.key) {
-            case 'ArrowDown': next = index === last ? 0 : index + 1; break
-            case 'ArrowUp': next = index === 0 ? last : index - 1; break
+            case 'ArrowDown': next = index < 0 || index === last ? 0 : index + 1; break
+            case 'ArrowUp': next = index <= 0 ? last : index - 1; break
             case 'Home': next = 0; break
             case 'End': next = last; break
             default: return

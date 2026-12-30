@@ -304,3 +304,22 @@ test('short window reserves space for both pickers when tasks are expanded', asy
   await page.setViewportSize({ width: 950, height: 692 })
   await expect(page.locator('.empty .file-mark')).toBeVisible()
 })
+
+test('pasted images outside the pixel budget never reach the preview or draft', async ({ page }) => {
+  await launch(page, { android: false })
+  await page.evaluate(() => {
+    const header = new DataView(new ArrayBuffer(24))
+    header.setUint32(0, 0x89504e47)
+    header.setUint32(4, 0x0d0a1a0a)
+    header.setUint32(8, 13)
+    header.setUint32(12, 0x49484452)
+    header.setUint32(16, 12000)
+    header.setUint32(20, 12000)
+    const clipboardData = new DataTransfer()
+    clipboardData.items.add(new File([header.buffer], 'large.png', { type: 'image/png' }))
+    document.dispatchEvent(new ClipboardEvent('paste', { clipboardData }))
+  })
+  await expect(page.locator('dialog .alert')).toBeVisible()
+  await expect(page.locator('dialog img')).toHaveCount(0)
+  expect(await page.evaluate(() => window.driver.requests.some(r => r.action === 'addContent'))).toBe(false)
+})

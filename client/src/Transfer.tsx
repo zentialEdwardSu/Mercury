@@ -5,7 +5,7 @@ import type { Dispatch, DraftFile, VisiblePeer } from './model'
 import { fileSize } from './model'
 import { FileMark, Icon } from './Icons'
 
-export function PeerLabel({ peer }: { peer: VisiblePeer }) {
+function PeerLabel({ peer }: { peer: VisiblePeer }) {
   return (
     <span className="peer-label">
       <bdi className="truncate" title={peer.name}>{peer.name}</bdi>

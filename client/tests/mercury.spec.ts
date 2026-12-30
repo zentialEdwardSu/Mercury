@@ -54,7 +54,13 @@ for (const android of [false, true]) {
       if (!android) {
         const caption = (await controls.boundingBox())!
         expect(caption.x).toBeGreaterThan(word.x + word.width)
-        if (width === 950) await expect(page.locator('.word')).toHaveCSS('font-size', '45px')
+        expect(word.x).toBeGreaterThanOrEqual(18)
+        expect(word.y).toBeGreaterThanOrEqual(4)
+        if (width === 950) {
+          await expect(page.locator('.word')).toHaveCSS('font-size', '45px')
+          expect(word.x).toBeGreaterThanOrEqual(30)
+          expect(word.y).toBeGreaterThanOrEqual(10)
+        }
         if (width > 410) {
           expect(caption.x).toBeGreaterThanOrEqual(prefs.x + prefs.width)
           expect(prefs.y + prefs.height / 2).toBeCloseTo(caption.height / 2)

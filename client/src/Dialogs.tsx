@@ -25,8 +25,8 @@ export function Alert({ error, dismiss }: Pick<LayerProps, 'error' | 'dismiss'>)
   )
 }
 
-export function Modal({ title, hideTitle, close, children, error, dismiss, windowControls }: {
-  title: string; hideTitle?: boolean; close: () => void; children: ReactNode
+export function Modal({ title, hideTitle, busy, close, children, error, dismiss, windowControls }: {
+  title: string; hideTitle?: boolean; busy?: boolean; close: () => void; children: ReactNode
 } & Pick<LayerProps, 'error' | 'dismiss' | 'windowControls'>) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -41,7 +41,7 @@ export function Modal({ title, hideTitle, close, children, error, dismiss, windo
   return (
     <dialog ref={ref} aria-labelledby={hideTitle ? undefined : titleId} aria-label={hideTitle ? title : undefined} onCancel={event => {
       event.preventDefault()
-      close()
+      if (!busy) close()
     }}>
       <div className="modal">
         {!hideTitle && <h1 className="wrap" id={titleId} tabIndex={-1}>{title}</h1>}
@@ -103,7 +103,7 @@ export function PromptDialog({ prompt, dispatch, ...layer }: { prompt: RequestPr
     void respond(isPin ? pin : 'yes')
   }
   return (
-    <Modal title={titles[prompt.kind]} close={reject} {...layer}>
+    <Modal busy={sending} title={titles[prompt.kind]} close={reject} {...layer}>
       {prompt.protocol === 'lyra' && <p className="subtle">{t('mi_unverified')}</p>}
       {prompt.peer && (isReceive || invite || !supplied.includes(prompt.peer)) && (
         <bdi className={invite ? 'wrap invitation-peer' : 'wrap'}>{prompt.peer}</bdi>
@@ -159,7 +159,7 @@ export function RenameDialog({ name, dispatch, close, ...layer }: EditProps & { 
     setSaving(false)
   }
   return (
-    <Modal title={t('name')} close={close} {...layer}>
+    <Modal busy={saving} title={t('name')} close={close} {...layer}>
       <form onSubmit={submit}>
         <input aria-label={t('name')} value={draft} autoComplete="off" spellCheck="false"
           aria-invalid={!!validation} disabled={saving}
@@ -173,14 +173,21 @@ export function RenameDialog({ name, dispatch, close, ...layer }: EditProps & { 
 
 export function ClearDialog({ close, dispatch, ...layer }: EditProps) {
   const { t } = useLanguage()
+  const [busy, setBusy] = useState(false)
   return (
-    <Modal title={t('clear_history')} close={close} {...layer}>
+    <Modal busy={busy} title={t('clear_history')} close={close} {...layer}>
       <p className="subtle">{t('files_kept')}</p>
       <form onSubmit={async e => {
         e.preventDefault()
-        if (await dispatch({ action: 'clear' })) close()
+        if (busy) return
+        setBusy(true)
+        try {
+          if (await dispatch({ action: 'clear' })) close()
+        } finally {
+          setBusy(false)
+        }
       }}>
-        <Actions cancel={close} accept={t('clear')} danger />
+        <Actions disabled={busy} cancel={close} accept={t('clear')} danger />
       </form>
     </Modal>
   )
@@ -189,48 +196,55 @@ export function ClearDialog({ close, dispatch, ...layer }: EditProps) {
 export function PeerDialog({ peer, dispatch, close, ...layer }: EditProps & { peer: VisiblePeer }) {
   const { t } = useLanguage()
   const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState(false)
+  async function run(action: 'forget' | 'endSession' | 'auto') {
+    if (busy) return
+    setBusy(true)
+    try {
+      if (action === 'auto') await dispatch({ action, id: peer.id, value: !peer.auto })
+      else if (await dispatch({ action, id: peer.id })) close()
+    } finally {
+      setBusy(false)
+    }
+  }
   const cancel = confirm ? () => setConfirm(false) : close
   return (
-    <Modal title={confirm ? t('forget_confirm') : peer.name} close={cancel} {...layer}>
+    <Modal busy={busy} title={confirm ? t('forget_confirm') : peer.name} close={cancel} {...layer}>
       {confirm && <bdi className="wrap">{peer.name}</bdi>}
       {peer.shortId && <span className="measure">{peer.shortId}</span>}
       {peer.temporary ? (
         <>
           <p>{t('session_info')}</p>
           <div className="actions">
-            <button className="accent" onClick={async () => {
-              if (await dispatch({ action: 'endSession', id: peer.id })) close()
-            }}>{t('end_session')}</button>
-            <button className="primary" onClick={close}>{t('done')}</button>
+            <button className="accent" disabled={busy} onClick={() => void run('endSession')}>{t('end_session')}</button>
+            <button className="primary" disabled={busy} onClick={close}>{t('done')}</button>
           </div>
         </>
       ) : peer.forgetPending ? (
         <>
           <p>{t('forget_retry')}</p>
           <div className="actions">
-            <button className="accent" onClick={async () => {
-              if (await dispatch({ action: 'forget', id: peer.id })) close()
-            }}>{t('retry_now')}</button>
-            <button className="primary" onClick={close}>{t('done')}</button>
+            <button className="accent" disabled={busy} onClick={() => void run('forget')}>{t('retry_now')}</button>
+            <button className="primary" disabled={busy} onClick={close}>{t('done')}</button>
           </div>
         </>
       ) : confirm ? (
         <form onSubmit={async e => {
           e.preventDefault()
-          if (await dispatch({ action: 'forget', id: peer.id })) close()
+          await run('forget')
         }}>
           <p>{t('forget_notice')}</p>
-          <Actions cancel={cancel} accept={t('forget')} danger />
+          <Actions disabled={busy} cancel={cancel} accept={t('forget')} danger />
         </form>
       ) : (
         <>
           <button className="option" role="switch" aria-checked={peer.auto}
-            onClick={() => void dispatch({ action: 'auto', id: peer.id, value: !peer.auto })}>
+            disabled={busy} onClick={() => void run('auto')}>
             {t('auto_accept')}<span />
           </button>
           <div className="actions">
-            <button className="accent" onClick={() => setConfirm(true)}>{t('forget_device')}</button>
-            <button className="primary" onClick={close}>{t('done')}</button>
+            <button className="accent" disabled={busy} onClick={() => setConfirm(true)}>{t('forget_device')}</button>
+            <button className="primary" disabled={busy} onClick={close}>{t('done')}</button>
           </div>
         </>
       )}

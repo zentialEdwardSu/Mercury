@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent } from 'react'
 import { useLanguage } from './i18n'
 import { Icon } from './Icons'
@@ -27,6 +27,8 @@ export function Gallery({ items, current, dispatch, select, edit, hasDraft }: {
   const partial = files.length < total
   const index = items.findIndex(item => item.id === current.id)
   const multiple = items.length > 1
+  const latestItems = useRef(items)
+  useLayoutEffect(() => { latestItems.current = items }, [items])
   const gallery = useRef<HTMLElement>(null)
   const group = useRef<HTMLDivElement>(null)
   const drag = useRef<{ pointer: number; x: number; y: number } | null>(null)
@@ -76,7 +78,10 @@ export function Gallery({ items, current, dispatch, select, edit, hasDraft }: {
     drag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY }
     // Capture on the original button so a tap still selects its thumbnail.
     const owner = (event.target as Element).closest('button') ?? event.currentTarget
-    if (event.buttons & 1) owner.setPointerCapture(event.pointerId)
+    if (event.buttons & 1) {
+      try { owner.setPointerCapture(event.pointerId) }
+      catch { drag.current = null }
+    }
   }
 
   function endDrag(event: PointerEvent<HTMLElement>) {
@@ -101,7 +106,10 @@ export function Gallery({ items, current, dispatch, select, edit, hasDraft }: {
       if (operation && (!file || !await dispatch({ action: operation, id: file.id }))) return
       // Only advance after a successful action on this exact task and file.
       if (await dispatch({ action: 'dismissCompletion', id: current.id })) {
-        const next = items[index + 1] ?? items[index - 1]
+        const latest = latestItems.current
+        const position = latest.findIndex(item => item.id === current.id)
+        const next = position < 0 ? latest[Math.min(index, latest.length - 1)]
+          : latest[position + 1] ?? latest[position - 1]
         if (next) select(next.id)
       }
     } finally {
@@ -114,6 +122,7 @@ export function Gallery({ items, current, dispatch, select, edit, hasDraft }: {
       onPointerDown={startDrag} onPointerUp={endDrag} onPointerCancel={() => { drag.current = null }}
       onClickCapture={event => {
         if (suppressClick.current && event.detail > 0) {
+          suppressClick.current = false
           event.preventDefault()
           event.stopPropagation()
         }
